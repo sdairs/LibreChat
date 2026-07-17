@@ -31,8 +31,8 @@ export class AgentApiKeyService {
   }
 
   async validateApiKey(apiKey: string): Promise<{
-    userId: Types.ObjectId;
-    keyId: Types.ObjectId;
+    userId: string;
+    keyId: string;
   } | null> {
     return this.deps.validateAgentApiKey(apiKey);
   }

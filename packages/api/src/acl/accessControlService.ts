@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import { createMethods, logger } from '@librechat/data-schemas';
+import { createMethods, logger, isUuidString } from '@librechat/data-schemas';
 import {
   CacheKeys,
   AccessRoleIds,
@@ -75,13 +75,13 @@ export class AccessControlService {
       } else if (
         principalType &&
         principalType !== PrincipalType.PUBLIC &&
-        (!principalId || !Types.ObjectId.isValid(principalId))
+        (!principalId || !isUuidString(String(principalId)))
       ) {
-        // User and Group IDs must be valid ObjectIds
+        // User and Group IDs must be valid UUIDs
         throw new Error(`Invalid principal ID: ${principalId}`);
       }
 
-      if (!resourceId || !Types.ObjectId.isValid(resourceId)) {
+      if (!resourceId || !isUuidString(String(resourceId))) {
         throw new Error(`Invalid resource ID: ${resourceId}`);
       }
 
@@ -315,7 +315,7 @@ export class AccessControlService {
     try {
       this.validateResourceType(resourceType);
 
-      if (!resourceId || !Types.ObjectId.isValid(resourceId)) {
+      if (!resourceId || !isUuidString(String(resourceId))) {
         throw new Error(`Invalid resource ID: ${resourceId}`);
       }
 

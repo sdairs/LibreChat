@@ -7,8 +7,8 @@ import { getRemoteAgentPermissions } from './service';
 
 export interface ApiKeyAuthDependencies {
   validateAgentApiKey: (apiKey: string) => Promise<{
-    userId: Types.ObjectId;
-    keyId: Types.ObjectId;
+    userId: string;
+    keyId: string;
   } | null>;
   findUser: (query: { _id: string | Types.ObjectId }) => Promise<IUser | null>;
 }
@@ -27,7 +27,7 @@ export interface RemoteAgentAccessDependencies {
 
 export interface ApiKeyAuthRequest extends Request {
   user?: IUser & { id: string };
-  apiKeyId?: Types.ObjectId;
+  apiKeyId?: string;
 }
 
 export interface RemoteAgentAccessRequest extends ApiKeyAuthRequest {

@@ -13,7 +13,8 @@ export interface IToken extends Document {
 }
 
 export interface TokenCreateData {
-  userId: Types.ObjectId | string;
+  /** Owning user id. Absent for invite tokens, which are minted before the user exists. */
+  userId?: Types.ObjectId | string | null;
   email?: string;
   type?: string;
   identifier?: string;

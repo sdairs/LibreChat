@@ -1,11 +1,9 @@
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
-const { v4: uuidv4 } = require('uuid');
-const { createMethods } = require('@librechat/data-schemas');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 const { ResourceType, PermissionBits } = require('librechat-data-provider');
-const { createAgent } = require('~/models');
 
 /**
  * Mock the PermissionsController to isolate route testing
@@ -33,6 +31,7 @@ jest.mock('~/server/middleware/checkPeoplePickerAccess', () => ({
 // Import actual middleware to get canAccessResource
 const { canAccessResource } = require('~/server/middleware');
 const { findMCPServerByObjectId } = require('~/models');
+const db = require('~/models');
 
 /**
  * Security Tests for SBA-ADV-20251203-02
@@ -42,81 +41,32 @@ const { findMCPServerByObjectId } = require('~/models');
  */
 describe('Access Permissions Routes - Security Tests (SBA-ADV-20251203-02)', () => {
   let app;
-  let mongoServer;
-  let authorId;
+  let t;
   let attackerId;
   let agentId;
-  let methods;
-  let User;
-  let modelsToCleanup = [];
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
-
-    // Initialize models
-    const { createModels } = require('@librechat/data-schemas');
-    const models = createModels(mongoose);
-    modelsToCleanup = Object.keys(models);
-    Object.assign(mongoose.models, models);
-
-    methods = createMethods(mongoose);
-    User = models.User;
-
-    await methods.seedDefaultRoles();
+    t = await createTestDb();
+    setDbForTests(t.app);
   });
 
   afterAll(async () => {
-    const collections = mongoose.connection.collections;
-    for (const key in collections) {
-      await collections[key].deleteMany({});
-    }
-    for (const modelName of modelsToCleanup) {
-      delete mongoose.models[modelName];
-    }
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    // Clear all collections
-    const collections = mongoose.connection.collections;
-    for (const key in collections) {
-      await collections[key].deleteMany({});
-    }
-    await methods.seedDefaultRoles();
+    await truncateAllTables(t);
+    await db.seedDefaultRoles();
 
-    // Create author (owner of the agent)
-    authorId = new mongoose.Types.ObjectId().toString();
-    await User.create({
-      _id: authorId,
-      name: 'Agent Owner',
-      email: 'owner@example.com',
-      username: 'owner@example.com',
-      provider: 'local',
-    });
+    // Author (owner) and attacker (should not have access) — real FK-backed users.
+    await seedUser(t.db);
+    attackerId = await seedUser(t.db);
 
-    // Create attacker (should not have access)
-    attackerId = new mongoose.Types.ObjectId().toString();
-    await User.create({
-      _id: attackerId,
-      name: 'Attacker',
-      email: 'attacker@example.com',
-      username: 'attacker@example.com',
-      provider: 'local',
-    });
-
-    // Create private agent owned by author
-    const customAgentId = `agent_${uuidv4().replace(/-/g, '').substring(0, 20)}`;
-    await createAgent({
-      id: customAgentId,
-      name: 'Private Agent',
-      provider: 'openai',
-      model: 'gpt-4',
-      author: authorId,
-    });
-    agentId = customAgentId;
+    // A private agent the attacker has no ACL grant on. `canAccessResource` for AGENT (no
+    // idResolver) checks permissions against this id directly, so a real uuid with no grant is
+    // all the denial path needs — no agent row required.
+    agentId = uuidv7();
 
     // Create Express app with attacker as current user
     app = express();

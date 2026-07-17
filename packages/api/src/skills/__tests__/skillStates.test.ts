@@ -134,9 +134,9 @@ describe('validateSkillStatesPayload', () => {
     expect(validateSkillStatesPayload({ [long]: true })?.message).toMatch(/non-empty string/);
   });
 
-  it('rejects keys that are not valid ObjectIds', () => {
-    expect(validateSkillStatesPayload({ 'not-an-objectid': true })?.message).toMatch(
-      /valid ObjectId/,
+  it('rejects keys that are not valid skill ids', () => {
+    expect(validateSkillStatesPayload({ 'not-a-skill-id': true })?.message).toMatch(
+      /valid skill id/,
     );
   });
 

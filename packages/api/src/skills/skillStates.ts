@@ -1,5 +1,11 @@
-import { isValidObjectIdString } from '@librechat/data-schemas';
+import { isUuidString, isValidObjectIdString } from '@librechat/data-schemas';
 import type { Types } from 'mongoose';
+
+/**
+ * A skill-state key is a valid skill id: a PG uuid (real DB skills) or a 24-hex ObjectId
+ * (synthetic deployment skills). Both are legitimate keys, so orphan pruning accepts either.
+ */
+const isSkillIdKey = (id: string): boolean => isUuidString(id) || isValidObjectIdString(id);
 
 /** Hard cap on explicit override entries stored on a user document. */
 export const MAX_SKILL_STATES = 200;
@@ -114,8 +120,8 @@ export function validateSkillStatesPayload(payload: unknown): SkillStatesValidat
         message: `Each skill ID must be a non-empty string (max ${MAX_KEY_LENGTH} chars)`,
       };
     }
-    if (!isValidObjectIdString(key)) {
-      return { message: 'Each skill ID must be a valid ObjectId' };
+    if (!isSkillIdKey(key)) {
+      return { message: 'Each skill ID must be a valid skill id' };
     }
     if (typeof value !== 'boolean') {
       return { message: 'Each skill state value must be a boolean' };
@@ -144,7 +150,7 @@ export async function pruneOrphanSkillStates(
   skillStates: SkillStatesRecord,
   deps: PruneOrphansDeps,
 ): Promise<SkillStatesRecord> {
-  const validIds = Object.keys(skillStates).filter((id) => isValidObjectIdString(id));
+  const validIds = Object.keys(skillStates).filter((id) => isSkillIdKey(id));
   if (validIds.length === 0) {
     return {};
   }

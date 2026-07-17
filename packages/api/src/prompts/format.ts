@@ -72,8 +72,9 @@ export function markPublicPromptGroups(
     return [];
   }
 
+  const publicIdSet = new Set(publiclyAccessibleIds.map((id) => String(id)));
   return promptGroups.map((group) => {
-    const isPublic = publiclyAccessibleIds.some((id) => id.equals(group._id?.toString()));
+    const isPublic = publicIdSet.has(String(group._id));
     return isPublic ? ({ ...group, isPublic: true } as IPromptGroup) : group;
   });
 }

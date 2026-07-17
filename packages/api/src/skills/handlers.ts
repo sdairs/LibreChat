@@ -110,8 +110,8 @@ export interface SkillsHandlersDeps {
   /** Storage strategy resolver — returns stream/URL helpers keyed by source. */
   getStrategyFunctions: (source: string) => Partial<StrategyFunctions>;
 
-  /** ObjectId validation helper from data-schemas. */
-  isValidObjectIdString: (value: unknown) => boolean;
+  /** Skill-id (uuid) validation helper from data-schemas. */
+  isValidSkillId: (value: string) => boolean;
 }
 
 /**
@@ -295,7 +295,7 @@ export function createSkillsHandlers(deps: SkillsHandlersDeps): {
     findPubliclyAccessibleResources,
     hasPublicPermission,
     grantPermission,
-    isValidObjectIdString,
+    isValidSkillId,
   } = deps;
 
   /** O(1) public check for a single skill (avoids fetching all public IDs). */
@@ -539,7 +539,7 @@ export function createSkillsHandlers(deps: SkillsHandlersDeps): {
   async function deleteHandler(req: ServerRequest, res: Response) {
     try {
       const { id } = req.params as { id: string };
-      if (!isValidObjectIdString(id)) {
+      if (!isValidSkillId(id)) {
         return res.status(400).json({ error: 'Invalid skill id' });
       }
 

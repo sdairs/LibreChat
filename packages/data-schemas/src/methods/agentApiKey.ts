@@ -1,21 +1,19 @@
+import { and, desc, eq } from 'drizzle-orm';
+
+import type { AgentApiKeyCreateResult, AgentApiKeyCreateData, AgentApiKeyListItem } from '~/types';
 import type { Types } from 'mongoose';
-import type {
-  AgentApiKeyCreateResult,
-  AgentApiKeyCreateData,
-  AgentApiKeyListItem,
-  IAgentApiKey,
-} from '~/types';
+
+import { agentApiKeys, publicAgentApiKeysColumns } from '~/db/schema';
+import { getDb, getInsertTenantId, newId } from '~/db';
 import { hashToken, getRandomValues } from '~/crypto';
 import logger from '~/config/winston';
 
 const API_KEY_PREFIX = 'sk-';
 const API_KEY_LENGTH = 32;
 
-export function createAgentApiKeyMethods(mongoose: typeof import('mongoose')): {
+export function createAgentApiKeyMethods(_mongoose: typeof import('mongoose')): {
   createAgentApiKey: (data: AgentApiKeyCreateData) => Promise<AgentApiKeyCreateResult>;
-  validateAgentApiKey: (
-    apiKey: string,
-  ) => Promise<{ userId: Types.ObjectId; keyId: Types.ObjectId } | null>;
+  validateAgentApiKey: (apiKey: string) => Promise<{ userId: string; keyId: string } | null>;
   listAgentApiKeys: (userId: string | Types.ObjectId) => Promise<AgentApiKeyListItem[]>;
   deleteAgentApiKey: (
     keyId: string | Types.ObjectId,
@@ -35,26 +33,49 @@ export function createAgentApiKeyMethods(mongoose: typeof import('mongoose')): {
     return { key, keyHash, keyPrefix };
   }
 
+  function toListItem(row: {
+    id: string;
+    name: string;
+    keyPrefix: string;
+    lastUsedAt: Date | null;
+    expiresAt: Date | null;
+    createdAt: Date;
+  }): AgentApiKeyListItem {
+    return {
+      id: row.id,
+      name: row.name,
+      keyPrefix: row.keyPrefix,
+      lastUsedAt: row.lastUsedAt ?? undefined,
+      expiresAt: row.expiresAt ?? undefined,
+      createdAt: row.createdAt,
+    };
+  }
+
   async function createAgentApiKey(data: AgentApiKeyCreateData): Promise<AgentApiKeyCreateResult> {
     try {
-      const AgentApiKey = mongoose.models.AgentApiKey;
       const { key, keyHash, keyPrefix } = await generateApiKey();
 
-      const apiKeyDoc = await AgentApiKey.create({
-        userId: data.userId,
-        name: data.name,
-        keyHash,
-        keyPrefix,
-        expiresAt: data.expiresAt || undefined,
-      });
+      const rows = await getDb()
+        .insert(agentApiKeys)
+        .values({
+          id: newId(),
+          userId: String(data.userId),
+          name: data.name,
+          keyHash,
+          keyPrefix,
+          expiresAt: data.expiresAt ?? null,
+          tenantId: getInsertTenantId(),
+        })
+        .returning(publicAgentApiKeysColumns);
 
+      const row = rows[0];
       return {
-        id: apiKeyDoc._id.toString(),
-        name: apiKeyDoc.name,
+        id: row.id,
+        name: row.name,
         keyPrefix,
         key,
-        createdAt: apiKeyDoc.createdAt,
-        expiresAt: apiKeyDoc.expiresAt,
+        createdAt: row.createdAt,
+        expiresAt: row.expiresAt ?? undefined,
       };
     } catch (error) {
       logger.error('[createAgentApiKey] Error creating API key:', error);
@@ -64,27 +85,35 @@ export function createAgentApiKeyMethods(mongoose: typeof import('mongoose')): {
 
   async function validateAgentApiKey(
     apiKey: string,
-  ): Promise<{ userId: Types.ObjectId; keyId: Types.ObjectId } | null> {
+  ): Promise<{ userId: string; keyId: string } | null> {
     try {
-      const AgentApiKey = mongoose.models.AgentApiKey;
       const keyHash = await hashToken(apiKey);
 
-      const keyDoc = (await AgentApiKey.findOne({ keyHash }).lean()) as IAgentApiKey | null;
+      const rows = await getDb()
+        .select({
+          id: agentApiKeys.id,
+          userId: agentApiKeys.userId,
+          expiresAt: agentApiKeys.expiresAt,
+        })
+        .from(agentApiKeys)
+        .where(eq(agentApiKeys.keyHash, keyHash))
+        .limit(1);
 
-      if (!keyDoc) {
+      if (rows.length === 0) {
         return null;
       }
 
-      if (keyDoc.expiresAt && new Date(keyDoc.expiresAt) < new Date()) {
+      const row = rows[0];
+      if (row.expiresAt && new Date(row.expiresAt) < new Date()) {
         return null;
       }
 
-      await AgentApiKey.updateOne({ _id: keyDoc._id }, { $set: { lastUsedAt: new Date() } });
+      await getDb()
+        .update(agentApiKeys)
+        .set({ lastUsedAt: new Date() })
+        .where(eq(agentApiKeys.id, row.id));
 
-      return {
-        userId: keyDoc.userId,
-        keyId: keyDoc._id as Types.ObjectId,
-      };
+      return { userId: row.userId, keyId: row.id };
     } catch (error) {
       logger.error('[validateAgentApiKey] Error validating API key:', error);
       return null;
@@ -93,19 +122,12 @@ export function createAgentApiKeyMethods(mongoose: typeof import('mongoose')): {
 
   async function listAgentApiKeys(userId: string | Types.ObjectId): Promise<AgentApiKeyListItem[]> {
     try {
-      const AgentApiKey = mongoose.models.AgentApiKey;
-      const keys = (await AgentApiKey.find({ userId })
-        .sort({ createdAt: -1 })
-        .lean()) as unknown as IAgentApiKey[];
-
-      return keys.map((key) => ({
-        id: (key._id as Types.ObjectId).toString(),
-        name: key.name,
-        keyPrefix: key.keyPrefix,
-        lastUsedAt: key.lastUsedAt,
-        expiresAt: key.expiresAt,
-        createdAt: key.createdAt,
-      }));
+      const rows = await getDb()
+        .select(publicAgentApiKeysColumns)
+        .from(agentApiKeys)
+        .where(eq(agentApiKeys.userId, String(userId)))
+        .orderBy(desc(agentApiKeys.createdAt));
+      return rows.map(toListItem);
     } catch (error) {
       logger.error('[listAgentApiKeys] Error listing API keys:', error);
       throw error;
@@ -117,9 +139,11 @@ export function createAgentApiKeyMethods(mongoose: typeof import('mongoose')): {
     userId: string | Types.ObjectId,
   ): Promise<boolean> {
     try {
-      const AgentApiKey = mongoose.models.AgentApiKey;
-      const result = await AgentApiKey.deleteOne({ _id: keyId, userId });
-      return result.deletedCount > 0;
+      const rows = await getDb()
+        .delete(agentApiKeys)
+        .where(and(eq(agentApiKeys.id, String(keyId)), eq(agentApiKeys.userId, String(userId))))
+        .returning({ id: agentApiKeys.id });
+      return rows.length > 0;
     } catch (error) {
       logger.error('[deleteAgentApiKey] Error deleting API key:', error);
       throw error;
@@ -128,9 +152,11 @@ export function createAgentApiKeyMethods(mongoose: typeof import('mongoose')): {
 
   async function deleteAllAgentApiKeys(userId: string | Types.ObjectId): Promise<number> {
     try {
-      const AgentApiKey = mongoose.models.AgentApiKey;
-      const result = await AgentApiKey.deleteMany({ userId });
-      return result.deletedCount;
+      const rows = await getDb()
+        .delete(agentApiKeys)
+        .where(eq(agentApiKeys.userId, String(userId)))
+        .returning({ id: agentApiKeys.id });
+      return rows.length;
     } catch (error) {
       logger.error('[deleteAllAgentApiKeys] Error deleting all API keys:', error);
       throw error;
@@ -142,24 +168,16 @@ export function createAgentApiKeyMethods(mongoose: typeof import('mongoose')): {
     userId: string | Types.ObjectId,
   ): Promise<AgentApiKeyListItem | null> {
     try {
-      const AgentApiKey = mongoose.models.AgentApiKey;
-      const keyDoc = (await AgentApiKey.findOne({
-        _id: keyId,
-        userId,
-      }).lean()) as IAgentApiKey | null;
+      const rows = await getDb()
+        .select(publicAgentApiKeysColumns)
+        .from(agentApiKeys)
+        .where(and(eq(agentApiKeys.id, String(keyId)), eq(agentApiKeys.userId, String(userId))))
+        .limit(1);
 
-      if (!keyDoc) {
+      if (rows.length === 0) {
         return null;
       }
-
-      return {
-        id: (keyDoc._id as Types.ObjectId).toString(),
-        name: keyDoc.name,
-        keyPrefix: keyDoc.keyPrefix,
-        lastUsedAt: keyDoc.lastUsedAt,
-        expiresAt: keyDoc.expiresAt,
-        createdAt: keyDoc.createdAt,
-      };
+      return toListItem(rows[0]);
     } catch (error) {
       logger.error('[getAgentApiKeyById] Error getting API key:', error);
       throw error;

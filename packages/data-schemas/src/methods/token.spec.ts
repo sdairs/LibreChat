@@ -114,6 +114,63 @@ describe('Token Methods - Detailed Tests', () => {
         expect(token.identifier).toBe(tokenData.identifier);
       });
     });
+
+    test('should create an invite token with no userId (user does not exist yet)', async () => {
+      await run(async () => {
+        const token = await methods.createToken({
+          token: 'invite-token-hash',
+          email: 'invitee@example.com',
+          expiresIn: 604800,
+        });
+
+        expect(token).toBeDefined();
+        expect(token.token).toBe('invite-token-hash');
+        expect(token.email).toBe('invitee@example.com');
+
+        const [row] = await listTokens().where(eq(tokens.token, 'invite-token-hash'));
+        expect(row).toBeDefined();
+        expect(row.userId).toBeNull();
+      });
+    });
+
+    test('should treat an explicit null userId the same as absent', async () => {
+      await run(async () => {
+        await methods.createToken({
+          token: 'null-user-token',
+          userId: null,
+          email: 'invitee2@example.com',
+          expiresIn: 604800,
+        });
+
+        const [row] = await listTokens().where(eq(tokens.token, 'null-user-token'));
+        expect(row.userId).toBeNull();
+      });
+    });
+  });
+
+  describe('invite token lifecycle', () => {
+    test('should find and delete an invite token by token+email without a userId', async () => {
+      await run(async () => {
+        await methods.createToken({
+          token: 'invite-hash',
+          email: 'newhire@example.com',
+          expiresIn: 604800,
+        });
+
+        const found = await methods.findToken({
+          token: 'invite-hash',
+          email: 'newhire@example.com',
+        });
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('invite-hash');
+
+        const deleted = await methods.deleteTokens({ token: 'invite-hash' });
+        expect(deleted.deletedCount).toBe(1);
+
+        const remaining = await listTokens();
+        expect(remaining).toHaveLength(0);
+      });
+    });
   });
 
   describe('findToken', () => {
@@ -633,7 +690,7 @@ describe('Token Methods - Detailed Tests', () => {
 
         const remainingTokens = await listTokens();
         expect(remainingTokens).toHaveLength(3);
-        expect(remainingTokens.every((tk) => tk.userId.toString() !== user1Id.toString())).toBe(
+        expect(remainingTokens.every((tk) => tk.userId?.toString() !== user1Id.toString())).toBe(
           true,
         );
       });

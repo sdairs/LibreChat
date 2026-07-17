@@ -1,9 +1,7 @@
-import { Types } from 'mongoose';
 import { logger, hashToken, getRandomValues } from '@librechat/data-schemas';
 
 export interface InviteDeps {
   createToken: (data: {
-    userId: Types.ObjectId;
     email: string;
     token: string;
     createdAt: number;
@@ -21,10 +19,8 @@ export async function createInvite(
     const token = await getRandomValues(32);
     const hash = await hashToken(token);
     const encodedToken = encodeURIComponent(token);
-    const fakeUserId = new Types.ObjectId();
 
     await deps.createToken({
-      userId: fakeUserId,
       email,
       token: hash,
       createdAt: Date.now(),

@@ -1,3 +1,4 @@
+import { and, asc, desc, eq, getTableColumns, ilike, inArray, or, sql } from 'drizzle-orm';
 import {
   ResourceType,
   SKILL_NAME_MAX_LENGTH,
@@ -7,20 +8,17 @@ import {
   SKILL_BODY_MAX_LENGTH,
   SKILL_NAME_PATTERN as SKILL_NAME_PATTERN_SHARED,
 } from 'librechat-data-provider';
+
+import type { SQL } from 'drizzle-orm';
+import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
+import type { Types } from 'mongoose';
 import type { CodeEnvRef } from 'librechat-data-provider';
-import type { Model, Types, FilterQuery } from 'mongoose';
-import type {
-  ISkill,
-  ISkillDocument,
-  ISkillFile,
-  ISkillFileDocument,
-  ISkillSummary,
-} from '~/types/skill';
-import type { IAgent } from '~/types/agent';
-import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
-import { isValidObjectIdString } from '~/utils/objectId';
+import type { ISkill, ISkillFile, ISkillSummary } from '~/types/skill';
+
+import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
+import { agents, skillFiles, skills } from '~/db/schema';
 import { stripYamlTrailingComment } from '~/utils/yaml';
-import { escapeRegExp } from '~/utils/string';
+import { isUuidString } from '~/utils/uuid';
 import logger from '~/config/winston';
 
 /** ---------- Validation helpers (pure) ---------- */
@@ -41,13 +39,6 @@ export type ValidationIssue = {
    * are surfaced on successful responses so the UI can show inline feedback.
    */
   severity?: 'error' | 'warning';
-};
-
-type SkillFileUpsertResult = {
-  value: (ISkillFile & { _id: Types.ObjectId }) | null;
-  lastErrorObject?: {
-    updatedExisting?: boolean;
-  };
 };
 
 /** Partition an issue list into blocking errors and non-blocking warnings. */
@@ -848,21 +839,18 @@ function resolveAlwaysApplyFromInput(
  * catalog — the opposite of the configured scope).
  */
 export async function filterExistingSkillIds(
-  mongoose: typeof import('mongoose'),
+  _mongoose: typeof import('mongoose'),
   skillIds: string[],
 ): Promise<string[]> {
-  const candidates = [
-    ...new Set(skillIds.filter(isValidObjectIdString).map((id) => id.toLowerCase())),
-  ];
+  const candidates = [...new Set(skillIds.filter(isUuidString).map((id) => id.toLowerCase()))];
   if (candidates.length === 0) {
     return [];
   }
-  const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-  const docs = await Skill.find(
-    { _id: { $in: candidates.map((id) => new mongoose.Types.ObjectId(id)) } },
-    { _id: 1 },
-  ).lean<Array<{ _id: Types.ObjectId }>>();
-  const existing = new Set(docs.map((doc) => doc._id.toString()));
+  const rows = await getDb()
+    .select({ id: skills.id })
+    .from(skills)
+    .where(inArray(skills.id, candidates));
+  const existing = new Set(rows.map((row) => row.id));
   return candidates.filter((id) => existing.has(id));
 }
 
@@ -891,7 +879,7 @@ export function validateAlwaysApplyInBody(body: string | undefined): ValidationI
 }
 
 export function createSkillMethods(
-  mongoose: typeof import('mongoose'),
+  _mongoose: typeof import('mongoose'),
   deps: SkillDeps,
 ): {
   createSkill: (data: CreateSkillInput) => Promise<CreateSkillResult>;
@@ -970,28 +958,130 @@ export function createSkillMethods(
       codeEnvRef: CodeEnvRef;
     }>,
   ) => Promise<{ matchedCount: number; modifiedCount: number }>;
+  /**
+   * Narrows candidate skill ids to those backed by an existing Skill row (existence-only, no ACL).
+   * Exposed on the method set so `api/` sites that previously read `mongoose.models.Skill` directly
+   * (SkillStatesController orphan pruning) reach the PG DAL instead.
+   */
+  filterExistingSkillIds: (skillIds: string[]) => Promise<string[]>;
 } {
-  const { ObjectId } = mongoose.Types;
+  type SkillRow = typeof skills.$inferSelect;
+  type SkillFileRow = typeof skillFiles.$inferSelect;
 
-  function buildSkillFilter(
-    params: Pick<ListSkillsByAccessParams, 'accessibleIds' | 'category' | 'search'>,
-  ): FilterQuery<ISkillDocument> {
-    const filter: FilterQuery<ISkillDocument> = {
-      _id: { $in: params.accessibleIds },
-    };
-    if (params.category && params.category.length > 0) {
-      filter.category = params.category;
-    }
-    if (params.search && params.search.length > 0) {
-      const rx = new RegExp(escapeRegExp(params.search), 'i');
-      filter.$or = [{ name: rx }, { description: rx }, { displayTitle: rx }];
-    }
-    return filter;
+  /**
+   * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape here and
+   * presented as the P0 client-contract type (a plain object with string ids at runtime).
+   */
+  function toLean<T>(value: object): T {
+    return value as T;
   }
 
-  function decodeCursor(
-    cursor: string | null | undefined,
-  ): { updatedAt: Date; _id: Types.ObjectId } | null {
+  /** Maps a `skills` row to the lean `ISkill` read contract (`id`→`_id` uuid string, `null`s dropped). */
+  function toSkillDoc(row: SkillRow): ISkill & { _id: Types.ObjectId } {
+    return toLean<ISkill & { _id: Types.ObjectId }>(
+      stripNulls({
+        _id: row.id,
+        name: row.name,
+        displayTitle: row.displayTitle,
+        description: row.description,
+        body: row.body,
+        frontmatter: row.frontmatter,
+        disableModelInvocation: row.disableModelInvocation,
+        userInvocable: row.userInvocable,
+        allowedTools: row.allowedTools,
+        category: row.category,
+        author: row.author,
+        authorName: row.authorName,
+        version: row.version,
+        source: row.source,
+        sourceMetadata: row.sourceMetadata,
+        fileCount: row.fileCount,
+        alwaysApply: row.alwaysApply,
+        tenantId: row.tenantId,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      }),
+    );
+  }
+
+  /**
+   * Maps a `skill_files` row to the lean `ISkillFile` read contract (`id`→`_id`, `file_id` keeps its
+   * snake-case contract name, `null`s dropped). `content` is elided unless `includeContent` (parity
+   * with the Mongo `select('-content')` projection on list reads).
+   */
+  function toSkillFileDoc(
+    row: SkillFileRow,
+    options: { includeContent: boolean },
+  ): ISkillFile & { _id: Types.ObjectId } {
+    return toLean<ISkillFile & { _id: Types.ObjectId }>(
+      stripNulls({
+        _id: row.id,
+        skillId: row.skillId,
+        relativePath: row.relativePath,
+        file_id: row.fileId,
+        filename: row.filename,
+        filepath: row.filepath,
+        storageKey: row.storageKey,
+        storageRegion: row.storageRegion,
+        source: row.source,
+        sourceMetadata: row.sourceMetadata,
+        mimeType: row.mimeType,
+        bytes: row.bytes,
+        category: row.category,
+        isExecutable: row.isExecutable,
+        author: row.author,
+        content: options.includeContent ? row.content : null,
+        isBinary: row.isBinary,
+        codeEnvRef: row.codeEnvRef,
+        tenantId: row.tenantId,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      }),
+    );
+  }
+
+  /** Escapes `LIKE`/`ILIKE` wildcards so a user's search term matches literally. */
+  function escapeLike(value: string): string {
+    return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  }
+
+  /** Builds a `'{...}'::text[]` literal body (avoids array-parameter binding ambiguity). */
+  function textArrayLiteral(values: string[]): string {
+    return `{${values.map((v) => `"${v.replace(/(["\\])/g, '\\$1')}"`).join(',')}}`;
+  }
+
+  /** Resolves the `tenant_id` to persist/match: an explicit param wins, else the ambient context. */
+  function resolveTenant(tenantId?: string | null): string {
+    return tenantId ?? getInsertTenantId();
+  }
+
+  /** Builds the accessible-ids + optional category/search `WHERE` predicates for skill listings. */
+  function buildSkillConds(
+    params: Pick<ListSkillsByAccessParams, 'accessibleIds' | 'category' | 'search'>,
+  ): SQL[] {
+    const conds: SQL[] = [
+      inArray(
+        skills.id,
+        params.accessibleIds.map((id) => String(id)),
+      ),
+    ];
+    if (params.category && params.category.length > 0) {
+      conds.push(eq(skills.category, params.category));
+    }
+    if (params.search && params.search.length > 0) {
+      const pattern = `%${escapeLike(params.search)}%`;
+      conds.push(
+        or(
+          ilike(skills.name, pattern),
+          ilike(skills.description, pattern),
+          ilike(skills.displayTitle, pattern),
+        )!,
+      );
+    }
+    return conds;
+  }
+
+  function decodeCursor(cursor: string | null | undefined): { updatedAt: Date; id: string } | null {
     if (!cursor || cursor === 'undefined' || cursor === 'null') {
       return null;
     }
@@ -1004,21 +1094,26 @@ export function createSkillMethods(
         !decoded.updatedAt ||
         !decoded._id ||
         Number.isNaN(new Date(decoded.updatedAt).getTime()) ||
-        !isValidObjectIdString(decoded._id)
+        !isUuidString(decoded._id)
       ) {
         return null;
       }
-      return { updatedAt: new Date(decoded.updatedAt), _id: new ObjectId(decoded._id) };
+      return { updatedAt: new Date(decoded.updatedAt), id: decoded._id };
     } catch (error) {
       logger.warn(`[skill.decodeCursor] Invalid cursor: ${(error as Error).message}`);
       return null;
     }
   }
 
-  function encodeCursor(row: { updatedAt: Date; _id: Types.ObjectId }): string {
+  function encodeCursor(row: { updatedAt: Date; id: string }): string {
     return Buffer.from(
-      JSON.stringify({ updatedAt: row.updatedAt.toISOString(), _id: row._id.toString() }),
+      JSON.stringify({ updatedAt: row.updatedAt.toISOString(), _id: row.id }),
     ).toString('base64');
+  }
+
+  /** Keyset predicate: rows strictly after the cursor under `(updated_at DESC, id ASC)` ordering. */
+  function cursorPredicate(cursor: { updatedAt: Date; id: string }): SQL {
+    return sql`(${skills.updatedAt} < ${cursor.updatedAt} OR (${skills.updatedAt} = ${cursor.updatedAt} AND ${skills.id} > ${cursor.id}))`;
   }
 
   async function createSkill(data: CreateSkillInput): Promise<CreateSkillResult> {
@@ -1062,64 +1157,68 @@ export function createSkillMethods(
       throw error;
     }
 
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-
-    // Application-level uniqueness check on (name, author, tenantId).
-    // The unique index in the schema is the persistent guarantee, but Mongoose
-    // creates indexes asynchronously and tests can race ahead of index creation,
-    // so we also enforce it here for deterministic behavior and a clean error.
-    const existing = await Skill.findOne({
-      name: data.name,
-      author: data.author,
-      tenantId: data.tenantId ?? null,
-    })
-      .select('_id')
-      .lean();
-    if (existing) {
+    // Application-level uniqueness check on (name, author, tenantId). The unique index is the
+    // persistent guarantee; this pre-check produces the fabricated name-conflict contract (p2-
+    // conventions §3) — `code = 11000` (Mongo dup-key parity) and `sqlState = '23505'` (PG parity).
+    const tenantId = resolveTenant(data.tenantId);
+    const existing = await getDb()
+      .select({ id: skills.id })
+      .from(skills)
+      .where(
+        and(
+          eq(skills.name, data.name),
+          eq(skills.author, String(data.author)),
+          eq(skills.tenantId, tenantId),
+        ),
+      )
+      .limit(1);
+    if (existing.length > 0) {
       const error = new Error(`A skill with name "${data.name}" already exists for this author`);
       (error as Error & { code?: string | number }).code = 11000;
+      (error as Error & { sqlState?: string }).sqlState = '23505';
       throw error;
     }
 
     const derived = deriveStructuredFrontmatterFields(data.frontmatter);
-    const doc = await Skill.create({
-      name: data.name,
-      displayTitle: data.displayTitle,
-      description: data.description,
-      body: data.body ?? '',
-      frontmatter: data.frontmatter ?? {},
-      category: data.category ?? '',
-      author: data.author,
-      authorName: data.authorName,
-      version: 1,
-      source: data.source ?? 'inline',
-      sourceMetadata: data.sourceMetadata,
-      fileCount: 0,
-      alwaysApply: resolveAlwaysApplyFromInput(
-        data.alwaysApply,
-        data.frontmatter,
-        data.body,
-        false,
-        bodyAlwaysApply,
-      ),
-      tenantId: data.tenantId,
-      ...derived,
-    });
-    return {
-      skill: doc.toObject() as unknown as ISkill & { _id: Types.ObjectId },
-      warnings,
-    };
+    const [row] = await getDb()
+      .insert(skills)
+      .values({
+        id: newId(),
+        name: data.name,
+        displayTitle: data.displayTitle,
+        description: data.description,
+        body: data.body ?? '',
+        frontmatter: data.frontmatter ?? {},
+        category: data.category ?? '',
+        author: String(data.author),
+        authorName: data.authorName,
+        version: 1,
+        source: data.source ?? 'inline',
+        sourceMetadata: data.sourceMetadata,
+        fileCount: 0,
+        alwaysApply: resolveAlwaysApplyFromInput(
+          data.alwaysApply,
+          data.frontmatter,
+          data.body,
+          false,
+          bodyAlwaysApply,
+        ),
+        tenantId,
+        ...derived,
+      })
+      .returning();
+    return { skill: toSkillDoc(row), warnings };
   }
 
   async function getSkillById(
     id: string | Types.ObjectId,
   ): Promise<(ISkill & { _id: Types.ObjectId }) | null> {
-    if (typeof id === 'string' && !isValidObjectIdString(id)) {
+    const idStr = typeof id === 'string' ? id : String(id);
+    if (!isUuidString(idStr)) {
       return null;
     }
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-    const doc = await Skill.findById(id).lean();
-    return (doc as unknown as (ISkill & { _id: Types.ObjectId }) | null) ?? null;
+    const [row] = await getDb().select().from(skills).where(eq(skills.id, idStr)).limit(1);
+    return row ? toSkillDoc(row) : null;
   }
 
   async function getSkillByName(
@@ -1149,32 +1248,33 @@ export function createSkillMethods(
       preferModelInvocable?: boolean;
     },
   ): Promise<(ISkill & { _id: Types.ObjectId }) | null> {
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
+    const ids = accessibleIds.map((id) => String(id));
     const preferUserInvocable = options?.preferUserInvocable === true;
     const preferModelInvocable = options?.preferModelInvocable === true;
     /* Single-doc fast path when no preference is requested — preserves
        the previous performance characteristics for callers that just
        want "newest match". */
     if (!preferUserInvocable && !preferModelInvocable) {
-      const doc = await Skill.findOne({ name, _id: { $in: accessibleIds } })
-        .sort({ updatedAt: -1 })
-        .lean();
-      return backfillDerivedFromFrontmatter(
-        (doc as unknown as (ISkill & { _id: Types.ObjectId }) | null) ?? null,
-      );
+      const [row] = await getDb()
+        .select()
+        .from(skills)
+        .where(and(eq(skills.name, name), inArray(skills.id, ids)))
+        .orderBy(desc(skills.updatedAt))
+        .limit(1);
+      return row ? backfillDerivedFromFrontmatter(toSkillDoc(row)) : null;
     }
     /* Multi-doc path: fetch all matching docs (typically 1, rarely 2+
        across same-name duplicates) and pick the first satisfying the
        caller's preference; fall back to newest. */
-    const docs = (await Skill.find({ name, _id: { $in: accessibleIds } })
-      .sort({ updatedAt: -1 })
-      .lean()) as unknown as Array<ISkill & { _id: Types.ObjectId }>;
-    if (docs.length === 0) {
+    const rows = await getDb()
+      .select()
+      .from(skills)
+      .where(and(eq(skills.name, name), inArray(skills.id, ids)))
+      .orderBy(desc(skills.updatedAt));
+    if (rows.length === 0) {
       return null;
     }
-    for (const doc of docs) {
-      backfillDerivedFromFrontmatter(doc);
-    }
+    const docs = rows.map((row) => backfillDerivedFromFrontmatter(toSkillDoc(row))!);
     const preferred = docs.find((d) => {
       if (preferUserInvocable && d.userInvocable === false) {
         return false;
@@ -1190,148 +1290,131 @@ export function createSkillMethods(
   async function getAuthorSkillByName(
     params: GetAuthorSkillByNameParams,
   ): Promise<(ISkill & { _id: Types.ObjectId }) | null> {
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-    const doc = await Skill.findOne({
-      name: params.name,
-      author: params.author,
-      tenantId: params.tenantId ?? null,
-    })
-      .sort({ updatedAt: -1 })
-      .lean();
-    return backfillDerivedFromFrontmatter(
-      (doc as unknown as (ISkill & { _id: Types.ObjectId }) | null) ?? null,
-    );
+    const [row] = await getDb()
+      .select()
+      .from(skills)
+      .where(
+        and(
+          eq(skills.name, params.name),
+          eq(skills.author, String(params.author)),
+          eq(skills.tenantId, resolveTenant(params.tenantId)),
+        ),
+      )
+      .orderBy(desc(skills.updatedAt))
+      .limit(1);
+    return row ? backfillDerivedFromFrontmatter(toSkillDoc(row)) : null;
   }
 
   async function listSkillsByAccess(
     params: ListSkillsByAccessParams,
   ): Promise<ListSkillsByAccessResult> {
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
     const limit = Math.min(Math.max(1, params.limit || 20), 100);
-
-    const baseFilter = buildSkillFilter(params);
+    const conds = buildSkillConds(params);
     const cursor = decodeCursor(params.cursor);
-
-    let filter: FilterQuery<ISkillDocument> = baseFilter;
     if (cursor) {
-      const cursorCondition: FilterQuery<ISkillDocument> = {
-        $or: [
-          { updatedAt: { $lt: cursor.updatedAt } },
-          { updatedAt: cursor.updatedAt, _id: { $gt: cursor._id } },
-        ],
-      };
-      filter = { $and: [baseFilter, cursorCondition] };
+      conds.push(cursorPredicate(cursor));
     }
 
-    const rows = await Skill.find(filter)
-      .sort({ updatedAt: -1, _id: 1 })
-      .limit(limit + 1)
-      /* `frontmatter` is deliberately NOT projected: the structured
-         columns (disableModelInvocation / userInvocable / allowedTools /
-         alwaysApply) are always populated by `createSkill` / `updateSkill`
-         going forward, and the branch this code ships on never shipped
-         to main — so no legacy rows exist that would need a frontmatter
-         read-time backfill on summaries. Skipping it saves ~2KB/skill ×
-         100/page of wire traffic. `backfillDerivedFromFrontmatter` is
-         still called below as defensive code; it short-circuits when
-         `frontmatter` is undefined. */
-      .select(
-        'name displayTitle description category author authorName version source sourceMetadata fileCount alwaysApply tenantId disableModelInvocation userInvocable allowedTools createdAt updatedAt',
-      )
-      .lean();
-
-    /* Defensive read-time fallback. With `frontmatter` excluded from the
-       projection, the helper short-circuits immediately; kept in the loop
-       so a future projection change (or legacy rows appearing via a
-       migration) continues to get runtime-column restoration for free. */
-    for (const row of rows) {
-      backfillDerivedFromFrontmatter(row as unknown as ISkill);
-    }
+    /* `body` and `frontmatter` are deliberately NOT projected (summary payload). The structured
+       columns are always populated by `createSkill` / `updateSkill`, so no read-time frontmatter
+       backfill is needed on summaries. */
+    const rows = await getDb()
+      .select({
+        id: skills.id,
+        name: skills.name,
+        displayTitle: skills.displayTitle,
+        description: skills.description,
+        category: skills.category,
+        author: skills.author,
+        authorName: skills.authorName,
+        version: skills.version,
+        source: skills.source,
+        sourceMetadata: skills.sourceMetadata,
+        fileCount: skills.fileCount,
+        alwaysApply: skills.alwaysApply,
+        tenantId: skills.tenantId,
+        disableModelInvocation: skills.disableModelInvocation,
+        userInvocable: skills.userInvocable,
+        allowedTools: skills.allowedTools,
+        createdAt: skills.createdAt,
+        updatedAt: skills.updatedAt,
+      })
+      .from(skills)
+      .where(and(...conds))
+      .orderBy(desc(skills.updatedAt), asc(skills.id))
+      .limit(limit + 1);
 
     const has_more = rows.length > limit;
     const sliced = has_more ? rows.slice(0, limit) : rows;
     const last = sliced[sliced.length - 1];
     const after =
-      has_more && last
-        ? encodeCursor({
-            updatedAt: last.updatedAt as Date,
-            _id: last._id as Types.ObjectId,
-          })
-        : null;
+      has_more && last ? encodeCursor({ updatedAt: last.updatedAt, id: last.id }) : null;
 
-    return {
-      skills: sliced as unknown as Array<ISkillSummary & { _id: Types.ObjectId }>,
-      has_more,
-      after,
-    };
+    const summaries = sliced.map((row) => {
+      const { id, ...rest } = row;
+      return toLean<ISkillSummary & { _id: Types.ObjectId }>(stripNulls({ ...rest, _id: id }));
+    });
+    return { skills: summaries, has_more, after };
   }
 
   async function listAlwaysApplySkills(
     params: ListAlwaysApplySkillsParams,
   ): Promise<ListAlwaysApplySkillsResult> {
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
     if (!params.accessibleIds.length) {
       return { skills: [], has_more: false, after: null };
     }
     const limit = Math.min(Math.max(1, params.limit || 20), 100);
-
-    const baseFilter: FilterQuery<ISkillDocument> = {
-      _id: { $in: params.accessibleIds },
-      alwaysApply: true,
-    };
+    const conds: SQL[] = [
+      inArray(
+        skills.id,
+        params.accessibleIds.map((id) => String(id)),
+      ),
+      eq(skills.alwaysApply, true),
+    ];
     const cursor = decodeCursor(params.cursor);
-
-    let filter: FilterQuery<ISkillDocument> = baseFilter;
     if (cursor) {
-      const cursorCondition: FilterQuery<ISkillDocument> = {
-        $or: [
-          { updatedAt: { $lt: cursor.updatedAt } },
-          { updatedAt: cursor.updatedAt, _id: { $gt: cursor._id } },
-        ],
-      };
-      filter = { $and: [baseFilter, cursorCondition] };
+      conds.push(cursorPredicate(cursor));
     }
 
-    const rows = await Skill.find(filter)
-      .sort({ updatedAt: -1, _id: 1 })
-      .limit(limit + 1)
-      .select('name body author updatedAt allowedTools')
-      .lean();
+    const rows = await getDb()
+      .select({
+        id: skills.id,
+        name: skills.name,
+        body: skills.body,
+        author: skills.author,
+        updatedAt: skills.updatedAt,
+        allowedTools: skills.allowedTools,
+      })
+      .from(skills)
+      .where(and(...conds))
+      .orderBy(desc(skills.updatedAt), asc(skills.id))
+      .limit(limit + 1);
 
     const has_more = rows.length > limit;
     const sliced = has_more ? rows.slice(0, limit) : rows;
     const last = sliced[sliced.length - 1];
     const after =
-      has_more && last
-        ? encodeCursor({
-            updatedAt: last.updatedAt as Date,
-            _id: last._id as Types.ObjectId,
-          })
-        : null;
+      has_more && last ? encodeCursor({ updatedAt: last.updatedAt, id: last.id }) : null;
 
     /**
-     * `allowedTools` is projected alongside `name`/`body`/`author` so the
-     * always-apply prime pipeline (post-Phase 6) can union skill-declared
-     * tool allowlists into the agent's effective tool set for the turn —
-     * same symmetry as the manual-prime path, which reads the column off
-     * `getSkillByName`. Older rows predating the column show up with
-     * `allowedTools === undefined` (the backfill helper runs on those at
-     * read time elsewhere; per-turn priming is fine with undefined).
+     * `allowedTools` is projected alongside `name`/`body`/`author` so the always-apply prime
+     * pipeline can union skill-declared tool allowlists into the agent's effective tool set for
+     * the turn — same symmetry as the manual-prime path. `stripNulls` drops a NULL `allowedTools`
+     * so it reads back as absent (Mongo `undefined` parity).
      */
-    const skills = sliced.map((row) => {
-      const result: ListAlwaysApplySkillsResult['skills'][number] = {
-        _id: row._id as Types.ObjectId,
-        name: row.name,
-        body: row.body ?? '',
-        author: row.author as Types.ObjectId,
-      };
-      if (row.allowedTools !== undefined) {
-        result.allowedTools = row.allowedTools;
-      }
-      return result;
-    });
+    const skillsOut = sliced.map((row) =>
+      toLean<ListAlwaysApplySkillsResult['skills'][number]>(
+        stripNulls({
+          _id: row.id,
+          name: row.name,
+          body: row.body ?? '',
+          author: row.author,
+          allowedTools: row.allowedTools,
+        }),
+      ),
+    );
 
-    return { skills, has_more, after };
+    return { skills: skillsOut, has_more, after };
   }
 
   async function updateSkill(params: {
@@ -1340,7 +1423,7 @@ export function createSkillMethods(
     update: UpdateSkillInput;
   }): Promise<UpdateSkillResult> {
     const { id, expectedVersion, update } = params;
-    if (!isValidObjectIdString(id)) {
+    if (!isUuidString(id)) {
       return { status: 'not_found' };
     }
 
@@ -1386,33 +1469,27 @@ export function createSkillMethods(
       throw error;
     }
 
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-    const setPayload: Record<string, unknown> = {};
-    const unsetPayload: Record<string, ''> = {};
-    if (update.name !== undefined) setPayload.name = update.name;
-    if (update.displayTitle !== undefined) setPayload.displayTitle = update.displayTitle;
-    if (update.description !== undefined) setPayload.description = update.description;
-    if (update.body !== undefined) setPayload.body = update.body;
-    if (update.source !== undefined) setPayload.source = update.source;
-    if (update.sourceMetadata !== undefined) setPayload.sourceMetadata = update.sourceMetadata;
+    const setValues: PgUpdateSetSource<typeof skills> = {};
+    if (update.name !== undefined) setValues.name = update.name;
+    if (update.displayTitle !== undefined) setValues.displayTitle = update.displayTitle;
+    if (update.description !== undefined) setValues.description = update.description;
+    if (update.body !== undefined) setValues.body = update.body;
+    if (update.source !== undefined) setValues.source = update.source;
+    if (update.sourceMetadata !== undefined) setValues.sourceMetadata = update.sourceMetadata;
     if (update.frontmatter !== undefined) {
-      setPayload.frontmatter = update.frontmatter;
+      setValues.frontmatter = update.frontmatter;
       /**
-       * Derived columns track frontmatter — when frontmatter changes, the
-       * derived view must follow. Fields the new frontmatter omits are
-       * unset (back to schema default) so removing `disable-model-invocation`
-       * from a SKILL.md re-enables model invocation on the next save.
+       * Derived columns track frontmatter — when frontmatter changes, the derived view must
+       * follow. Fields the new frontmatter omits reset to the column default (`disableModelInvocation`
+       * → false, `userInvocable` → true) or NULL (`allowedTools`), so removing
+       * `disable-model-invocation` from a SKILL.md re-enables model invocation on the next save.
        */
       const derived = deriveStructuredFrontmatterFields(update.frontmatter);
-      for (const key of ['disableModelInvocation', 'userInvocable', 'allowedTools'] as const) {
-        if (derived[key] !== undefined) {
-          setPayload[key] = derived[key];
-        } else {
-          unsetPayload[key] = '';
-        }
-      }
+      setValues.disableModelInvocation = derived.disableModelInvocation ?? false;
+      setValues.userInvocable = derived.userInvocable ?? true;
+      setValues.allowedTools = derived.allowedTools ?? null;
     }
-    if (update.category !== undefined) setPayload.category = update.category;
+    if (update.category !== undefined) setValues.category = update.category;
     /**
      * Keep the indexed `alwaysApply` column in sync with whatever the update
      * is carrying: an explicit top-level `alwaysApply` always wins; a
@@ -1467,38 +1544,24 @@ export function createSkillMethods(
       }
     }
     if (derivedAlwaysApply !== undefined) {
-      setPayload.alwaysApply = derivedAlwaysApply;
+      setValues.alwaysApply = derivedAlwaysApply;
     }
 
-    const updateOps: Record<string, unknown> = {
-      $set: setPayload,
-      $inc: { version: 1 },
-    };
-    if (Object.keys(unsetPayload).length > 0) {
-      updateOps.$unset = unsetPayload;
-    }
-    const result = await Skill.findOneAndUpdate(
-      { _id: new ObjectId(id), version: expectedVersion },
-      updateOps,
-      { new: true },
-    ).lean();
+    const [row] = await getDb()
+      .update(skills)
+      .set({ ...setValues, version: sql`${skills.version} + 1` })
+      .where(and(eq(skills.id, id), eq(skills.version, expectedVersion)))
+      .returning();
 
-    if (result) {
-      return {
-        status: 'updated',
-        skill: result as unknown as ISkill & { _id: Types.ObjectId },
-        warnings,
-      };
+    if (row) {
+      return { status: 'updated', skill: toSkillDoc(row), warnings };
     }
 
-    const current = await Skill.findById(id).lean();
+    const [current] = await getDb().select().from(skills).where(eq(skills.id, id)).limit(1);
     if (!current) {
       return { status: 'not_found' };
     }
-    return {
-      status: 'conflict',
-      current: current as unknown as ISkill & { _id: Types.ObjectId },
-    };
+    return { status: 'conflict', current: toSkillDoc(current) };
   }
 
   /**
@@ -1523,18 +1586,27 @@ export function createSkillMethods(
       return;
     }
     const ids = skillIds.map((id) => id.toLowerCase());
-    const Agent = mongoose.models.Agent as Model<IAgent>;
+    const arr = sql`${textArrayLiteral(ids)}::text[]`;
     try {
-      await Agent.updateMany(
-        { skills: { $in: ids, $not: { $elemMatch: { $nin: ids } } } },
-        { $set: { skills: [], skills_enabled: false } },
-        { timestamps: false },
-      );
-      await Agent.updateMany(
-        { skills: { $in: ids } },
-        { $pull: { skills: { $in: ids } } },
-        { timestamps: false },
-      );
+      const db = getDb();
+      /* Agents whose ENTIRE allowlist ⊆ deleted ids fail closed (empty + disabled). No-bump:
+         `updated_at = updated_at` preserves the cursor-ordering column (p2-schema §1.4). */
+      await db
+        .update(agents)
+        .set({
+          skills: sql`'{}'::text[]`,
+          skillsEnabled: false,
+          updatedAt: sql`${agents.updatedAt}`,
+        })
+        .where(sql`cardinality(${agents.skills}) >= 1 AND ${agents.skills} <@ ${arr}`);
+      /* Remaining agents (mixed allowlists): pull just the deleted ids. */
+      await db
+        .update(agents)
+        .set({
+          skills: sql`COALESCE((SELECT array_agg(s) FROM unnest(${agents.skills}) AS s WHERE s <> ALL(${arr})), '{}'::text[])`,
+          updatedAt: sql`${agents.updatedAt}`,
+        })
+        .where(sql`${agents.skills} && ${arr}`);
     } catch (error) {
       logger.error(
         '[removeSkillsFromAgentAllowlists] Error pruning agent skill allowlists:',
@@ -1544,21 +1616,18 @@ export function createSkillMethods(
   }
 
   async function deleteSkill(id: string): Promise<{ deleted: boolean }> {
-    if (!isValidObjectIdString(id)) {
+    if (!isUuidString(id)) {
       return { deleted: false };
     }
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-    const SkillFile = mongoose.models.SkillFile as Model<ISkillFileDocument>;
-    const objectId = new ObjectId(id);
-    const res = await Skill.deleteOne({ _id: objectId });
-    if (!res.deletedCount) {
+    /* `skill_files` cascade with the row via FK ON DELETE CASCADE (p2-schema §2d). */
+    const deleted = await getDb()
+      .delete(skills)
+      .where(eq(skills.id, id))
+      .returning({ id: skills.id });
+    if (deleted.length === 0) {
       return { deleted: false };
     }
-    /** Prune allowlists immediately after the Skill row is gone: if the
-     *  SkillFile cleanup below throws, a retry exits early on
-     *  `deletedCount === 0` and would never reach a later prune. */
     await removeSkillsFromAgentAllowlists([id]);
-    await SkillFile.deleteMany({ skillId: objectId });
     try {
       await deps.removeAllPermissions({ resourceType: ResourceType.SKILL, resourceId: id });
     } catch (error) {
@@ -1568,29 +1637,30 @@ export function createSkillMethods(
   }
 
   async function deleteUserSkills(userId: Types.ObjectId | string): Promise<number> {
-    const userObjectId = typeof userId === 'string' ? new ObjectId(userId) : userId;
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-    const soleOwned = await deps.getSoleOwnedResourceIds(userObjectId, ResourceType.SKILL);
+    const soleOwned = await deps.getSoleOwnedResourceIds(
+      userId as Types.ObjectId,
+      ResourceType.SKILL,
+    );
     if (soleOwned.length === 0) {
       return 0;
     }
-    const SkillFile = mongoose.models.SkillFile as Model<ISkillFileDocument>;
-    await SkillFile.deleteMany({ skillId: { $in: soleOwned } });
-    const res = await Skill.deleteMany({ _id: { $in: soleOwned } });
-    await removeSkillsFromAgentAllowlists(soleOwned.map((rid) => rid.toString()));
+    const ids = soleOwned.map((rid) => String(rid));
+    /* `skill_files` cascade with the rows via FK ON DELETE CASCADE. */
+    const deleted = await getDb()
+      .delete(skills)
+      .where(inArray(skills.id, ids))
+      .returning({ id: skills.id });
+    await removeSkillsFromAgentAllowlists(ids);
     await Promise.allSettled(
-      soleOwned.map((rid) =>
+      ids.map((rid) =>
         deps
-          .removeAllPermissions({
-            resourceType: ResourceType.SKILL,
-            resourceId: rid.toString(),
-          })
+          .removeAllPermissions({ resourceType: ResourceType.SKILL, resourceId: rid })
           .catch((error) =>
             logger.error(`[deleteUserSkills] Error removing permissions for ${rid}:`, error),
           ),
       ),
     );
-    return res.deletedCount ?? 0;
+    return deleted.length;
   }
 
   async function findSkillBySourceIdentity(params: {
@@ -1598,72 +1668,66 @@ export function createSkillMethods(
     upstreamId: string;
     tenantId?: string;
   }): Promise<(ISkill & { _id: Types.ObjectId }) | null> {
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-    const tenantFilter: FilterQuery<ISkillDocument> = params.tenantId
-      ? { tenantId: params.tenantId }
-      : { $or: [{ tenantId: { $exists: false } }, { tenantId: null }] };
-    const doc = await Skill.findOne({
-      source: params.source,
-      'sourceMetadata.upstreamId': params.upstreamId,
-      ...tenantFilter,
-    }).lean();
-    return (doc as unknown as (ISkill & { _id: Types.ObjectId }) | null) ?? null;
+    const [row] = await getDb()
+      .select()
+      .from(skills)
+      .where(
+        and(
+          eq(skills.source, params.source),
+          sql`${skills.sourceMetadata}->>'upstreamId' = ${params.upstreamId}`,
+          eq(skills.tenantId, resolveTenant(params.tenantId)),
+        ),
+      )
+      .limit(1);
+    return row ? toSkillDoc(row) : null;
   }
 
   async function listSkillsBySource(params: {
     source: 'github' | 'notion';
     sourceId: string;
   }): Promise<Array<ISkill & { _id: Types.ObjectId }>> {
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-    const rows = await Skill.find({
-      source: params.source,
-      'sourceMetadata.sourceId': params.sourceId,
-    }).lean();
-    return rows as unknown as Array<ISkill & { _id: Types.ObjectId }>;
+    const rows = await getDb()
+      .select()
+      .from(skills)
+      .where(
+        and(
+          eq(skills.source, params.source),
+          sql`${skills.sourceMetadata}->>'sourceId' = ${params.sourceId}`,
+        ),
+      );
+    return rows.map(toSkillDoc);
   }
 
   /**
-   * Atomically bumps `Skill.version` and adjusts `fileCount` by `delta`.
-   * `delta` is `+1` when a new file is inserted, `-1` when one is deleted, and
-   * `0` when an existing file is replaced in place.
-   *
-   * NOTE on consistency: this runs as a **separate** MongoDB operation from
-   * the `upsertSkillFile` / `deleteSkillFile` that triggers it. MongoDB only
-   * provides multi-document ACID via transactions (which require a replica
-   * set), and LibreChat does not currently require that deployment shape. In
-   * the rare case where a SkillFile write succeeds but the subsequent
-   * `findByIdAndUpdate` here fails (connection drop, primary failover mid-
-   * request), the `fileCount` on the parent Skill will drift from the true
-   * row count until the next successful upsert/delete corrects it. Options if
-   * this ever shows up in practice:
-   *   - wrap both ops in a transaction (requires a replica set)
-   *   - periodic reconciliation: `fileCount = count(skill_files where skillId = ?)`
-   *   - treat `fileCount` as advisory and recompute on read when accuracy
-   *     matters
-   * For phase 1, skill files are stubbed at the upload boundary, so the risk
-   * window doesn't open in practice.
+   * Atomically bumps `skills.version` and adjusts `file_count` by `delta` in one UPDATE (`delta` is
+   * `+1` on insert, `-1` on delete, `0` on in-place replace). `updated_at` bumps via `$onUpdate`
+   * (parity with the Mongo `timestamps: true` behavior on the file-count write).
    */
   async function bumpSkillVersionAndAdjustFileCount(
     skillId: Types.ObjectId | string,
     delta: number,
   ): Promise<void> {
-    const Skill = mongoose.models.Skill as Model<ISkillDocument>;
-    const updateOps: Record<string, Record<string, number>> = { $inc: { version: 1 } };
+    const setValues: PgUpdateSetSource<typeof skills> = {
+      version: sql`${skills.version} + 1`,
+    };
     if (delta !== 0) {
-      updateOps.$inc.fileCount = delta;
+      setValues.fileCount = sql`${skills.fileCount} + ${delta}`;
     }
-    await Skill.findByIdAndUpdate(skillId, updateOps);
+    await getDb()
+      .update(skills)
+      .set(setValues)
+      .where(eq(skills.id, String(skillId)));
   }
 
   async function listSkillFiles(
     skillId: Types.ObjectId | string,
   ): Promise<Array<ISkillFile & { _id: Types.ObjectId }>> {
-    const SkillFile = mongoose.models.SkillFile as Model<ISkillFileDocument>;
-    const rows = await SkillFile.find({ skillId })
-      .select('-content')
-      .sort({ relativePath: 1 })
-      .lean();
-    return rows as unknown as Array<ISkillFile & { _id: Types.ObjectId }>;
+    const rows = await getDb()
+      .select()
+      .from(skillFiles)
+      .where(eq(skillFiles.skillId, String(skillId)))
+      .orderBy(asc(skillFiles.relativePath));
+    return rows.map((row) => toSkillFileDoc(row, { includeContent: false }));
   }
 
   async function upsertSkillFile(
@@ -1676,64 +1740,96 @@ export function createSkillMethods(
       (error as Error & { code?: string }).code = 'SKILL_FILE_VALIDATION_FAILED';
       throw error;
     }
-    const SkillFile = mongoose.models.SkillFile as Model<ISkillFileDocument>;
     const category = inferSkillFileCategory(row.relativePath);
-    const result = (await SkillFile.findOneAndUpdate(
-      { skillId: row.skillId, relativePath: row.relativePath },
-      {
-        $set: {
-          skillId: row.skillId,
-          relativePath: row.relativePath,
-          file_id: row.file_id,
+    /* A re-upload replaces the row's contents, so `content`/`is_binary`/`code_env_ref` are cleared
+       (NULL) on both the insert and conflict-update paths — a stale cache pointer would resolve to
+       the OLD bytes. `xmax = 0` distinguishes a fresh insert (delta +1) from a replace (delta 0). */
+    const [saved] = await getDb()
+      .insert(skillFiles)
+      .values({
+        id: newId(),
+        skillId: String(row.skillId),
+        relativePath: row.relativePath,
+        fileId: row.file_id,
+        filename: row.filename,
+        filepath: row.filepath,
+        storageKey: row.storageKey,
+        storageRegion: row.storageRegion,
+        source: row.source,
+        sourceMetadata: row.sourceMetadata,
+        mimeType: row.mimeType,
+        bytes: row.bytes,
+        category,
+        isExecutable: row.isExecutable ?? false,
+        author: String(row.author),
+        content: null,
+        isBinary: null,
+        codeEnvRef: null,
+        tenantId: resolveTenant(row.tenantId),
+      })
+      .onConflictDoUpdate({
+        target: [skillFiles.skillId, skillFiles.relativePath],
+        set: {
+          fileId: row.file_id,
           filename: row.filename,
           filepath: row.filepath,
-          storageKey: row.storageKey,
-          storageRegion: row.storageRegion,
+          storageKey: row.storageKey ?? null,
+          storageRegion: row.storageRegion ?? null,
           source: row.source,
-          sourceMetadata: row.sourceMetadata,
+          sourceMetadata: row.sourceMetadata ?? null,
           mimeType: row.mimeType,
           bytes: row.bytes,
           category,
           isExecutable: row.isExecutable ?? false,
-          author: row.author,
-          tenantId: row.tenantId,
+          author: String(row.author),
+          content: null,
+          isBinary: null,
+          codeEnvRef: null,
         },
-        $unset: { content: '', isBinary: '', codeEnvRef: '' },
-      },
-      { new: true, upsert: true, includeResultMetadata: true },
-    ).lean()) as unknown as SkillFileUpsertResult;
-    const current = result.value;
-    if (!current) {
+      })
+      .returning({
+        ...getTableColumns(skillFiles),
+        wasInserted: sql<boolean>`xmax::text::bigint = 0`,
+      });
+    if (!saved) {
       const error = new Error('Skill file upsert failed to read the saved file row');
       (error as Error & { code?: string }).code = 'SKILL_FILE_UPSERT_NOT_FOUND';
       throw error;
     }
-    const delta = result.lastErrorObject?.updatedExisting === false ? 1 : 0;
-    await bumpSkillVersionAndAdjustFileCount(row.skillId, delta);
-    return current;
+    const { wasInserted, ...fileRow } = saved;
+    await bumpSkillVersionAndAdjustFileCount(row.skillId, wasInserted ? 1 : 0);
+    return toSkillFileDoc(fileRow, { includeContent: true });
   }
 
   async function deleteSkillFile(
     skillId: Types.ObjectId | string,
     relativePath: string,
   ): Promise<{ deleted: boolean }> {
-    const SkillFile = mongoose.models.SkillFile as Model<ISkillFileDocument>;
-    const res = await SkillFile.deleteOne({ skillId, relativePath });
-    if (!res.deletedCount) {
+    const deleted = await getDb()
+      .delete(skillFiles)
+      .where(
+        and(eq(skillFiles.skillId, String(skillId)), eq(skillFiles.relativePath, relativePath)),
+      )
+      .returning({ id: skillFiles.id });
+    if (deleted.length === 0) {
       return { deleted: false };
     }
     await bumpSkillVersionAndAdjustFileCount(skillId, -1);
     return { deleted: true };
   }
 
-  // The public surface is scoped to methods that handlers and the user
   async function getSkillFileByPath(
     skillId: Types.ObjectId | string,
     relativePath: string,
   ): Promise<(ISkillFile & { _id: Types.ObjectId }) | null> {
-    const SkillFile = mongoose.models.SkillFile as Model<ISkillFileDocument>;
-    const row = await SkillFile.findOne({ skillId, relativePath }).lean();
-    return row as unknown as (ISkillFile & { _id: Types.ObjectId }) | null;
+    const [row] = await getDb()
+      .select()
+      .from(skillFiles)
+      .where(
+        and(eq(skillFiles.skillId, String(skillId)), eq(skillFiles.relativePath, relativePath)),
+      )
+      .limit(1);
+    return row ? toSkillFileDoc(row, { includeContent: true }) : null;
   }
 
   async function updateSkillFileContent(
@@ -1741,10 +1837,30 @@ export function createSkillMethods(
     relativePath: string,
     update: { content?: string; isBinary?: boolean },
   ): Promise<void> {
-    const SkillFile = mongoose.models.SkillFile as Model<ISkillFileDocument>;
-    await SkillFile.updateOne({ skillId, relativePath }, { $set: update });
+    const setValues: PgUpdateSetSource<typeof skillFiles> = {};
+    if (update.content !== undefined) {
+      setValues.content = update.content;
+    }
+    if (update.isBinary !== undefined) {
+      setValues.isBinary = update.isBinary;
+    }
+    if (Object.keys(setValues).length === 0) {
+      return;
+    }
+    await getDb()
+      .update(skillFiles)
+      .set(setValues)
+      .where(
+        and(eq(skillFiles.skillId, String(skillId)), eq(skillFiles.relativePath, relativePath)),
+      );
   }
 
+  /**
+   * Persists code-env cache pointers per skill file. The returned `{matchedCount, modifiedCount}`
+   * lets callers warn on partial writes — a silent miss turns every subsequent prime into a fresh
+   * codeapi upload (massive egress at scale). Each PG `UPDATE` that matches a row also modifies it,
+   * so the two counts are equal.
+   */
   async function updateSkillFileCodeEnvIds(
     updates: Array<{
       skillId: Types.ObjectId | string;
@@ -1752,29 +1868,29 @@ export function createSkillMethods(
       codeEnvRef: CodeEnvRef;
     }>,
   ): Promise<{ matchedCount: number; modifiedCount: number }> {
-    if (updates.length === 0) return { matchedCount: 0, modifiedCount: 0 };
-    const SkillFile = mongoose.models.SkillFile as Model<ISkillFileDocument>;
-    const ops = updates.map((u) => ({
-      updateOne: {
-        filter: { skillId: u.skillId, relativePath: u.relativePath },
-        update: { $set: { codeEnvRef: u.codeEnvRef } },
-      },
-    }));
-
-    /**
-     * The returned `{matchedCount, modifiedCount}` lets callers warn on
-     * partial writes — a silent miss here turns every subsequent prime
-     * into a fresh upload (massive egress at scale). If the wrapper's
-     * tenant injection ends up dropping rows, the warn log makes it
-     * visible instead of failing closed.
-     */
-    const result = await tenantSafeBulkWrite(SkillFile, ops);
-    if (result.modifiedCount < updates.length) {
+    if (updates.length === 0) {
+      return { matchedCount: 0, modifiedCount: 0 };
+    }
+    const db = getDb();
+    let matchedCount = 0;
+    for (const u of updates) {
+      const result = await db
+        .update(skillFiles)
+        .set({ codeEnvRef: u.codeEnvRef })
+        .where(
+          and(
+            eq(skillFiles.skillId, String(u.skillId)),
+            eq(skillFiles.relativePath, u.relativePath),
+          ),
+        );
+      matchedCount += result.rowCount ?? 0;
+    }
+    if (matchedCount < updates.length) {
       logger.warn(
-        `[updateSkillFileCodeEnvIds] Persisted ${result.modifiedCount}/${updates.length} codeEnvRefs (matched ${result.matchedCount}). Subsequent primes for unmatched files will re-upload.`,
+        `[updateSkillFileCodeEnvIds] Persisted ${matchedCount}/${updates.length} codeEnvRefs. Subsequent primes for unmatched files will re-upload.`,
       );
     }
-    return { matchedCount: result.matchedCount, modifiedCount: result.modifiedCount };
+    return { matchedCount, modifiedCount: matchedCount };
   }
 
   return {
@@ -1795,6 +1911,7 @@ export function createSkillMethods(
     getSkillFileByPath,
     updateSkillFileContent,
     updateSkillFileCodeEnvIds,
+    filterExistingSkillIds: (skillIds: string[]) => filterExistingSkillIds(_mongoose, skillIds),
   };
 }
 

@@ -32,6 +32,8 @@ export default {
     ],
   },
   transformIgnorePatterns: [`/node_modules/(?!(${esModules})/).*/`],
+  globalSetup: '<rootDir>/test/pgSetup.js',
+  globalTeardown: '<rootDir>/test/pgTeardown.js',
   moduleNameMapper: {
     '^@src/(.*)$': '<rootDir>/src/$1',
     '~/(.*)': '<rootDir>/src/$1',

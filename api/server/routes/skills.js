@@ -10,7 +10,7 @@ const {
   resolveRequestTenantId,
   restoreTenantContextFromReq,
 } = require('@librechat/api');
-const { isValidObjectIdString, logger } = require('@librechat/data-schemas');
+const { isUuidString, logger } = require('@librechat/data-schemas');
 const {
   PermissionBits,
   PermissionTypes,
@@ -137,7 +137,7 @@ const handlers = createSkillsHandlers({
         hasPublicPermission(params)
       : hasPublicPermission(params),
   grantPermission,
-  isValidObjectIdString,
+  isValidSkillId: isUuidString,
 });
 
 // ---------------------------------------------------------------------------

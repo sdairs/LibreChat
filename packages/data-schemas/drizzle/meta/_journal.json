@@ -50,6 +50,13 @@
       "when": 1784287190972,
       "tag": "0006_naive_sue_storm",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1784299163552,
+      "tag": "0007_tokens_user_id_nullable",
+      "breakpoints": true
     }
   ]
 }

@@ -113,7 +113,7 @@ export function createTokenMethods(_mongoose: typeof import('mongoose')): {
       const [row] = await getDb()
         .insert(tokens)
         .values({
-          userId: String(tokenData.userId),
+          userId: tokenData.userId == null ? null : String(tokenData.userId),
           email: tokenData.email,
           type: tokenData.type,
           identifier: tokenData.identifier,

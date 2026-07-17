@@ -1,625 +1,324 @@
 import mongoose from 'mongoose';
-import { ObjectId } from 'mongodb';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import {
-  SystemRoles,
-  ResourceType,
-  AccessRoleIds,
-  PrincipalType,
-  PermissionBits,
-} from 'librechat-data-provider';
-import type { IPromptGroup, AccessRole as TAccessRole, AclEntry as TAclEntry } from '..';
-import { createAclEntryMethods } from './aclEntry';
-import { logger, createModels } from '..';
+import { ResourceType, PrincipalType, PermissionBits } from 'librechat-data-provider';
+
+import type { TestDb } from '~/testing';
+
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
+import { promptGroups, prompts } from '~/db/schema';
 import { createMethods } from './index';
 
-// Disable console for tests
-logger.silent = true;
+jest.mock('~/config/winston', () => ({
+  error: jest.fn(),
+  warn: jest.fn(),
+  info: jest.fn(),
+  debug: jest.fn(),
+  silent: true,
+}));
 
-/** Lean user object from .toObject() */
-type LeanUser = {
-  _id: mongoose.Types.ObjectId | string;
-  name?: string;
-  email: string;
-  role?: string;
-};
+const OWNER_BITS =
+  PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE;
+const EDITOR_BITS = PermissionBits.VIEW | PermissionBits.EDIT;
+const VIEWER_BITS = PermissionBits.VIEW;
 
-/** Lean group object from .toObject() */
-type LeanGroup = {
-  _id: mongoose.Types.ObjectId | string;
-  name: string;
-  description?: string;
-};
-
-/** Lean access role object from .toObject() / .lean() */
-type LeanAccessRole = TAccessRole & { _id: mongoose.Types.ObjectId | string };
-
-/** Lean ACL entry from .lean() */
-type LeanAclEntry = TAclEntry & { _id: mongoose.Types.ObjectId | string };
-
-/** Lean prompt group from .toObject() */
-type LeanPromptGroup = IPromptGroup & { _id: mongoose.Types.ObjectId | string };
-
-let Prompt: mongoose.Model<unknown>;
-let PromptGroup: mongoose.Model<unknown>;
-let AclEntry: mongoose.Model<unknown>;
-let AccessRole: mongoose.Model<unknown>;
-let User: mongoose.Model<unknown>;
-let Group: mongoose.Model<unknown>;
+let t: TestDb;
 let methods: ReturnType<typeof createMethods>;
-let aclMethods: ReturnType<typeof createAclEntryMethods>;
-let testUsers: Record<string, LeanUser>;
-let testGroups: Record<string, LeanGroup>;
-let testRoles: Record<string, LeanAccessRole>;
-
-let mongoServer: MongoMemoryServer;
+let userIds: Record<'owner' | 'editor' | 'viewer' | 'admin' | 'noAccess', string>;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-  await mongoose.connect(mongoUri);
-
-  createModels(mongoose);
-  Prompt = mongoose.models.Prompt;
-  PromptGroup = mongoose.models.PromptGroup;
-  AclEntry = mongoose.models.AclEntry;
-  AccessRole = mongoose.models.AccessRole;
-  User = mongoose.models.User;
-  Group = mongoose.models.Group;
-
-  methods = createMethods(mongoose, {
-    removeAllPermissions: async ({ resourceType, resourceId }) => {
-      await AclEntry.deleteMany({ resourceType, resourceId });
-    },
-  });
-  aclMethods = createAclEntryMethods(mongoose);
-
-  await setupTestData();
+  t = await createTestDb();
+  setDbForTests(t.app);
+  methods = createMethods(mongoose);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
-async function setupTestData() {
-  testRoles = {
-    viewer: (
-      await AccessRole.create({
-        accessRoleId: AccessRoleIds.PROMPTGROUP_VIEWER,
-        name: 'Viewer',
-        description: 'Can view promptGroups',
-        resourceType: ResourceType.PROMPTGROUP,
-        permBits: PermissionBits.VIEW,
-      })
-    ).toObject() as unknown as LeanAccessRole,
-    editor: (
-      await AccessRole.create({
-        accessRoleId: AccessRoleIds.PROMPTGROUP_EDITOR,
-        name: 'Editor',
-        description: 'Can view and edit promptGroups',
-        resourceType: ResourceType.PROMPTGROUP,
-        permBits: PermissionBits.VIEW | PermissionBits.EDIT,
-      })
-    ).toObject() as unknown as LeanAccessRole,
-    owner: (
-      await AccessRole.create({
-        accessRoleId: AccessRoleIds.PROMPTGROUP_OWNER,
-        name: 'Owner',
-        description: 'Full control over promptGroups',
-        resourceType: ResourceType.PROMPTGROUP,
-        permBits:
-          PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
-      })
-    ).toObject() as unknown as LeanAccessRole,
+beforeEach(async () => {
+  await truncateAllTables(t);
+  userIds = {
+    owner: await seedUser(t.db, { name: 'Prompt Owner', email: 'owner@example.com' }),
+    editor: await seedUser(t.db, { name: 'Prompt Editor', email: 'editor@example.com' }),
+    viewer: await seedUser(t.db, { name: 'Prompt Viewer', email: 'viewer@example.com' }),
+    admin: await seedUser(t.db, { name: 'Admin User', email: 'admin@example.com', role: 'ADMIN' }),
+    noAccess: await seedUser(t.db, { name: 'No Access', email: 'noaccess@example.com' }),
   };
+});
 
-  testUsers = {
-    owner: (
-      await User.create({
-        name: 'Prompt Owner',
-        email: 'owner@example.com',
-        role: SystemRoles.USER,
-      })
-    ).toObject() as unknown as LeanUser,
-    editor: (
-      await User.create({
-        name: 'Prompt Editor',
-        email: 'editor@example.com',
-        role: SystemRoles.USER,
-      })
-    ).toObject() as unknown as LeanUser,
-    viewer: (
-      await User.create({
-        name: 'Prompt Viewer',
-        email: 'viewer@example.com',
-        role: SystemRoles.USER,
-      })
-    ).toObject() as unknown as LeanUser,
-    admin: (
-      await User.create({
-        name: 'Admin User',
-        email: 'admin@example.com',
-        role: SystemRoles.ADMIN,
-      })
-    ).toObject() as unknown as LeanUser,
-    noAccess: (
-      await User.create({
-        name: 'No Access User',
-        email: 'noaccess@example.com',
-        role: SystemRoles.USER,
-      })
-    ).toObject() as unknown as LeanUser,
-  };
-
-  testGroups = {
-    editors: (
-      await Group.create({
-        name: 'Prompt Editors',
-        description: 'Group with editor access',
-      })
-    ).toObject() as unknown as LeanGroup,
-    viewers: (
-      await Group.create({
-        name: 'Prompt Viewers',
-        description: 'Group with viewer access',
-      })
-    ).toObject() as unknown as LeanGroup,
-  };
+/** Inserts a `prompt_groups` row (no production prompt) and returns its uuid id. */
+async function createPromptGroupRow(
+  author: string,
+  overrides: Partial<typeof promptGroups.$inferInsert> = {},
+): Promise<string> {
+  const [row] = await t.db
+    .insert(promptGroups)
+    .values({
+      id: newId(),
+      name: 'Test Group',
+      category: '',
+      authorName: 'Author',
+      productionId: null,
+      ...overrides,
+      author,
+      tenantId: getInsertTenantId(),
+    })
+    .returning({ id: promptGroups.id });
+  return row.id;
 }
 
-/** Helper: grant permission via direct AclEntry.create */
-async function grantPermission(params: {
-  principalType: string;
-  principalId: mongoose.Types.ObjectId | string;
-  resourceType: string;
-  resourceId: mongoose.Types.ObjectId | string;
-  accessRoleId: string;
-  grantedBy: mongoose.Types.ObjectId | string;
-}) {
-  const role = (await AccessRole.findOne({
-    accessRoleId: params.accessRoleId,
-  }).lean()) as LeanAccessRole | null;
-  if (!role) {
-    throw new Error(`AccessRole ${params.accessRoleId} not found`);
-  }
-  return aclMethods.grantPermission(
-    params.principalType,
-    params.principalId,
-    params.resourceType,
-    params.resourceId,
-    role.permBits,
-    params.grantedBy,
-    undefined,
-    role._id,
+/** Grants an ACL role (by raw permission bits) to a principal on a promptGroup resource. */
+async function grant(
+  principalType: PrincipalType,
+  principalId: string | null,
+  resourceId: string,
+  permBits: number,
+): Promise<void> {
+  await methods.grantPermission(
+    principalType,
+    principalId,
+    ResourceType.PROMPTGROUP,
+    resourceId,
+    permBits,
+    userIds.owner,
   );
 }
 
-/** Helper: check permission via getUserPrincipals + hasPermission */
-async function checkPermission(params: {
-  userId: mongoose.Types.ObjectId | string;
-  resourceType: string;
-  resourceId: mongoose.Types.ObjectId | string;
+/** Resolves whether a user has the required permission on a promptGroup (via user principals). */
+async function checkPermission({
+  userId,
+  resourceId,
+  requiredPermission,
+  includePublic = false,
+}: {
+  userId: string;
+  resourceId: string;
   requiredPermission: number;
   includePublic?: boolean;
-}) {
-  // getUserPrincipals already includes user, role, groups, and public
-  const principals = await methods.getUserPrincipals({
-    userId: params.userId,
-  });
-
-  // If not including public, filter it out
-  const filteredPrincipals = params.includePublic
+}): Promise<boolean> {
+  const principals = await methods.getUserPrincipals({ userId });
+  const filtered = includePublic
     ? principals
     : principals.filter((p) => p.principalType !== PrincipalType.PUBLIC);
-
-  return aclMethods.hasPermission(
-    filteredPrincipals,
-    params.resourceType,
-    params.resourceId,
-    params.requiredPermission,
-  );
+  return methods.hasPermission(filtered, ResourceType.PROMPTGROUP, resourceId, requiredPermission);
 }
 
 describe('Prompt ACL Permissions', () => {
   describe('Creating Prompts with Permissions', () => {
     it('should grant owner permissions when creating a prompt', async () => {
-      const testGroup = (
-        await PromptGroup.create({
-          name: 'Test Group',
-          category: 'testing',
-          author: testUsers.owner._id,
-          authorName: testUsers.owner.name,
-          productionId: new mongoose.Types.ObjectId(),
-        })
-      ).toObject() as unknown as LeanPromptGroup;
+      const groupId = await createPromptGroupRow(userIds.owner);
 
-      const promptData = {
-        prompt: {
-          prompt: 'Test prompt content',
-          name: 'Test Prompt',
-          type: 'text',
-          groupId: testGroup._id,
-        },
-        author: testUsers.owner._id,
-      };
-
-      await methods.savePrompt(promptData);
-
-      // Grant owner permission
-      await grantPermission({
-        principalType: PrincipalType.USER,
-        principalId: testUsers.owner._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testGroup._id,
-        accessRoleId: AccessRoleIds.PROMPTGROUP_OWNER,
-        grantedBy: testUsers.owner._id,
+      await methods.savePrompt({
+        prompt: { prompt: 'Test prompt content', name: 'Test Prompt', type: 'text', groupId },
+        author: userIds.owner,
       });
 
-      // Check ACL entry
-      const aclEntry = (await AclEntry.findOne({
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testGroup._id,
-        principalType: PrincipalType.USER,
-        principalId: testUsers.owner._id,
-      }).lean()) as LeanAclEntry | null;
+      await grant(PrincipalType.USER, userIds.owner, groupId, OWNER_BITS);
 
-      expect(aclEntry).toBeTruthy();
-      expect(aclEntry!.permBits).toBe(testRoles.owner.permBits);
+      const entries = await methods.findEntriesByResource(ResourceType.PROMPTGROUP, groupId);
+      const ownerEntry = entries.find(
+        (e) =>
+          e.principalType === PrincipalType.USER && e.principalId?.toString() === userIds.owner,
+      );
+
+      expect(ownerEntry).toBeTruthy();
+      expect(ownerEntry!.permBits).toBe(OWNER_BITS);
     });
   });
 
   describe('Accessing Prompts', () => {
-    let testPromptGroup: LeanPromptGroup;
+    let promptGroupId: string;
 
     beforeEach(async () => {
-      testPromptGroup = (
-        await PromptGroup.create({
-          name: 'Test Group',
-          author: testUsers.owner._id,
-          authorName: testUsers.owner.name,
-          productionId: new ObjectId(),
-        })
-      ).toObject() as unknown as LeanPromptGroup;
-
-      await Prompt.create({
-        prompt: 'Test prompt for access control',
-        name: 'Access Test Prompt',
-        author: testUsers.owner._id,
-        groupId: testPromptGroup._id,
-        type: 'text',
+      promptGroupId = await createPromptGroupRow(userIds.owner);
+      await methods.savePrompt({
+        prompt: { prompt: 'Test prompt for access control', type: 'text', groupId: promptGroupId },
+        author: userIds.owner,
       });
-
-      await grantPermission({
-        principalType: PrincipalType.USER,
-        principalId: testUsers.owner._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        accessRoleId: AccessRoleIds.PROMPTGROUP_OWNER,
-        grantedBy: testUsers.owner._id,
-      });
-    });
-
-    afterEach(async () => {
-      await Prompt.deleteMany({});
-      await PromptGroup.deleteMany({});
-      await AclEntry.deleteMany({});
+      await grant(PrincipalType.USER, userIds.owner, promptGroupId, OWNER_BITS);
     });
 
     it('owner should have full access to their prompt', async () => {
-      const hasAccess = await checkPermission({
-        userId: testUsers.owner._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        requiredPermission: PermissionBits.VIEW,
-      });
-
-      expect(hasAccess).toBe(true);
-
-      const canEdit = await checkPermission({
-        userId: testUsers.owner._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        requiredPermission: PermissionBits.EDIT,
-      });
-
-      expect(canEdit).toBe(true);
+      expect(
+        await checkPermission({
+          userId: userIds.owner,
+          resourceId: promptGroupId,
+          requiredPermission: PermissionBits.VIEW,
+        }),
+      ).toBe(true);
+      expect(
+        await checkPermission({
+          userId: userIds.owner,
+          resourceId: promptGroupId,
+          requiredPermission: PermissionBits.EDIT,
+        }),
+      ).toBe(true);
     });
 
     it('user with viewer role should only have view access', async () => {
-      await grantPermission({
-        principalType: PrincipalType.USER,
-        principalId: testUsers.viewer._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        accessRoleId: AccessRoleIds.PROMPTGROUP_VIEWER,
-        grantedBy: testUsers.owner._id,
-      });
+      await grant(PrincipalType.USER, userIds.viewer, promptGroupId, VIEWER_BITS);
 
-      const canView = await checkPermission({
-        userId: testUsers.viewer._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        requiredPermission: PermissionBits.VIEW,
-      });
-
-      const canEdit = await checkPermission({
-        userId: testUsers.viewer._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        requiredPermission: PermissionBits.EDIT,
-      });
-
-      expect(canView).toBe(true);
-      expect(canEdit).toBe(false);
+      expect(
+        await checkPermission({
+          userId: userIds.viewer,
+          resourceId: promptGroupId,
+          requiredPermission: PermissionBits.VIEW,
+        }),
+      ).toBe(true);
+      expect(
+        await checkPermission({
+          userId: userIds.viewer,
+          resourceId: promptGroupId,
+          requiredPermission: PermissionBits.EDIT,
+        }),
+      ).toBe(false);
     });
 
     it('user without permissions should have no access', async () => {
-      const hasAccess = await checkPermission({
-        userId: testUsers.noAccess._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        requiredPermission: PermissionBits.VIEW,
-      });
-
-      expect(hasAccess).toBe(false);
+      expect(
+        await checkPermission({
+          userId: userIds.noAccess,
+          resourceId: promptGroupId,
+          requiredPermission: PermissionBits.VIEW,
+        }),
+      ).toBe(false);
     });
 
-    it('admin should have access regardless of permissions', async () => {
-      // Admin users should work through normal permission system
-      // The middleware layer handles admin bypass, not the permission service
-      const hasAccess = await checkPermission({
-        userId: testUsers.admin._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        requiredPermission: PermissionBits.VIEW,
-      });
-
-      // Without explicit permissions, even admin won't have access at this layer
-      expect(hasAccess).toBe(false);
-
-      // The actual admin bypass happens in the middleware layer
+    it('admin should have no access without an explicit grant (bypass is middleware-only)', async () => {
+      expect(
+        await checkPermission({
+          userId: userIds.admin,
+          resourceId: promptGroupId,
+          requiredPermission: PermissionBits.VIEW,
+        }),
+      ).toBe(false);
     });
   });
 
   describe('Group-based Access', () => {
-    afterEach(async () => {
-      await Prompt.deleteMany({});
-      await AclEntry.deleteMany({});
-      await User.updateMany({}, { $set: { groups: [] } });
-    });
-
     it('group members should inherit group permissions', async () => {
-      const testPromptGroup = (
-        await PromptGroup.create({
-          name: 'Group Test Group',
-          author: testUsers.owner._id,
-          authorName: testUsers.owner.name,
-          productionId: new ObjectId(),
-        })
-      ).toObject() as unknown as LeanPromptGroup;
+      const editorsGroup = await methods.createGroup({ name: 'Prompt Editors' });
+      await methods.addUserToGroup(userIds.editor, editorsGroup._id.toString());
 
-      // Add user to group
-      await methods.addUserToGroup(testUsers.editor._id, testGroups.editors._id);
-
+      const promptGroupId = await createPromptGroupRow(userIds.owner);
       await methods.savePrompt({
-        author: testUsers.owner._id,
-        prompt: {
-          prompt: 'Group test prompt',
-          name: 'Group Test',
-          groupId: testPromptGroup._id,
-          type: 'text',
-        },
+        prompt: { prompt: 'Group test prompt', type: 'text', groupId: promptGroupId },
+        author: userIds.owner,
       });
 
-      // Grant edit permissions to the group
-      await grantPermission({
-        principalType: PrincipalType.GROUP,
-        principalId: testGroups.editors._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        accessRoleId: AccessRoleIds.PROMPTGROUP_EDITOR,
-        grantedBy: testUsers.owner._id,
-      });
+      await grant(PrincipalType.GROUP, editorsGroup._id.toString(), promptGroupId, EDITOR_BITS);
 
-      // Check if group member has access
-      const hasAccess = await checkPermission({
-        userId: testUsers.editor._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        requiredPermission: PermissionBits.EDIT,
-      });
+      expect(
+        await checkPermission({
+          userId: userIds.editor,
+          resourceId: promptGroupId,
+          requiredPermission: PermissionBits.EDIT,
+        }),
+      ).toBe(true);
 
-      expect(hasAccess).toBe(true);
-
-      // Check that non-member doesn't have access
-      const nonMemberAccess = await checkPermission({
-        userId: testUsers.viewer._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        requiredPermission: PermissionBits.EDIT,
-      });
-
-      expect(nonMemberAccess).toBe(false);
+      expect(
+        await checkPermission({
+          userId: userIds.viewer,
+          resourceId: promptGroupId,
+          requiredPermission: PermissionBits.EDIT,
+        }),
+      ).toBe(false);
     });
   });
 
   describe('Public Access', () => {
-    let publicPromptGroup: LeanPromptGroup;
-    let privatePromptGroup: LeanPromptGroup;
+    let publicGroupId: string;
+    let privateGroupId: string;
 
     beforeEach(async () => {
-      publicPromptGroup = (
-        await PromptGroup.create({
-          name: 'Public Access Test Group',
-          author: testUsers.owner._id,
-          authorName: testUsers.owner.name,
-          productionId: new ObjectId(),
-        })
-      ).toObject() as unknown as LeanPromptGroup;
+      publicGroupId = await createPromptGroupRow(userIds.owner, { name: 'Public Group' });
+      privateGroupId = await createPromptGroupRow(userIds.owner, { name: 'Private Group' });
 
-      privatePromptGroup = (
-        await PromptGroup.create({
-          name: 'Private Access Test Group',
-          author: testUsers.owner._id,
-          authorName: testUsers.owner.name,
-          productionId: new ObjectId(),
-        })
-      ).toObject() as unknown as LeanPromptGroup;
-
-      await Prompt.create({
-        prompt: 'Public prompt',
-        name: 'Public',
-        author: testUsers.owner._id,
-        groupId: publicPromptGroup._id,
-        type: 'text',
+      await methods.savePrompt({
+        prompt: { prompt: 'Public prompt', type: 'text', groupId: publicGroupId },
+        author: userIds.owner,
+      });
+      await methods.savePrompt({
+        prompt: { prompt: 'Private prompt', type: 'text', groupId: privateGroupId },
+        author: userIds.owner,
       });
 
-      await Prompt.create({
-        prompt: 'Private prompt',
-        name: 'Private',
-        author: testUsers.owner._id,
-        groupId: privatePromptGroup._id,
-        type: 'text',
-      });
-
-      // Grant public view access
-      await aclMethods.grantPermission(
-        PrincipalType.PUBLIC,
-        null,
-        ResourceType.PROMPTGROUP,
-        publicPromptGroup._id,
-        PermissionBits.VIEW,
-        testUsers.owner._id,
-      );
-
-      // Grant only owner access to private
-      await grantPermission({
-        principalType: PrincipalType.USER,
-        principalId: testUsers.owner._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: privatePromptGroup._id,
-        accessRoleId: AccessRoleIds.PROMPTGROUP_OWNER,
-        grantedBy: testUsers.owner._id,
-      });
-    });
-
-    afterEach(async () => {
-      await Prompt.deleteMany({});
-      await PromptGroup.deleteMany({});
-      await AclEntry.deleteMany({});
+      await grant(PrincipalType.PUBLIC, null, publicGroupId, VIEWER_BITS);
+      await grant(PrincipalType.USER, userIds.owner, privateGroupId, OWNER_BITS);
     });
 
     it('public prompt should be accessible to any user', async () => {
-      const hasAccess = await checkPermission({
-        userId: testUsers.noAccess._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: publicPromptGroup._id,
-        requiredPermission: PermissionBits.VIEW,
-        includePublic: true,
-      });
-
-      expect(hasAccess).toBe(true);
+      expect(
+        await checkPermission({
+          userId: userIds.noAccess,
+          resourceId: publicGroupId,
+          requiredPermission: PermissionBits.VIEW,
+          includePublic: true,
+        }),
+      ).toBe(true);
     });
 
     it('private prompt should not be accessible to unauthorized users', async () => {
-      const hasAccess = await checkPermission({
-        userId: testUsers.noAccess._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: privatePromptGroup._id,
-        requiredPermission: PermissionBits.VIEW,
-        includePublic: true,
-      });
-
-      expect(hasAccess).toBe(false);
+      expect(
+        await checkPermission({
+          userId: userIds.noAccess,
+          resourceId: privateGroupId,
+          requiredPermission: PermissionBits.VIEW,
+          includePublic: true,
+        }),
+      ).toBe(false);
     });
   });
 
   describe('Prompt Deletion', () => {
-    it('should remove ACL entries when prompt is deleted', async () => {
-      const testPromptGroup = (
-        await PromptGroup.create({
-          name: 'Deletion Test Group',
-          author: testUsers.owner._id,
-          authorName: testUsers.owner.name,
-          productionId: new ObjectId(),
-        })
-      ).toObject() as unknown as LeanPromptGroup;
-
+    it('should remove ACL entries when the last prompt in a group is deleted', async () => {
+      const promptGroupId = await createPromptGroupRow(userIds.owner);
       const result = await methods.savePrompt({
-        author: testUsers.owner._id,
-        prompt: {
-          prompt: 'To be deleted',
-          name: 'Delete Test',
-          groupId: testPromptGroup._id,
-          type: 'text',
-        },
+        prompt: { prompt: 'To be deleted', type: 'text', groupId: promptGroupId },
+        author: userIds.owner,
       });
-
-      const savedPrompt = result as { prompt?: { _id: mongoose.Types.ObjectId } } | null;
-      if (!savedPrompt?.prompt) {
+      const saved = result as { prompt?: { _id: string } };
+      if (!saved.prompt) {
         throw new Error('Failed to save prompt');
       }
-      const testPromptId = savedPrompt.prompt._id;
 
-      await grantPermission({
-        principalType: PrincipalType.USER,
-        principalId: testUsers.owner._id,
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-        accessRoleId: AccessRoleIds.PROMPTGROUP_OWNER,
-        grantedBy: testUsers.owner._id,
-      });
+      await grant(PrincipalType.USER, userIds.owner, promptGroupId, OWNER_BITS);
 
-      // Verify ACL entry exists
-      const beforeDelete = await AclEntry.find({
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-      });
+      const beforeDelete = await methods.findEntriesByResource(
+        ResourceType.PROMPTGROUP,
+        promptGroupId,
+      );
       expect(beforeDelete).toHaveLength(1);
 
-      // Delete the prompt
-      await methods.deletePrompt({
-        promptId: testPromptId,
-        groupId: testPromptGroup._id,
-      });
+      await methods.deletePrompt({ promptId: saved.prompt._id, groupId: promptGroupId });
 
-      // Verify ACL entries are removed
-      const aclEntries = await AclEntry.find({
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: testPromptGroup._id,
-      });
-
-      expect(aclEntries).toHaveLength(0);
+      const afterDelete = await methods.findEntriesByResource(
+        ResourceType.PROMPTGROUP,
+        promptGroupId,
+      );
+      expect(afterDelete).toHaveLength(0);
     });
   });
 
   describe('Backwards Compatibility', () => {
     it('should handle prompts without ACL entries gracefully', async () => {
-      const promptGroup = (
-        await PromptGroup.create({
-          name: 'Legacy Test Group',
-          author: testUsers.owner._id,
-          authorName: testUsers.owner.name,
-          productionId: new ObjectId(),
-        })
-      ).toObject() as unknown as LeanPromptGroup;
-
-      const legacyPrompt = (
-        await Prompt.create({
+      const groupId = await createPromptGroupRow(userIds.owner);
+      const [legacyPrompt] = await t.db
+        .insert(prompts)
+        .values({
+          id: newId(),
+          groupId,
+          author: userIds.owner,
           prompt: 'Legacy prompt without ACL',
-          name: 'Legacy',
-          author: testUsers.owner._id,
-          groupId: promptGroup._id,
           type: 'text',
+          tenantId: getInsertTenantId(),
         })
-      ).toObject() as { _id: mongoose.Types.ObjectId };
+        .returning({ id: prompts.id });
 
-      const prompt = (await methods.getPrompt({ _id: legacyPrompt._id })) as {
-        _id: mongoose.Types.ObjectId;
-      } | null;
+      const prompt = (await methods.getPrompt({ _id: legacyPrompt.id })) as { _id: string } | null;
       expect(prompt).toBeTruthy();
-      expect(String(prompt!._id)).toBe(String(legacyPrompt._id));
+      expect(String(prompt!._id)).toBe(legacyPrompt.id);
     });
   });
 });

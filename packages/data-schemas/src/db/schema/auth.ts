@@ -155,14 +155,16 @@ export const sessions = pgTable(
   ],
 ).enableRLS();
 
-/** MCP OAuth / password-reset / 2FA tokens. TTL #8 swept on `expires_at`. */
+/**
+ * MCP OAuth / password-reset / 2FA / invite tokens. TTL #8 swept on `expires_at`. `user_id` is
+ * nullable: invite tokens are minted before the invited user exists (keyed by `email`), so it stays
+ * NULL until the invite is consumed at registration.
+ */
 export const tokens = pgTable(
   'tokens',
   {
     id: pk(),
-    userId: uuid('user_id')
-      .notNull()
-      .references(() => users.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
     email: text('email'),
     type: text('type'),
     identifier: text('identifier'),
