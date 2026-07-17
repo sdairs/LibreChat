@@ -2,7 +2,9 @@
 
 Status: design complete (2026-07-17). Governs all P2 Drizzle table definitions and DAL ports.
 Parents: `plans/goals.md`, `plans/datastack.md` (§0 hard fork, §4 store assignment, §5 design decisions, §6 CH DDL).
-Verified against: all 39 files in `packages/data-schemas/src/schema/` (incl. unregistered `categories.ts`), method query patterns in `packages/data-schemas/src/methods/`, `api/server/controllers/UserController.js` delete orchestration, `package-lock.json` (uuid@11.1.1 hoisted).
+Verified against: all 40 files in `packages/data-schemas/src/schema/` (incl. unregistered `categories.ts`), method query patterns in `packages/data-schemas/src/methods/`, `api/server/controllers/UserController.js` delete orchestration, `package-lock.json` (uuid@11.1.1 hoisted).
+
+NB for implementers: source line refs below are approximate (±40 lines after P0 refactors) — anchor on symbol names, not line numbers. Adversarially reviewed against source 2026-07-17; corrections folded in.
 
 Inventory: 38 collection-like schemas → **37 PG tables** (`auditLog` → ClickHouse in P6, never PG) **+ 2 new PG tables** (`express_sessions` P2a, `kv` P3) **+ 4 library-managed LangGraph tables** (P3). `defaults.ts` and `index.ts` are not collections.
 
@@ -42,8 +44,8 @@ Inventory: 38 collection-like schemas → **37 PG tables** (`auditLog` → Click
 
 ### 1.4 Timestamps
 
-- `created_at timestamptz(3) NOT NULL DEFAULT now()`, `updated_at timestamptz(3) NOT NULL DEFAULT now()` on **every** table (including the 7 Mongo schemas without `timestamps: true`: session, balance, role, key, token, action, categories, memory — uniformity costs nothing, greenfield).
-- **`updated_at` is app-managed — DECIDED**: Drizzle `.$onUpdate(() => new Date())`, **no DB triggers**. Reason: `bulkSaveMessages(overrideTimestamp)`, `saveConvo(createdAtOnInsert)`, and the import pipeline must set explicit timestamps; a trigger would fight them. Explicit values in the update payload always win.
+- `created_at timestamptz(3) NOT NULL DEFAULT now()`, `updated_at timestamptz(3) NOT NULL DEFAULT now()` on **every** table (including the 8 Mongo schemas without `timestamps: true`: session, balance, role, key, token, action, categories, memory — uniformity costs nothing, greenfield).
+- **`updated_at` is app-managed — DECIDED**: Drizzle `.$onUpdate(() => new Date())`, **no DB triggers**. Reason: `bulkSaveMessages(overrideTimestamp)`, `saveConvo(createdAtOnInsert)`, and the import pipeline must set explicit timestamps; a trigger would fight them. Explicit values in the update payload always win. **Opt-out required for deliberate no-bump updates** (Mongo `{timestamps: false}` sites): `removeSkillsFromAgentAllowlists` (skill.ts:~1528) and the bulk project-membership refresh (conversation.ts:~522) must NOT bump `updated_at` (it feeds cursor ordering) — these ports bypass `$onUpdate` by setting `updated_at = <existing>` explicitly or using a raw update that omits the column.
 - Precision 3 (ms) matches Mongo `Date` and CH `DateTime64(3)`.
 
 ### 1.5 tenant_id
@@ -541,7 +543,7 @@ Indexes: `UNIQUE (file_id, tenant_id)` (Mongo non-unique index; lookups/upserts 
 | hide_sequential_outputs | boolean | NULL |
 | end_after_tools | boolean | NULL |
 | stateful_code_sessions | boolean | NULL |
-| agent_ids | text[] | NULL (deprecated but still written via `$pullAll`, agent.ts:714 — keep) |
+| agent_ids | text[] | NULL (dead: zero reads/writes outside schema+type files — all live `agent_ids` refs are `subagents.agent_ids` inside jsonb. Keep column for type parity or drop; do NOT confuse with agent.ts:709-714 which writes `tool_resources.<key>.file_ids` jsonb paths) |
 | edges | jsonb | NOT NULL DEFAULT '[]' |
 | conversation_starters | text[] | NOT NULL DEFAULT '{}' |
 | tool_resources | jsonb | NOT NULL DEFAULT '{}' |
@@ -670,7 +672,7 @@ Indexes: `(name)`, `(category)`, `(author)`, `(command)`, `(number_of_generation
 | file_count | integer | NOT NULL DEFAULT 0 |
 | always_apply | boolean | NOT NULL DEFAULT false |
 
-Indexes: `UNIQUE (name, author, tenant_id)`, `(author, tenant_id)`, `(category, updated_at DESC)`, `(updated_at DESC, id ASC)` — cursor (skill.ts:1011/1481), partial `(tenant_id) WHERE always_apply` or plain `(always_apply, tenant_id)` — `listAlwaysApplySkills` per-request lookup, **expression indexes** (hand-write in migration): `((source_metadata->>'upstreamId'), source, tenant_id)` and `((source_metadata->>'sourceId'), source, tenant_id)`.
+Indexes: `UNIQUE (name, author, tenant_id)`, `(author, tenant_id)`, `(category, updated_at DESC)`, `(updated_at DESC, id ASC)` — cursor (skill.ts:1011/1481), partial `(tenant_id) WHERE always_apply` or plain `(always_apply, tenant_id)` — `listAlwaysApplySkills` per-request lookup, **expression indexes** (hand-write in migration): `(source, (source_metadata->>'upstreamId'), tenant_id)` and `(source, (source_metadata->>'sourceId'), tenant_id)` (column order matches Mongo `{source, sourceMetadata.*, tenantId}`).
 
 #### skill_files
 
@@ -850,7 +852,7 @@ Indexes: PK `(namespace, key)`, partial `(expires_at) WHERE NOT NULL` — P4 swe
 | `setMemory` (memory.ts:100) | `(user_id, agent_id, key, tenant_id)` NULLS NOT DISTINCT |
 | balance upsert (user.ts:246, transaction refill) | `(user_id, tenant_id)` |
 | `updateKey` (key.ts:135) | `(user_id, name, tenant_id)` |
-| preset save (preset.ts:246) | `(preset_id, tenant_id)` |
+| preset save (preset.ts:246) | `(preset_id, tenant_id)` — **but Mongo's runtime upsert filters `{presetId, user}`**: preset_id is client-supplied, so a bare `DO UPDATE` would let user B silently overwrite user A's preset (today that's a dup-key error). Use `ON CONFLICT (preset_id, tenant_id) DO UPDATE ... WHERE presets.user_id = excluded.user_id` and treat 0 rows as a conflict error |
 | `updateAction` (action.ts:28) | `(action_id, user_id, tenant_id)` |
 | assistant update (methods/assistant.ts upsert) | `(assistant_id, user_id, tenant_id)` |
 | conversationTag upsert (conversationTag.ts:225 `$setOnInsert createdAt`) | `(tag, user_id, tenant_id)` |
@@ -888,8 +890,9 @@ favorite.ts:62 (`(user_id,item_type,item_id)`), file.ts:322 immediate-persist (`
 | agent edges pull (agent.ts:742,817) | `edges = COALESCE((SELECT jsonb_agg(e) FROM jsonb_array_elements(edges) e WHERE e->>'to' <> $1), '[]'::jsonb)` (`$in` variant: `e->>'to' <> ALL($1)`) |
 | user favorites pull (agent.ts:750,826,1030) | `favorites = COALESCE((SELECT jsonb_agg(e) FROM jsonb_array_elements(favorites) e WHERE e->>'agentId' <> ALL($1)), '[]'::jsonb)` |
 | agent skills pull (skill.ts:1535) | `skills = (SELECT COALESCE(array_agg(s), '{}') FROM unnest(skills) s WHERE s <> ALL($1))` |
-| agent `$pullAll` tools/actions/agent_ids (agent.ts:674,714) | same `unnest`-filter shape per array column |
-| agent versions `$addToSet` (agent.ts:628) | append-if-absent on `versions` jsonb: `CASE WHEN versions @> jsonb_build_array($1::jsonb) THEN versions ELSE versions || $1::jsonb END` |
+| agent file-resource `$pull`/`$pullAll` (agent.ts:668-674 removeAgentResourceFiles, 709-714 removeFileReferencesFromAllAgents) | these pull from `tool_resources.<key>.file_ids` **jsonb paths**, NOT array columns — jsonb rewrite shape: `jsonb_set(tool_resources, '{<key>,file_ids}', (SELECT COALESCE(jsonb_agg(e), '[]') FROM jsonb_array_elements_text(tool_resources#>'{<key>,file_ids}') e WHERE e.value NOT IN (...)))` per key |
+| agent file-attach `$addToSet` (agent.ts:627-632 addAgentResourceFile: `tools` + `tool_resources.<key>.file_ids`) | high-traffic: append-if-absent on `tools` text[] (`array_append` guarded by `NOT (x = ANY(tools))`) + jsonb append-if-absent on the `tool_resources` path; port the conditional path-init `$set` at agent.ts:614-625 (`jsonb_set` with create_missing when key absent) in the same statement or txn |
+| agent versions `$push` (agent.ts:487-546 updateAgent) | plain jsonb append: `versions = versions \|\| $1::jsonb` (it is `$push`, not `$addToSet`; dedup is app-side version compare) |
 | config tombstone add (config.ts:271) | append-if-absent on `tombstones text[]` |
 | config tombstone regex pull (config.ts:295) | `tombstones = (SELECT COALESCE(array_agg(t), '{}') FROM unnest(tombstones) t WHERE t !~ $pathAndDescendantsRegex)` |
 | config `$unset overrides.<path>` (config.ts:270,294) | `overrides = overrides #- $1::text[]` |
@@ -937,7 +940,7 @@ Relaxations/tightenings vs Mongo (intentional): `mcp_servers.author` now nullabl
 
 ---
 
-## 5. Completeness checklist (39 schema files)
+## 5. Completeness checklist (40 schema files)
 
 | Schema file | PG table | Phase |
 |---|---|---|
