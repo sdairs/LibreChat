@@ -14,6 +14,10 @@ export {
   listExpressSessions,
   clearExpressSessions,
   countExpressSessions,
+  getKv,
+  setKv,
+  deleteKv,
+  clearKv,
   RoleConflictError,
   DEFAULT_REFRESH_TOKEN_EXPIRY,
   DEFAULT_SESSION_EXPIRY,
@@ -62,7 +66,6 @@ export {
   SYSTEM_TENANT_ID,
 } from './config/tenantContext';
 export type { TenantContext } from './config/tenantContext';
-export { dropSupersededTenantIndexes, dropSupersededPromptGroupIndexes } from './migrations';
 export {
   getDb,
   closeDb,
@@ -72,3 +75,12 @@ export {
   getInsertTenantId,
 } from './db/public';
 export type { DbClient } from './db/public';
+export { deleteExpired, startExpiredSweeper } from './db/sweeper';
+export type {
+  DeleteExpiredOptions,
+  OnSearchExpired,
+  SearchExpiredKind,
+  StartSweeperOptions,
+  SweeperHandle,
+  SweepSummary,
+} from './db/sweeper';

@@ -39,7 +39,6 @@ const {
   seedDatabase,
   sweepOrphanedPreviews,
 } = require('~/models');
-const { checkMigrations } = require('./services/start/migration');
 const initializeMCPs = require('./services/initializeMCPs');
 const configureSocialLogins = require('./socialLogins');
 const createSpaFallback = require('./utils/fallback');
@@ -408,7 +407,6 @@ if (cluster.isMaster) {
         /** Initialize MCP servers and OAuth reconnection for this worker */
         await initializeMCPs();
         await initializeOAuthReconnectManager();
-        await checkMigrations();
       } catch (initErr) {
         logger.error(`Worker ${process.pid} post-listen initialization failed:`, initErr);
         process.exit(1);

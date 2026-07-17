@@ -39,7 +39,7 @@ jest.mock('@librechat/api', () => ({
     }
     return false;
   },
-  keyvMongo: {},
+  KeyvPostgres: jest.fn().mockImplementation(() => ({})),
   removePorts: jest.fn((req) => req.ip),
 }));
 

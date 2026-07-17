@@ -1,6 +1,7 @@
 import type { RoleMethods, RoleDeps } from './role';
 import { createSessionMethods, DEFAULT_REFRESH_TOKEN_EXPIRY, type SessionMethods } from './session';
 import { createExpressSessionMethods, type ExpressSessionMethods } from './expressSession';
+import { createKvMethods, type KvMethods } from './kv';
 import { createUserMethods, DEFAULT_SESSION_EXPIRY, type UserMethods } from './user';
 import { createFileMethods, type FileMethods, type FileOwnerScope } from './file';
 import { createTokenMethods, type TokenMethods } from './token';
@@ -113,6 +114,7 @@ export {
   clearExpressSessions,
   countExpressSessions,
 } from './expressSession';
+export { getKv, setKv, deleteKv, clearKv } from './kv';
 export { tokenValues, cacheTokenValues, premiumTokenValues, defaultRate, createTxMethods };
 export { permissionBitSupersets };
 export {
@@ -131,6 +133,7 @@ export { MAX_TOOL_FAVORITES };
 export type AllMethods = UserMethods &
   SessionMethods &
   ExpressSessionMethods &
+  KvMethods &
   TokenMethods &
   RoleMethods &
   KeyMethods &
@@ -261,6 +264,7 @@ export function createMethods(
     ...createUserMethods({ getCache: deps.getCache }),
     ...createSessionMethods(),
     ...createExpressSessionMethods(mongoose),
+    ...createKvMethods(),
     ...createTokenMethods(),
     ...roleMethods,
     ...createKeyMethods(),
@@ -307,6 +311,7 @@ export type {
   UserMethods,
   SessionMethods,
   ExpressSessionMethods,
+  KvMethods,
   TokenMethods,
   RoleMethods,
   KeyMethods,
@@ -356,3 +361,4 @@ export type {
   ConfigMethods,
 };
 export type { ExpressSessionRecord, JsonValue, JsonPrimitive } from './expressSession';
+export type { KvValue } from './kv';

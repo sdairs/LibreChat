@@ -19,4 +19,13 @@ export {
   isTenantIsolationStrict,
 } from './config';
 export { newId } from './ids';
+export { deleteExpired, startExpiredSweeper } from './sweeper';
+export type {
+  DeleteExpiredOptions,
+  OnSearchExpired,
+  SearchExpiredKind,
+  StartSweeperOptions,
+  SweeperHandle,
+  SweepSummary,
+} from './sweeper';
 export * as schema from './schema';

@@ -3,8 +3,8 @@
  *
  * Companion to `hitlCheckpoint.e2e.spec.js`, same REAL components: the
  * `@librechat/agents` Run (FakeChatModel scripted to call the ask tool), the
- * LazyMongoSaver over mongodb-memory-server, the GenerationJobManager, and the
- * `/agents/chat/resume` controller via supertest. The seam under test here is
+ * LazyPostgresSaver over the embedded-postgres jest harness (the `langgraph` schema), the
+ * GenerationJobManager, and the `/agents/chat/resume` controller via supertest. The seam under test here is
  * different, though: the interrupt is raised INSIDE a tool body (the tool's
  * func calls the SDK's `askUserQuestion()` helper, which wraps LangGraph
  * `interrupt()`), not by the PreToolUse approval gate — and the run carries a
@@ -13,12 +13,11 @@
  */
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
 const { z } = require('zod');
 const { tool } = require('@langchain/core/tools');
 const { HumanMessage } = require('@langchain/core/messages');
 const { Run, Providers, FakeChatModel, askUserQuestion } = require('@librechat/agents');
+const { createTestDb } = require('@librechat/data-schemas/testing');
 
 const mockLogger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
 
@@ -55,13 +54,30 @@ const {
   buildPendingAction,
   getAgentCheckpointer,
   deleteAgentCheckpoint,
+  LANGGRAPH_SCHEMA,
   __resetCheckpointerForTests,
+  __setCheckpointerConnectionForTests,
 } = require('@librechat/api');
 const ResumeAgentController = require('~/server/controllers/agents/resume');
 
 const USER_ID = 'ask-e2e-user';
-const MONGO_CFG = { type: 'mongo', ttl: 3600 };
+// `type: 'mongo'` is the historical config value that selects the durable (now Postgres) saver.
+const DURABLE_CFG = { type: 'mongo', ttl: 3600 };
 const ASK_TOOL = 'ask_user_question';
+
+/** Fixed local-dev credentials seeded by the PG jest harness bootstrap (mirrors testing/db.ts). */
+const APP_ROLE = 'librechat_app';
+const APP_PASSWORD = 'librechat_app';
+
+/** Build the app-role + migration-role (superuser) connection strings for a test database. */
+function connectionsFor(dbName) {
+  const admin = new URL(process.env.PG_TEST_URL);
+  const { hostname: host, port } = admin;
+  return {
+    appConnectionString: `postgres://${APP_ROLE}:${APP_PASSWORD}@${host}:${port}/${dbName}`,
+    migrateConnectionString: `postgres://${admin.username}:${admin.password}@${host}:${port}/${dbName}`,
+  };
+}
 
 /**
  * Body-run counter + captured resolution. The body executes TWICE per answered
@@ -178,39 +194,45 @@ async function waitFor(predicate, { timeoutMs = 10_000, intervalMs = 50 } = {}) 
   throw new Error('waitFor: condition not met within timeout');
 }
 
-async function checkpointCounts(conversationId) {
-  const db = mongoose.connection.db;
-  return {
-    checkpoints: await db
-      .collection('agent_checkpoints')
-      .countDocuments({ thread_id: conversationId }),
-    writes: await db
-      .collection('agent_checkpoint_writes')
-      .countDocuments({ thread_id: conversationId }),
-  };
+/** Count rows in a langgraph table for a thread, via the (granted) raw app pool. */
+async function countRows(table, conversationId) {
+  const { rows } = await t.rawPool.query(
+    `SELECT count(*)::int AS n FROM "${LANGGRAPH_SCHEMA}".${table} WHERE thread_id = $1`,
+    [conversationId],
+  );
+  return rows[0].n;
 }
 
-let mongoServer;
+async function checkpointCounts(conversationId) {
+  const [checkpoints, writes] = await Promise.all([
+    countRows('checkpoints', conversationId),
+    countRows('checkpoint_writes', conversationId),
+  ]);
+  return { checkpoints, writes };
+}
+
+let t;
 let saver;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  __resetCheckpointerForTests();
-  saver = await getAgentCheckpointer(MONGO_CFG);
+  t = await createTestDb();
+  __setCheckpointerConnectionForTests(connectionsFor(t.name));
+  await __resetCheckpointerForTests();
+  saver = await getAgentCheckpointer(DURABLE_CFG);
 
   GenerationJobManager.configure({ ...createStreamServices(), cleanupOnComplete: false });
   GenerationJobManager.initialize();
   GenerationJobManager.setApprovalExpiredHandler(async (conversationId) => {
-    await deleteAgentCheckpoint(conversationId, MONGO_CFG);
+    await deleteAgentCheckpoint(conversationId, DURABLE_CFG);
   });
 }, 60000);
 
 afterAll(async () => {
   GenerationJobManager.setApprovalExpiredHandler(null);
   await GenerationJobManager.destroy();
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  await __resetCheckpointerForTests();
+  __setCheckpointerConnectionForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(() => {
@@ -313,7 +335,7 @@ describe('ask_user_question lifecycle (full wiring, approval policy disabled)', 
     app.use(express.json());
     app.use((req, _res, next) => {
       req.user = { id: USER_ID };
-      req.config = { endpoints: { agents: { checkpointer: MONGO_CFG } }, interfaceConfig: {} };
+      req.config = { endpoints: { agents: { checkpointer: DURABLE_CFG } }, interfaceConfig: {} };
       next();
     });
     app.post('/api/agents/chat/resume', (req, res, next) =>
@@ -415,7 +437,7 @@ describe('ask_user_question lifecycle (full wiring, approval policy disabled)', 
     app.use(express.json());
     app.use((req, _res, next) => {
       req.user = { id: USER_ID };
-      req.config = { endpoints: { agents: { checkpointer: MONGO_CFG } }, interfaceConfig: {} };
+      req.config = { endpoints: { agents: { checkpointer: DURABLE_CFG } }, interfaceConfig: {} };
       next();
     });
     app.post('/api/agents/chat/resume', (req, res, next) =>
@@ -484,6 +506,6 @@ describe('ask_user_question lifecycle (full wiring, approval policy disabled)', 
     // q1 body ran twice (pass + resume); q2 body entered once and interrupted.
     expect(bodyRuns).toBe(3);
 
-    await deleteAgentCheckpoint(conversationId, MONGO_CFG);
+    await deleteAgentCheckpoint(conversationId, DURABLE_CFG);
   });
 });
