@@ -36,7 +36,8 @@ jest.mock('~/server/services/PermissionService', () => ({
 const mockRemoveAgentFromUserFavorites = jest.fn();
 
 jest.mock('~/models', () => ({
-  aggregateAclEntries: jest.fn(),
+  getResourcePermissionsPrincipals: jest.fn(),
+  findResourceOwnersWithUser: jest.fn(),
   searchPrincipals: jest.fn(),
   sortPrincipalsByRelevance: jest.fn(),
   calculateRelevanceScore: jest.fn(),
@@ -157,7 +158,7 @@ describe('PermissionsController', () => {
 
     it('omits joined user and group details outside the current request context', async () => {
       mockGetTenantId.mockReturnValue(currentTenantId);
-      db.aggregateAclEntries.mockResolvedValue([
+      db.getResourcePermissionsPrincipals.mockResolvedValue([
         {
           principalType: PrincipalType.USER,
           accessRoleId: AccessRoleIds.AGENT_VIEWER,
@@ -205,7 +206,7 @@ describe('PermissionsController', () => {
 
     it('includes joined user and group details in the current request context', async () => {
       mockGetTenantId.mockReturnValue(currentTenantId);
-      db.aggregateAclEntries.mockResolvedValue([
+      db.getResourcePermissionsPrincipals.mockResolvedValue([
         {
           principalType: PrincipalType.USER,
           accessRoleId: AccessRoleIds.AGENT_VIEWER,

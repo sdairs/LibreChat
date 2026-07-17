@@ -1,5 +1,5 @@
 const { logger } = require('@librechat/data-schemas');
-const { ResourceType, PrincipalType, PermissionBits } = require('librechat-data-provider');
+const { ResourceType, PermissionBits } = require('librechat-data-provider');
 const { hasSupportContact, resolveAgentOwnerContact } = require('@librechat/api');
 const db = require('~/models');
 
@@ -17,22 +17,15 @@ const getFirstOwnerIdsByResource = async (agents) => {
   }
 
   try {
-    const entries = await db.aggregateAclEntries([
-      {
-        $match: {
-          resourceType: ResourceType.AGENT,
-          resourceId: { $in: resourceIds },
-          principalType: PrincipalType.USER,
-          permBits: OWNER_PERMISSION_BITS,
-        },
-      },
-      { $sort: { grantedAt: 1, createdAt: 1, _id: 1 } },
-      { $group: { _id: '$resourceId', principalId: { $first: '$principalId' } } },
-    ]);
+    const entries = await db.getFirstResourceOwners(
+      ResourceType.AGENT,
+      resourceIds,
+      OWNER_PERMISSION_BITS,
+    );
 
     return new Map(
       entries
-        .map((entry) => [entry?._id?.toString(), entry?.principalId?.toString()])
+        .map((entry) => [entry?.resourceId?.toString(), entry?.principalId?.toString()])
         .filter(([resourceId, ownerId]) => resourceId && ownerId),
     );
   } catch (error) {

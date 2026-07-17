@@ -10,16 +10,16 @@ export type AclEntry = {
   principalModel?: PrincipalModel;
   /** The type of resource (`ResourceType`) */
   resourceType: ResourceType;
-  /** The ID of the resource */
-  resourceId: Types.ObjectId;
+  /** The ID of the resource (uuid string on Postgres) */
+  resourceId: Types.ObjectId | string;
   /** Permission bits for this entry */
   permBits: number;
   /** Optional role ID for predefined roles */
-  roleId?: Types.ObjectId;
+  roleId?: Types.ObjectId | string;
   /** ID of the resource this permission is inherited from */
-  inheritedFrom?: Types.ObjectId;
+  inheritedFrom?: Types.ObjectId | string;
   /** ID of the user who granted this permission */
-  grantedBy?: Types.ObjectId;
+  grantedBy?: Types.ObjectId | string;
   /** When this permission was granted */
   grantedAt?: Date;
   /** Optional expiration date for permissions tied to expiring resources */

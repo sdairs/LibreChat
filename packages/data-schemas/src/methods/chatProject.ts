@@ -1,9 +1,12 @@
-import type { FilterQuery, Model, SortOrder, Types } from 'mongoose';
+import { and, desc, eq, gt, ilike, isNull, lt, or, sql } from 'drizzle-orm';
+
+import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
+import type { IChatProject, IConversation } from '~/types';
+
+import { getDb, getInsertTenantId, stripNulls } from '~/db';
+import { chatProjects, conversations } from '~/db/schema';
 import logger from '~/config/winston';
-import { isValidObjectIdString } from '~/utils/objectId';
-import { buildRetentionVisibilityFilter } from '~/utils/retention';
-import { escapeRegExp } from '~/utils/string';
-import type { IChatProject, IChatProjectDocument, IConversation } from '~/types';
 
 export type ChatProjectSortBy = 'name' | 'createdAt' | 'lastConversationAt';
 export type ChatProjectSortDirection = 'asc' | 'desc';
@@ -65,9 +68,79 @@ type ProjectCursor = {
   id: string;
 };
 
-type ProjectLean = IChatProject & { _id: Types.ObjectId };
+type ChatProjectRow = typeof chatProjects.$inferSelect;
+type ConversationRow = typeof conversations.$inferSelect;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isUuidString = (value: string): boolean => UUID_RE.test(value);
 
 const VALID_SORT_FIELDS = new Set<ChatProjectSortBy>(['name', 'createdAt', 'lastConversationAt']);
+
+/**
+ * Boundary cast mirroring mongoose `.lean<T>()`: a mapped PG row (plain object with string ids) is
+ * presented as the frozen client-contract type (a mongoose `Document` subtype at the type level).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/**
+ * Maps a `chat_projects` row to the lean `IChatProject` read contract. `_id` is the uuid string.
+ * `lastConversationAt`/`lastConversationId` are re-added after `stripNulls` because the Mongo schema
+ * defaults them to `null`, so they are always present in the read contract (p2-schema §1.4/§2.4).
+ */
+function toChatProjectDoc(row: ChatProjectRow): IChatProject {
+  const doc = stripNulls({
+    _id: row.id,
+    name: row.name,
+    description: row.description,
+    user: row.userId,
+    conversationCount: row.conversationCount,
+    tenantId: row.tenantId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  }) as Record<string, unknown>;
+  doc.lastConversationAt = row.lastConversationAt;
+  doc.lastConversationId = row.lastConversationId;
+  return toLean<IChatProject>(doc);
+}
+
+/**
+ * Maps a `conversations` row to a lean, Mongo-parity document: `settings` merged under the promoted
+ * columns (normalized columns win), `id`→`_id`, `user_id`→`user`, `null`s dropped. Mirrors the
+ * conversation domain's private mapper; kept local to avoid a circular import between the two files.
+ */
+function mapConversationRow(row: ConversationRow): Record<string, unknown> {
+  const settings = (row.settings ?? {}) as Record<string, unknown>;
+  return stripNulls({
+    ...settings,
+    _id: row.id,
+    conversationId: row.conversationId,
+    user: row.userId,
+    title: row.title,
+    endpoint: row.endpoint,
+    endpointType: row.endpointType,
+    model: row.model,
+    agent_id: row.agentId,
+    assistant_id: row.assistantId,
+    spec: row.spec,
+    iconURL: row.iconUrl,
+    isArchived: row.isArchived,
+    isTemporary: row.isTemporary,
+    pinned: row.pinned,
+    tags: row.tags,
+    chatProjectId: row.chatProjectId,
+    files: row.files,
+    expiredAt: row.expiredAt,
+    tenantId: row.tenantId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  });
+}
+
+function toConversationDoc(row: ConversationRow): IConversation {
+  return toLean<IConversation>(mapConversationRow(row));
+}
 
 function normalizeSortBy(sortBy?: string): ChatProjectSortBy {
   return VALID_SORT_FIELDS.has(sortBy as ChatProjectSortBy)
@@ -93,6 +166,11 @@ function sanitizeProjectInput(input: CreateChatProjectInput): CreateChatProjectI
   };
 }
 
+/** Escapes LIKE wildcards so a search term matches literally under `ILIKE` (PG default `\` escape). */
+function toLikePattern(term: string): string {
+  return `%${term.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+}
+
 function parseCursor(cursor?: string | null): ProjectCursor | null {
   if (!cursor) {
     return null;
@@ -100,7 +178,7 @@ function parseCursor(cursor?: string | null): ProjectCursor | null {
 
   try {
     const decoded = JSON.parse(Buffer.from(cursor, 'base64').toString()) as ProjectCursor;
-    if (!decoded.id || !isValidObjectIdString(decoded.id)) {
+    if (!decoded.id || !isUuidString(decoded.id)) {
       return null;
     }
     return {
@@ -113,7 +191,7 @@ function parseCursor(cursor?: string | null): ProjectCursor | null {
   }
 }
 
-function encodeCursor(project: ProjectLean, sortBy: ChatProjectSortBy): string {
+function encodeCursor(project: IChatProject, sortBy: ChatProjectSortBy): string {
   let primary: string | null = null;
   if (sortBy === 'name') {
     primary = project.name;
@@ -121,7 +199,7 @@ function encodeCursor(project: ProjectLean, sortBy: ChatProjectSortBy): string {
     const date = project[sortBy];
     primary = date instanceof Date ? date.toISOString() : null;
   }
-  return Buffer.from(JSON.stringify({ primary, id: project._id.toString() })).toString('base64');
+  return Buffer.from(JSON.stringify({ primary, id: String(project._id) })).toString('base64');
 }
 
 function cursorPrimaryValue(
@@ -140,182 +218,228 @@ function cursorPrimaryValue(
   return Number.isNaN(date.getTime()) ? undefined : date;
 }
 
-function createCursorFilter(
-  mongoose: typeof import('mongoose'),
+/**
+ * Builds the keyset-pagination predicate for a cursor. Composite key is `(sortCol, id)`; the null
+ * `lastConversationAt` bucket sorts lowest (NULLS FIRST asc / LAST desc), so once the cursor passes
+ * the dated rows the null bucket is folded in explicitly (PG `<`/`>` never match NULL).
+ */
+function buildCursorCondition(
   cursor: ProjectCursor | null,
   sortBy: ChatProjectSortBy,
   sortDirection: ChatProjectSortDirection,
-): FilterQuery<IChatProjectDocument> | null {
+): SQL | undefined {
   if (!cursor) {
-    return null;
+    return undefined;
   }
 
-  const op = sortDirection === 'asc' ? '$gt' : '$lt';
-  const id = new mongoose.Types.ObjectId(cursor.id);
   const primary = cursorPrimaryValue(cursor.primary, sortBy);
-
   if (primary === undefined) {
     logger.warn('[listChatProjects] Invalid cursor primary value, starting from beginning');
-    return null;
+    return undefined;
   }
 
-  const branches: FilterQuery<IChatProjectDocument>[] = [
-    { [sortBy]: { [op]: primary } },
-    { [sortBy]: primary, _id: { [op]: id } },
-  ];
+  const cmp = sortDirection === 'asc' ? gt : lt;
+  const idBound = cmp(chatProjects.id, cursor.id);
 
-  /**
-   * Projects with no conversations have `lastConversationAt: null`, which sorts
-   * after all dated projects in descending order. A `$lt: <date>` predicate does
-   * not match null, so once the cursor moves past the dated projects we must
-   * include the null bucket explicitly, otherwise empty projects never paginate.
-   */
-  if (sortBy === 'lastConversationAt' && sortDirection === 'desc' && primary instanceof Date) {
-    branches.push({ lastConversationAt: null } as FilterQuery<IChatProjectDocument>);
+  if (sortBy === 'name') {
+    const col = chatProjects.name;
+    const value = primary as string;
+    return or(cmp(col, value), and(eq(col, value), idBound)) as SQL;
   }
 
-  return { $or: branches } as FilterQuery<IChatProjectDocument>;
+  if (sortBy === 'createdAt') {
+    const col = chatProjects.createdAt;
+    const value = primary as Date;
+    return or(cmp(col, value), and(eq(col, value), idBound)) as SQL;
+  }
+
+  const col = chatProjects.lastConversationAt;
+  if (primary === null) {
+    if (sortDirection === 'desc') {
+      return and(isNull(col), idBound) as SQL;
+    }
+    return or(sql`${col} IS NOT NULL`, and(isNull(col), idBound)) as SQL;
+  }
+
+  const value = primary as Date;
+  const branches: SQL[] = [cmp(col, value) as SQL, and(eq(col, value), idBound) as SQL];
+  if (sortDirection === 'desc') {
+    branches.push(isNull(col) as SQL);
+  }
+  return or(...branches) as SQL;
 }
 
-function visibleProjectConversationFilter(
-  user: string,
-  projectId: string,
-): FilterQuery<IConversation> {
-  return {
-    $and: [
-      { user, chatProjectId: projectId },
-      { $or: [{ isArchived: false }, { isArchived: { $exists: false } }] },
-      buildRetentionVisibilityFilter<IConversation>(),
-    ],
-  } as FilterQuery<IConversation>;
+/** Composite `ORDER BY` for a cursor listing, with Mongo-parity NULL ordering on the date column. */
+function buildOrderBy(sortBy: ChatProjectSortBy, sortDirection: ChatProjectSortDirection): SQL[] {
+  const dir = sortDirection === 'asc' ? sql`asc` : sql`desc`;
+  const idOrder = sql`${chatProjects.id} ${dir}`;
+  if (sortBy === 'name') {
+    return [sql`${chatProjects.name} ${dir}`, idOrder];
+  }
+  if (sortBy === 'createdAt') {
+    return [sql`${chatProjects.createdAt} ${dir}`, idOrder];
+  }
+  const nulls = sortDirection === 'asc' ? sql`nulls first` : sql`nulls last`;
+  return [sql`${chatProjects.lastConversationAt} ${dir} ${nulls}`, idOrder];
 }
 
+/** Non-archived, retention-visible conversations belonging to a project. */
+function visibleProjectConversationCondition(user: string, projectId: string): SQL {
+  return and(
+    eq(conversations.userId, user),
+    eq(conversations.chatProjectId, projectId),
+    eq(conversations.isArchived, false),
+    eq(conversations.isTemporary, false),
+    or(isNull(conversations.expiredAt), gt(conversations.expiredAt, new Date())),
+  ) as SQL;
+}
+
+/**
+ * Recomputes a project's conversation count and latest-conversation pointer from the visible
+ * conversations, then persists them. Exported standalone and called from `conversation.ts`; the
+ * leading store handle param is retained (unused) to keep the cross-domain seam byte-identical.
+ */
 export async function refreshChatProjectStatsForUser(
-  mongoose: typeof import('mongoose'),
+  _mongoose: typeof import('mongoose'),
   user: string,
   projectId: string,
 ): Promise<IChatProject | null> {
-  if (!isValidObjectIdString(projectId)) {
+  if (!isUuidString(projectId)) {
     return null;
   }
 
-  const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
-  const Conversation = mongoose.models.Conversation as Model<IConversation>;
-  const projectFilter = { _id: new mongoose.Types.ObjectId(projectId), user };
-  const conversationFilter = visibleProjectConversationFilter(user, projectId);
-
-  const [conversationCount, latestConversation] = await Promise.all([
-    Conversation.countDocuments(conversationFilter),
-    Conversation.findOne(conversationFilter)
-      .select('conversationId updatedAt createdAt')
-      .sort({ updatedAt: -1, _id: -1 })
-      .lean<IConversation>(),
+  const db = getDb();
+  const condition = visibleProjectConversationCondition(user, projectId);
+  const [countRows, latestRows] = await Promise.all([
+    db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(conversations)
+      .where(condition),
+    db
+      .select({
+        conversationId: conversations.conversationId,
+        updatedAt: conversations.updatedAt,
+        createdAt: conversations.createdAt,
+      })
+      .from(conversations)
+      .where(condition)
+      .orderBy(desc(conversations.updatedAt), desc(conversations.id))
+      .limit(1),
   ]);
 
-  return await ChatProject.findOneAndUpdate(
-    projectFilter,
-    {
-      $set: {
-        conversationCount,
-        lastConversationAt: latestConversation?.updatedAt ?? latestConversation?.createdAt ?? null,
-        lastConversationId: latestConversation?.conversationId ?? null,
-      },
-    },
-    { new: true },
-  ).lean<IChatProject>();
+  const conversationCount = countRows[0]?.n ?? 0;
+  const latest = latestRows[0];
+  const [row] = await db
+    .update(chatProjects)
+    .set({
+      conversationCount,
+      lastConversationAt: latest?.updatedAt ?? latest?.createdAt ?? null,
+      lastConversationId: latest?.conversationId ?? null,
+    })
+    .where(and(eq(chatProjects.id, projectId), eq(chatProjects.userId, user)))
+    .returning();
+
+  return row ? toChatProjectDoc(row) : null;
 }
 
+/**
+ * Fast-path stat bump used on a new conversation save: sets the latest-conversation pointer and
+ * optionally increments the count. Exported standalone and called from `conversation.ts`; the
+ * leading store handle param is retained (unused) to keep the cross-domain seam byte-identical.
+ */
 export async function updateChatProjectLastConversationForUser(
-  mongoose: typeof import('mongoose'),
+  _mongoose: typeof import('mongoose'),
   user: string,
   projectId: string,
   conversation: Pick<IConversation, 'conversationId' | 'createdAt' | 'updatedAt'>,
   incrementCount = false,
 ): Promise<void> {
-  if (!isValidObjectIdString(projectId) || !conversation.conversationId) {
+  if (!isUuidString(projectId) || !conversation.conversationId) {
     return;
   }
 
   const lastConversationAt = conversation.updatedAt ?? conversation.createdAt ?? new Date();
-  const update: Record<string, unknown> = {
-    $set: {
-      lastConversationAt,
-      lastConversationId: conversation.conversationId,
-    },
+  const set: PgUpdateSetSource<typeof chatProjects> = {
+    lastConversationAt,
+    lastConversationId: conversation.conversationId,
   };
   if (incrementCount) {
-    update.$inc = { conversationCount: 1 };
+    set.conversationCount = sql`${chatProjects.conversationCount} + 1`;
   }
 
-  const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
-  await ChatProject.updateOne({ _id: new mongoose.Types.ObjectId(projectId), user }, update);
+  await getDb()
+    .update(chatProjects)
+    .set(set)
+    .where(and(eq(chatProjects.id, projectId), eq(chatProjects.userId, user)));
 }
 
-export function createChatProjectMethods(mongoose: typeof import('mongoose')): ChatProjectMethods {
+export function createChatProjectMethods(_mongoose: typeof import('mongoose')): ChatProjectMethods {
   async function createChatProject(
     user: string,
     input: CreateChatProjectInput,
   ): Promise<IChatProject> {
-    const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
     const sanitized = sanitizeProjectInput(input);
     if (!sanitized.name) {
       throw new Error('Project name is required');
     }
 
-    const project = await ChatProject.create({
-      ...sanitized,
-      user,
-      conversationCount: 0,
-      lastConversationAt: null,
-      lastConversationId: null,
-    });
-    return project.toObject() as IChatProject;
+    const [row] = await getDb()
+      .insert(chatProjects)
+      .values({
+        name: sanitized.name,
+        description: sanitized.description ?? '',
+        userId: user,
+        conversationCount: 0,
+        lastConversationAt: null,
+        lastConversationId: null,
+        tenantId: getInsertTenantId(),
+      })
+      .returning();
+    return toChatProjectDoc(row);
   }
 
   async function getChatProject(user: string, projectId: string): Promise<IChatProject | null> {
-    if (!isValidObjectIdString(projectId)) {
+    if (!isUuidString(projectId)) {
       return null;
     }
 
-    const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
-    return await ChatProject.findOne({
-      _id: new mongoose.Types.ObjectId(projectId),
-      user,
-    }).lean<IChatProject>();
+    const [row] = await getDb()
+      .select()
+      .from(chatProjects)
+      .where(and(eq(chatProjects.id, projectId), eq(chatProjects.userId, user)))
+      .limit(1);
+    return row ? toChatProjectDoc(row) : null;
   }
 
   async function listChatProjects(
     user: string,
     options: ListChatProjectsOptions = {},
   ): Promise<ListChatProjectsResult> {
-    const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
     const limit = normalizeLimit(options.limit);
     const sortBy = normalizeSortBy(options.sortBy);
     const sortDirection = normalizeSortDirection(options.sortDirection);
-    const sortOrder: SortOrder = sortDirection === 'asc' ? 1 : -1;
-    const filters: FilterQuery<IChatProjectDocument>[] = [{ user }];
 
+    const conditions: SQL[] = [eq(chatProjects.userId, user)];
     if (options.search?.trim()) {
-      filters.push({ name: { $regex: escapeRegExp(options.search.trim()), $options: 'i' } });
+      conditions.push(ilike(chatProjects.name, toLikePattern(options.search.trim())));
     }
-
-    const cursorFilter = createCursorFilter(
-      mongoose,
+    const cursorCondition = buildCursorCondition(
       parseCursor(options.cursor),
       sortBy,
       sortDirection,
     );
-    if (cursorFilter) {
-      filters.push(cursorFilter);
+    if (cursorCondition) {
+      conditions.push(cursorCondition);
     }
 
-    const query =
-      filters.length === 1 ? filters[0] : ({ $and: filters } as FilterQuery<IChatProjectDocument>);
-    const projects = await ChatProject.find(query)
-      .sort({ [sortBy]: sortOrder, _id: sortOrder })
-      .limit(limit + 1)
-      .lean<ProjectLean[]>();
+    const rows = await getDb()
+      .select()
+      .from(chatProjects)
+      .where(and(...conditions))
+      .orderBy(...buildOrderBy(sortBy, sortDirection))
+      .limit(limit + 1);
 
+    const projects = rows.map(toChatProjectDoc);
     let nextCursor: string | null = null;
     if (projects.length > limit) {
       projects.pop();
@@ -333,57 +457,63 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     projectId: string,
     input: UpdateChatProjectInput,
   ): Promise<IChatProject | null> {
-    if (!isValidObjectIdString(projectId)) {
+    if (!isUuidString(projectId)) {
       return null;
     }
 
-    const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
-    const update: Partial<Pick<IChatProject, 'name' | 'description'>> = {};
+    const set: Partial<typeof chatProjects.$inferInsert> = {};
     if (typeof input.name === 'string') {
       const name = input.name.trim().slice(0, 100);
       if (!name) {
         throw new Error('Project name is required');
       }
-      update.name = name;
+      set.name = name;
     }
     if (input.description !== undefined) {
-      update.description = input.description?.trim().slice(0, 1000) ?? '';
+      set.description = input.description?.trim().slice(0, 1000) ?? '';
     }
 
-    return await ChatProject.findOneAndUpdate(
-      { _id: new mongoose.Types.ObjectId(projectId), user },
-      { $set: update },
-      { new: true, runValidators: true },
-    ).lean<IChatProject>();
+    if (Object.keys(set).length === 0) {
+      return getChatProject(user, projectId);
+    }
+
+    const [row] = await getDb()
+      .update(chatProjects)
+      .set(set)
+      .where(and(eq(chatProjects.id, projectId), eq(chatProjects.userId, user)))
+      .returning();
+    return row ? toChatProjectDoc(row) : null;
   }
 
   async function deleteChatProject(
     user: string,
     projectId: string,
   ): Promise<DeleteChatProjectResult> {
-    if (!isValidObjectIdString(projectId)) {
+    if (!isUuidString(projectId)) {
       return { deletedCount: 0, modifiedCount: 0 };
     }
 
-    const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
-    const Conversation = mongoose.models.Conversation as Model<IConversation>;
-    const projectFilter = { _id: new mongoose.Types.ObjectId(projectId), user };
-    const project = await ChatProject.findOne(projectFilter).select('_id').lean<IChatProject>();
+    const db = getDb();
+    const [project] = await db
+      .select({ id: chatProjects.id })
+      .from(chatProjects)
+      .where(and(eq(chatProjects.id, projectId), eq(chatProjects.userId, user)))
+      .limit(1);
     if (!project) {
       return { deletedCount: 0, modifiedCount: 0 };
     }
 
-    const [conversationResult, deleteResult] = await Promise.all([
-      Conversation.updateMany(
-        { user, chatProjectId: projectId },
-        { $unset: { chatProjectId: '' } },
-      ),
-      ChatProject.deleteOne(projectFilter),
-    ]);
+    const conversationResult = await db
+      .update(conversations)
+      .set({ chatProjectId: null })
+      .where(and(eq(conversations.userId, user), eq(conversations.chatProjectId, projectId)));
+    const deleteResult = await db
+      .delete(chatProjects)
+      .where(and(eq(chatProjects.id, projectId), eq(chatProjects.userId, user)));
 
     return {
-      deletedCount: deleteResult.deletedCount ?? 0,
-      modifiedCount: conversationResult.modifiedCount ?? 0,
+      deletedCount: deleteResult.rowCount ?? 0,
+      modifiedCount: conversationResult.rowCount ?? 0,
     };
   }
 
@@ -392,41 +522,42 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     conversationId: string,
     projectId: string | null,
   ): Promise<AssignConversationToProjectResult | null> {
-    const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
-    const Conversation = mongoose.models.Conversation as Model<IConversation>;
-    const conversation = await Conversation.findOne({ user, conversationId }).lean<IConversation>();
+    const db = getDb();
+    if (!isUuidString(conversationId)) {
+      return null;
+    }
+
+    const [conversation] = await db
+      .select({ chatProjectId: conversations.chatProjectId })
+      .from(conversations)
+      .where(and(eq(conversations.userId, user), eq(conversations.conversationId, conversationId)))
+      .limit(1);
     if (!conversation) {
       return null;
     }
 
     const normalizedProjectId = projectId || null;
     if (normalizedProjectId) {
-      if (!isValidObjectIdString(normalizedProjectId)) {
+      if (!isUuidString(normalizedProjectId)) {
         throw new Error('Project not found');
       }
-      const project = await ChatProject.findOne({
-        _id: new mongoose.Types.ObjectId(normalizedProjectId),
-        user,
-      })
-        .select('_id')
-        .lean<IChatProject>();
+      const [project] = await db
+        .select({ id: chatProjects.id })
+        .from(chatProjects)
+        .where(and(eq(chatProjects.id, normalizedProjectId), eq(chatProjects.userId, user)))
+        .limit(1);
       if (!project) {
         throw new Error('Project not found');
       }
     }
 
     const previousProjectId = conversation.chatProjectId ?? null;
-    const update =
-      normalizedProjectId == null
-        ? { $unset: { chatProjectId: '' } }
-        : { $set: { chatProjectId: normalizedProjectId } };
-    const updatedConversation = await Conversation.findOneAndUpdate(
-      { user, conversationId },
-      update,
-      { new: true },
-    ).lean<IConversation>();
-
-    if (!updatedConversation) {
+    const [updatedRow] = await db
+      .update(conversations)
+      .set({ chatProjectId: normalizedProjectId })
+      .where(and(eq(conversations.userId, user), eq(conversations.conversationId, conversationId)))
+      .returning();
+    if (!updatedRow) {
       return null;
     }
 
@@ -434,11 +565,11 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
       [previousProjectId, normalizedProjectId].filter((id): id is string => Boolean(id)),
     );
     await Promise.all(
-      [...projectIds].map((id) => refreshChatProjectStatsForUser(mongoose, user, id)),
+      [...projectIds].map((id) => refreshChatProjectStatsForUser(_mongoose, user, id)),
     );
 
     return {
-      conversation: updatedConversation,
+      conversation: toConversationDoc(updatedRow),
       previousProjectId,
       projectId: normalizedProjectId,
     };
@@ -448,7 +579,7 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     user: string,
     projectId: string,
   ): Promise<IChatProject | null> {
-    return await refreshChatProjectStatsForUser(mongoose, user, projectId);
+    return refreshChatProjectStatsForUser(_mongoose, user, projectId);
   }
 
   return {

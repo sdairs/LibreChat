@@ -1,8 +1,13 @@
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import { createModels } from '~/models';
-import type { IChatProject, IConversation } from '~/types';
+import { and, eq } from 'drizzle-orm';
+
+import type { TestDb } from '../testing/db';
+
 import { createChatProjectMethods, type ChatProjectMethods } from './chatProject';
+import { createTestDb, seedUser, truncateAllTables } from '../testing';
+import { chatProjects, conversations } from '~/db/schema';
+import { getDb, getInsertTenantId, newId, setDbForTests } from '~/db';
+import { tenantStorage } from '~/config/tenantContext';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -11,283 +16,297 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-let mongoServer: InstanceType<typeof MongoMemoryServer>;
-let ChatProject: mongoose.Model<IChatProject>;
-let Conversation: mongoose.Model<IConversation>;
-let methods: ChatProjectMethods;
-let modelsToCleanup: string[] = [];
+const TENANT = 'tenant-chat-project-spec';
+const run = <T>(fn: () => Promise<T>): Promise<T> => tenantStorage.run({ tenantId: TENANT }, fn);
+
+let t: TestDb;
+const methods: ChatProjectMethods = createChatProjectMethods(mongoose);
+
+type ConversationSeed = Partial<typeof conversations.$inferInsert>;
+
+const seedConversation = async (
+  userId: string,
+  overrides: ConversationSeed = {},
+): Promise<string> => {
+  const conversationId = overrides.conversationId ?? newId();
+  await getDb()
+    .insert(conversations)
+    .values({
+      endpoint: 'openAI',
+      ...overrides,
+      conversationId,
+      userId,
+      tenantId: getInsertTenantId(),
+    });
+  return conversationId;
+};
+
+const setLastConversationAt = (projectId: string, date: Date): Promise<unknown> =>
+  getDb()
+    .update(chatProjects)
+    .set({ lastConversationAt: date })
+    .where(eq(chatProjects.id, projectId));
+
+const rawConversationProject = async (conversationId: string): Promise<string | null> => {
+  const [row] = await getDb()
+    .select({ chatProjectId: conversations.chatProjectId })
+    .from(conversations)
+    .where(eq(conversations.conversationId, conversationId))
+    .limit(1);
+  return row.chatProjectId;
+};
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-
-  const models = createModels(mongoose);
-  modelsToCleanup = Object.keys(models);
-  Object.assign(mongoose.models, models);
-
-  ChatProject = mongoose.models.ChatProject as mongoose.Model<IChatProject>;
-  Conversation = mongoose.models.Conversation as mongoose.Model<IConversation>;
-  methods = createChatProjectMethods(mongoose);
-
-  await mongoose.connect(mongoUri);
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
-
-  for (const modelName of modelsToCleanup) {
-    if (mongoose.models[modelName]) {
-      delete mongoose.models[modelName];
-    }
-  }
+  setDbForTests(undefined);
+  await t.drop();
 });
 
-afterEach(async () => {
-  await ChatProject.deleteMany({});
-  await Conversation.deleteMany({});
+beforeEach(async () => {
+  await truncateAllTables(t);
 });
-
-async function createConversation(user: string, conversationId: string, title: string) {
-  return await Conversation.create({
-    conversationId,
-    title,
-    user,
-    endpoint: 'openAI',
-  });
-}
 
 describe('ChatProject methods', () => {
-  const user = 'user-1';
-  const otherUser = 'user-2';
-
   it('creates, reads, updates, and lists private projects', async () => {
-    const project = await methods.createChatProject(user, {
-      name: 'Customer Alpha',
-      description: 'Support work',
+    await run(async () => {
+      const user = await seedUser(getDb());
+      const project = await methods.createChatProject(user, {
+        name: 'Customer Alpha',
+        description: 'Support work',
+      });
+
+      expect(project.name).toBe('Customer Alpha');
+      expect(project.conversationCount).toBe(0);
+      expect(project._id).toEqual(expect.any(String));
+
+      const readProject = await methods.getChatProject(user, project._id!.toString());
+      expect(readProject?.description).toBe('Support work');
+
+      const updatedProject = await methods.updateChatProject(user, project._id!.toString(), {
+        name: 'Customer Alpha Updated',
+      });
+      expect(updatedProject?.name).toBe('Customer Alpha Updated');
+
+      const list = await methods.listChatProjects(user, { sortBy: 'name', sortDirection: 'asc' });
+      expect(list.projects).toHaveLength(1);
+      expect(list.projects[0].name).toBe('Customer Alpha Updated');
     });
-
-    expect(project.name).toBe('Customer Alpha');
-    expect(project.conversationCount).toBe(0);
-
-    const readProject = await methods.getChatProject(user, project._id!.toString());
-    expect(readProject?.description).toBe('Support work');
-
-    const updatedProject = await methods.updateChatProject(user, project._id!.toString(), {
-      name: 'Customer Alpha Updated',
-    });
-    expect(updatedProject?.name).toBe('Customer Alpha Updated');
-
-    const list = await methods.listChatProjects(user, { sortBy: 'name', sortDirection: 'asc' });
-    expect(list.projects).toHaveLength(1);
-    expect(list.projects[0].name).toBe('Customer Alpha Updated');
   });
 
   it('paginates projects deterministically when latest activity is null', async () => {
-    const staleProject = await methods.createChatProject(user, { name: 'Stale' });
-    await methods.createChatProject(user, { name: 'Quiet A' });
-    await methods.createChatProject(user, { name: 'Quiet B' });
-    const recentProject = await methods.createChatProject(user, { name: 'Recent' });
+    await run(async () => {
+      const user = await seedUser(getDb());
+      const staleProject = await methods.createChatProject(user, { name: 'Stale' });
+      await methods.createChatProject(user, { name: 'Quiet A' });
+      await methods.createChatProject(user, { name: 'Quiet B' });
+      const recentProject = await methods.createChatProject(user, { name: 'Recent' });
 
-    await ChatProject.updateOne(
-      { _id: staleProject._id },
-      { $set: { lastConversationAt: new Date('2026-01-01T00:00:00.000Z') } },
-    );
-    await ChatProject.updateOne(
-      { _id: recentProject._id },
-      { $set: { lastConversationAt: new Date('2026-02-01T00:00:00.000Z') } },
-    );
+      await setLastConversationAt(
+        staleProject._id!.toString(),
+        new Date('2026-01-01T00:00:00.000Z'),
+      );
+      await setLastConversationAt(
+        recentProject._id!.toString(),
+        new Date('2026-02-01T00:00:00.000Z'),
+      );
 
-    const firstPage = await methods.listChatProjects(user, {
-      sortBy: 'lastConversationAt',
-      sortDirection: 'desc',
-      limit: 3,
+      const firstPage = await methods.listChatProjects(user, {
+        sortBy: 'lastConversationAt',
+        sortDirection: 'desc',
+        limit: 3,
+      });
+      const secondPage = await methods.listChatProjects(user, {
+        sortBy: 'lastConversationAt',
+        sortDirection: 'desc',
+        limit: 3,
+        cursor: firstPage.nextCursor,
+      });
+      const names = [...firstPage.projects, ...secondPage.projects].map((project) => project.name);
+
+      expect(firstPage.projects[0].name).toBe('Recent');
+      expect(firstPage.projects[1].name).toBe('Stale');
+      expect(firstPage.nextCursor).toBeTruthy();
+      expect(secondPage.projects.every((project) => project.lastConversationAt == null)).toBe(true);
+      expect(names).toEqual(expect.arrayContaining(['Recent', 'Stale', 'Quiet A', 'Quiet B']));
+      expect(new Set(names).size).toBe(4);
+
+      const invalidCursor = Buffer.from(
+        JSON.stringify({ primary: 'not-a-date', id: recentProject._id!.toString() }),
+      ).toString('base64');
+      const invalidCursorPage = await methods.listChatProjects(user, {
+        sortBy: 'lastConversationAt',
+        sortDirection: 'desc',
+        limit: 1,
+        cursor: invalidCursor,
+      });
+
+      expect(invalidCursorPage.projects[0].name).toBe('Recent');
     });
-    const secondPage = await methods.listChatProjects(user, {
-      sortBy: 'lastConversationAt',
-      sortDirection: 'desc',
-      limit: 3,
-      cursor: firstPage.nextCursor,
-    });
-    const names = [...firstPage.projects, ...secondPage.projects].map((project) => project.name);
-
-    expect(firstPage.projects[0].name).toBe('Recent');
-    expect(firstPage.projects[1].name).toBe('Stale');
-    expect(firstPage.nextCursor).toBeTruthy();
-    expect(secondPage.projects.every((project) => project.lastConversationAt == null)).toBe(true);
-    expect(names).toEqual(expect.arrayContaining(['Recent', 'Stale', 'Quiet A', 'Quiet B']));
-    expect(new Set(names).size).toBe(4);
-
-    const invalidCursor = Buffer.from(
-      JSON.stringify({ primary: 'not-a-date', id: recentProject._id!.toString() }),
-    ).toString('base64');
-    const invalidCursorPage = await methods.listChatProjects(user, {
-      sortBy: 'lastConversationAt',
-      sortDirection: 'desc',
-      limit: 1,
-      cursor: invalidCursor,
-    });
-
-    expect(invalidCursorPage.projects[0].name).toBe('Recent');
   });
 
   it('paginates chat-less projects when a page ends on the last dated project', async () => {
-    const staleProject = await methods.createChatProject(user, { name: 'Stale' });
-    await methods.createChatProject(user, { name: 'Quiet A' });
-    await methods.createChatProject(user, { name: 'Quiet B' });
-    const recentProject = await methods.createChatProject(user, { name: 'Recent' });
+    await run(async () => {
+      const user = await seedUser(getDb());
+      const staleProject = await methods.createChatProject(user, { name: 'Stale' });
+      await methods.createChatProject(user, { name: 'Quiet A' });
+      await methods.createChatProject(user, { name: 'Quiet B' });
+      const recentProject = await methods.createChatProject(user, { name: 'Recent' });
 
-    await ChatProject.updateOne(
-      { _id: staleProject._id },
-      { $set: { lastConversationAt: new Date('2026-01-01T00:00:00.000Z') } },
-    );
-    await ChatProject.updateOne(
-      { _id: recentProject._id },
-      { $set: { lastConversationAt: new Date('2026-02-01T00:00:00.000Z') } },
-    );
+      await setLastConversationAt(
+        staleProject._id!.toString(),
+        new Date('2026-01-01T00:00:00.000Z'),
+      );
+      await setLastConversationAt(
+        recentProject._id!.toString(),
+        new Date('2026-02-01T00:00:00.000Z'),
+      );
 
-    // limit equals the number of dated projects, so the cursor lands on a dated
-    // project; the null (chat-less) projects must still appear on the next page.
-    const firstPage = await methods.listChatProjects(user, {
-      sortBy: 'lastConversationAt',
-      sortDirection: 'desc',
-      limit: 2,
+      const firstPage = await methods.listChatProjects(user, {
+        sortBy: 'lastConversationAt',
+        sortDirection: 'desc',
+        limit: 2,
+      });
+      const secondPage = await methods.listChatProjects(user, {
+        sortBy: 'lastConversationAt',
+        sortDirection: 'desc',
+        limit: 2,
+        cursor: firstPage.nextCursor,
+      });
+
+      expect(firstPage.projects.map((project) => project.name)).toEqual(['Recent', 'Stale']);
+      expect(firstPage.nextCursor).toBeTruthy();
+      expect(secondPage.projects.map((project) => project.name).sort()).toEqual([
+        'Quiet A',
+        'Quiet B',
+      ]);
+      expect(secondPage.projects.every((project) => project.lastConversationAt == null)).toBe(true);
     });
-    const secondPage = await methods.listChatProjects(user, {
-      sortBy: 'lastConversationAt',
-      sortDirection: 'desc',
-      limit: 2,
-      cursor: firstPage.nextCursor,
-    });
-
-    expect(firstPage.projects.map((project) => project.name)).toEqual(['Recent', 'Stale']);
-    expect(firstPage.nextCursor).toBeTruthy();
-    expect(secondPage.projects.map((project) => project.name).sort()).toEqual([
-      'Quiet A',
-      'Quiet B',
-    ]);
-    expect(secondPage.projects.every((project) => project.lastConversationAt == null)).toBe(true);
   });
 
   it('assigns many conversations to one project and updates stats', async () => {
-    const project = await methods.createChatProject(user, { name: 'Customer Alpha' });
-    await createConversation(user, 'convo-1', 'First');
-    await createConversation(user, 'convo-2', 'Second');
+    await run(async () => {
+      const user = await seedUser(getDb());
+      const project = await methods.createChatProject(user, { name: 'Customer Alpha' });
+      const c1 = await seedConversation(user, { title: 'First' });
+      const c2 = await seedConversation(user, { title: 'Second' });
 
-    await methods.assignConversationToProject(user, 'convo-1', project._id!.toString());
-    await methods.assignConversationToProject(user, 'convo-2', project._id!.toString());
+      await methods.assignConversationToProject(user, c1, project._id!.toString());
+      await methods.assignConversationToProject(user, c2, project._id!.toString());
 
-    const conversations = await Conversation.find({
-      user,
-      chatProjectId: project._id!.toString(),
-    }).lean<IConversation[]>();
-    const refreshedProject = await methods.getChatProject(user, project._id!.toString());
+      const assigned = await getDb()
+        .select({ id: conversations.id })
+        .from(conversations)
+        .where(
+          and(
+            eq(conversations.userId, user),
+            eq(conversations.chatProjectId, project._id!.toString()),
+          ),
+        );
+      const refreshedProject = await methods.getChatProject(user, project._id!.toString());
 
-    expect(conversations).toHaveLength(2);
-    expect(refreshedProject?.conversationCount).toBe(2);
-    expect(refreshedProject?.lastConversationId).toBeDefined();
+      expect(assigned).toHaveLength(2);
+      expect(refreshedProject?.conversationCount).toBe(2);
+      expect(refreshedProject?.lastConversationId).toBeDefined();
+    });
   });
 
   it('excludes retention-hidden conversations from project stats', async () => {
-    const project = await methods.createChatProject(user, { name: 'Visible Stats' });
-    const chatProjectId = project._id!.toString();
-    const visibleDate = new Date('2026-01-01T00:00:00.000Z');
-    const hiddenDate = new Date('2026-02-01T00:00:00.000Z');
+    await run(async () => {
+      const user = await seedUser(getDb());
+      const project = await methods.createChatProject(user, { name: 'Visible Stats' });
+      const chatProjectId = project._id!.toString();
+      const visibleDate = new Date('2026-01-01T00:00:00.000Z');
+      const hiddenDate = new Date('2026-02-01T00:00:00.000Z');
 
-    await Conversation.collection.insertMany([
-      {
-        conversationId: 'visible-convo',
+      const visibleConvo = await seedConversation(user, {
         title: 'Visible',
-        user,
-        endpoint: 'openAI',
         chatProjectId,
         isTemporary: false,
         expiredAt: null,
         createdAt: visibleDate,
         updatedAt: visibleDate,
-      },
-      {
-        conversationId: 'temporary-convo',
+      });
+      await seedConversation(user, {
         title: 'Temporary',
-        user,
-        endpoint: 'openAI',
         chatProjectId,
         isTemporary: true,
         expiredAt: new Date('2027-03-01T00:00:00.000Z'),
         createdAt: hiddenDate,
         updatedAt: hiddenDate,
-      },
-      {
-        conversationId: 'expired-convo',
+      });
+      await seedConversation(user, {
         title: 'Expired',
-        user,
-        endpoint: 'openAI',
         chatProjectId,
         isTemporary: false,
         expiredAt: new Date('2025-12-01T00:00:00.000Z'),
         createdAt: hiddenDate,
         updatedAt: hiddenDate,
-      },
-    ]);
+      });
 
-    const refreshedProject = await methods.refreshChatProjectStats(user, chatProjectId);
+      const refreshedProject = await methods.refreshChatProjectStats(user, chatProjectId);
 
-    expect(refreshedProject?.conversationCount).toBe(1);
-    expect(refreshedProject?.lastConversationId).toBe('visible-convo');
-    expect(refreshedProject?.lastConversationAt?.toISOString()).toBe(visibleDate.toISOString());
+      expect(refreshedProject?.conversationCount).toBe(1);
+      expect(refreshedProject?.lastConversationId).toBe(visibleConvo);
+      expect(refreshedProject?.lastConversationAt?.toISOString()).toBe(visibleDate.toISOString());
+    });
   });
 
   it('enforces one project per chat when moving conversations', async () => {
-    const firstProject = await methods.createChatProject(user, { name: 'First' });
-    const secondProject = await methods.createChatProject(user, { name: 'Second' });
-    await createConversation(user, 'convo-1', 'First');
+    await run(async () => {
+      const user = await seedUser(getDb());
+      const firstProject = await methods.createChatProject(user, { name: 'First' });
+      const secondProject = await methods.createChatProject(user, { name: 'Second' });
+      const c1 = await seedConversation(user, { title: 'First' });
 
-    await methods.assignConversationToProject(user, 'convo-1', firstProject._id!.toString());
-    await methods.assignConversationToProject(user, 'convo-1', secondProject._id!.toString());
+      await methods.assignConversationToProject(user, c1, firstProject._id!.toString());
+      await methods.assignConversationToProject(user, c1, secondProject._id!.toString());
 
-    const movedConversation = await Conversation.findOne({
-      user,
-      conversationId: 'convo-1',
-    }).lean<IConversation>();
-    const refreshedFirst = await methods.getChatProject(user, firstProject._id!.toString());
-    const refreshedSecond = await methods.getChatProject(user, secondProject._id!.toString());
+      const refreshedFirst = await methods.getChatProject(user, firstProject._id!.toString());
+      const refreshedSecond = await methods.getChatProject(user, secondProject._id!.toString());
 
-    expect(movedConversation?.chatProjectId).toBe(secondProject._id!.toString());
-    expect(refreshedFirst?.conversationCount).toBe(0);
-    expect(refreshedSecond?.conversationCount).toBe(1);
+      expect(await rawConversationProject(c1)).toBe(secondProject._id!.toString());
+      expect(refreshedFirst?.conversationCount).toBe(0);
+      expect(refreshedSecond?.conversationCount).toBe(1);
+    });
   });
 
   it('deleting a project unassigns chats instead of deleting them', async () => {
-    const project = await methods.createChatProject(user, { name: 'Delete me' });
-    await createConversation(user, 'convo-1', 'First');
-    await methods.assignConversationToProject(user, 'convo-1', project._id!.toString());
+    await run(async () => {
+      const user = await seedUser(getDb());
+      const project = await methods.createChatProject(user, { name: 'Delete me' });
+      const c1 = await seedConversation(user, { title: 'First' });
+      await methods.assignConversationToProject(user, c1, project._id!.toString());
 
-    const result = await methods.deleteChatProject(user, project._id!.toString());
-    const conversation = await Conversation.findOne({
-      user,
-      conversationId: 'convo-1',
-    }).lean<IConversation>();
+      const result = await methods.deleteChatProject(user, project._id!.toString());
 
-    expect(result.deletedCount).toBe(1);
-    expect(result.modifiedCount).toBe(1);
-    expect(conversation).not.toBeNull();
-    expect(conversation?.chatProjectId).toBeUndefined();
+      expect(result.deletedCount).toBe(1);
+      expect(result.modifiedCount).toBe(1);
+      expect(await rawConversationProject(c1)).toBeNull();
+    });
   });
 
   it('isolates projects and assignments by user', async () => {
-    const project = await methods.createChatProject(user, { name: 'Mine' });
-    await createConversation(otherUser, 'convo-1', 'Theirs');
+    await run(async () => {
+      const user = await seedUser(getDb());
+      const otherUser = await seedUser(getDb());
+      const project = await methods.createChatProject(user, { name: 'Mine' });
+      const theirConvo = await seedConversation(otherUser, { title: 'Theirs' });
 
-    const otherRead = await methods.getChatProject(otherUser, project._id!.toString());
-    const assignment = await methods.assignConversationToProject(
-      user,
-      'convo-1',
-      project._id!.toString(),
-    );
-    const deleteResult = await methods.deleteChatProject(otherUser, project._id!.toString());
+      const otherRead = await methods.getChatProject(otherUser, project._id!.toString());
+      const assignment = await methods.assignConversationToProject(
+        user,
+        theirConvo,
+        project._id!.toString(),
+      );
+      const deleteResult = await methods.deleteChatProject(otherUser, project._id!.toString());
 
-    expect(otherRead).toBeNull();
-    expect(assignment).toBeNull();
-    expect(deleteResult.deletedCount).toBe(0);
+      expect(otherRead).toBeNull();
+      expect(assignment).toBeNull();
+      expect(deleteResult.deletedCount).toBe(0);
+    });
   });
 });

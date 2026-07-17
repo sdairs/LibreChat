@@ -6,7 +6,6 @@ const { SystemCapabilities } = require('@librechat/data-schemas');
 
 jest.mock('@librechat/data-schemas', () => ({
   ...jest.requireActual('@librechat/data-schemas'),
-  getTransactionSupport: jest.fn().mockResolvedValue(false),
   createModels: jest.requireActual('@librechat/data-schemas').createModels,
   createMethods: jest.requireActual('@librechat/data-schemas').createMethods,
 }));

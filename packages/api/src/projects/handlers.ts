@@ -1,4 +1,4 @@
-import { isValidObjectIdString, logger } from '@librechat/data-schemas';
+import { isUuidString, logger } from '@librechat/data-schemas';
 
 import type {
   ChatProjectMethods,
@@ -36,6 +36,9 @@ type ProjectHandlerDependencies = Pick<
 >;
 
 const getUserId = (req: ProjectRequest): string => req.user?.id ?? req.user?._id?.toString() ?? '';
+
+const paramString = (value: string | string[] | undefined): string =>
+  Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
 
 const queryString = (value: Request['query'][string]): string | undefined => {
   if (typeof value === 'string') {
@@ -127,7 +130,7 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
     req: ProjectRequest,
     res: Response,
   ): Promise<Response> {
-    const { conversationId } = req.params;
+    const conversationId = paramString(req.params.conversationId);
     const projectId = req.body?.projectId ?? null;
 
     if (projectId !== null && typeof projectId !== 'string') {
@@ -154,8 +157,8 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
   }
 
   async function getProject(req: ProjectRequest, res: Response): Promise<Response> {
-    const { projectId } = req.params;
-    if (!isValidObjectIdString(projectId)) {
+    const projectId = paramString(req.params.projectId);
+    if (!isUuidString(projectId)) {
       return res.status(404).json({ error: PROJECT_NOT_FOUND });
     }
 
@@ -172,8 +175,8 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
   }
 
   async function updateProject(req: ProjectRequest, res: Response): Promise<Response> {
-    const { projectId } = req.params;
-    if (!isValidObjectIdString(projectId)) {
+    const projectId = paramString(req.params.projectId);
+    if (!isUuidString(projectId)) {
       return res.status(404).json({ error: PROJECT_NOT_FOUND });
     }
 
@@ -202,8 +205,8 @@ export function createProjectHandlers(deps: ProjectHandlerDependencies): {
   }
 
   async function deleteProject(req: ProjectRequest, res: Response): Promise<Response> {
-    const { projectId } = req.params;
-    if (!isValidObjectIdString(projectId)) {
+    const projectId = paramString(req.params.projectId);
+    if (!isUuidString(projectId)) {
       return res.status(404).json({ error: PROJECT_NOT_FOUND });
     }
 

@@ -1,25 +1,68 @@
-import type { Model } from 'mongoose';
-import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { and, asc, desc, eq, gt, inArray, sql } from 'drizzle-orm';
+
+import type { FlattenMaps, Types } from 'mongoose';
+import type { SQL } from 'drizzle-orm';
+
+import { getDb, getInsertTenantId, stripNulls } from '~/db';
+import { conversations, conversationTags } from '~/db/schema';
 import logger from '~/config/winston';
 
-interface IConversationTag {
+type ConversationTagRow = typeof conversationTags.$inferSelect;
+
+/** Frozen lean read contract for a conversation tag (`_id` string at runtime, ObjectId at type). */
+type LeanConversationTag = FlattenMaps<{
+  [x: string]: unknown;
   user: string;
   tag: string;
-  description?: string;
+  description?: string | undefined;
   position: number;
   count: number;
-  createdAt?: Date;
-  [key: string]: unknown;
+  createdAt?: Date | undefined;
+}> & {
+  _id: Types.ObjectId;
+} & {
+  __v: number;
+};
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isUuidString = (value: string): boolean => UUID_RE.test(value);
+
+/**
+ * Boundary cast mirroring mongoose `.lean<T>()`: a PG row mapped to the lean-doc shape is presented
+ * as the frozen client-contract type (`_id` typed as `ObjectId`, a plain string at runtime).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/** Maps a `conversation_tags` row to the lean read contract (`_id` string, `user` ref). */
+function toConversationTagDoc(row: ConversationTagRow): LeanConversationTag {
+  return toLean<LeanConversationTag>(
+    stripNulls({
+      _id: row.id,
+      user: row.userId,
+      tag: row.tag,
+      description: row.description,
+      count: row.count,
+      position: row.position,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
 }
 
 /**
- * Atomically decrements tag counts for a user. Each entry in `tags` counts as a
- * single decrement, so callers must dedupe tags per conversation before flattening
- * to avoid double-decrementing a conversation's duplicate tag entries. Counts are
- * clamped at zero to tolerate any pre-existing drift.
+ * Atomically decrements tag counts for a user. Each entry in `tags` counts as a single decrement,
+ * so callers must dedupe tags per conversation before flattening to avoid double-decrementing a
+ * conversation's duplicate tag entries. Counts are clamped at zero (`GREATEST(0, …)`) to tolerate
+ * any pre-existing drift. Errors are swallowed (best-effort, mirrors the former bulk-write catch).
+ *
+ * Exported standalone and invoked from `conversation.ts` `deleteConvos` — the leading store handle
+ * param is retained (unused) so that cross-domain call seam stays byte-identical.
  */
 export async function decrementTagCounts(
-  mongoose: typeof import('mongoose'),
+  _mongoose: typeof import('mongoose'),
   user: string,
   tags: string[],
 ): Promise<void> {
@@ -40,42 +83,20 @@ export async function decrementTagCounts(
   }
 
   try {
-    const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
-    const bulkOps = [...decrementByTag.entries()].map(([tag, amount]) => ({
-      updateOne: {
-        filter: { user, tag },
-        update: [
-          {
-            $set: {
-              count: { $max: [0, { $subtract: [{ $ifNull: ['$count', 0] }, amount] }] },
-            },
-          },
-        ],
-      },
-    }));
-
-    await tenantSafeBulkWrite(ConversationTag, bulkOps);
+    const db = getDb();
+    for (const [tag, amount] of decrementByTag) {
+      await db
+        .update(conversationTags)
+        .set({ count: sql`GREATEST(0, ${conversationTags.count} - ${amount})` })
+        .where(and(eq(conversationTags.userId, user), eq(conversationTags.tag, tag)));
+    }
   } catch (error) {
     logger.error('[decrementTagCounts] Error decrementing tag counts', error);
   }
 }
 
-export function createConversationTagMethods(mongoose: typeof import('mongoose')): {
-  getConversationTags: (user: string) => Promise<
-    (import('mongoose').FlattenMaps<{
-      [x: string]: unknown;
-      user: string;
-      tag: string;
-      description?: string | undefined;
-      position: number;
-      count: number;
-      createdAt?: Date | undefined;
-    }> & {
-      _id: import('mongoose').Types.ObjectId;
-    } & {
-      __v: number;
-    })[]
-  >;
+export function createConversationTagMethods(_mongoose: typeof import('mongoose')): {
+  getConversationTags: (user: string) => Promise<LeanConversationTag[]>;
   createConversationTag: (
     user: string,
     data: {
@@ -84,61 +105,13 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
       addToConversation?: boolean;
       conversationId?: string;
     },
-  ) => Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
-        _id: import('mongoose').Types.ObjectId;
-      } & {
-        __v: number;
-      })
-    | null
-  >;
+  ) => Promise<LeanConversationTag | null>;
   updateConversationTag: (
     user: string,
     oldTag: string,
     data: { tag?: string; description?: string; position?: number },
-  ) => Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
-        _id: import('mongoose').Types.ObjectId;
-      } & {
-        __v: number;
-      })
-    | null
-  >;
-  deleteConversationTag: (
-    user: string,
-    tag: string,
-  ) => Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
-        _id: import('mongoose').Types.ObjectId;
-      } & {
-        __v: number;
-      })
-    | null
-  >;
+  ) => Promise<LeanConversationTag | null>;
+  deleteConversationTag: (user: string, tag: string) => Promise<LeanConversationTag | null>;
   deleteConversationTags: (filter: Record<string, unknown>) => Promise<number>;
   bulkIncrementTagCounts: (user: string, tags: string[]) => Promise<void>;
   updateTagsForConversation: (
@@ -147,27 +120,15 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
     tags: string[],
   ) => Promise<string[]>;
 } {
-  /**
-   * Retrieves all conversation tags for a user.
-   */
-  async function getConversationTags(user: string): Promise<
-    (import('mongoose').FlattenMaps<{
-      [x: string]: unknown;
-      user: string;
-      tag: string;
-      description?: string | undefined;
-      position: number;
-      count: number;
-      createdAt?: Date | undefined;
-    }> & {
-      _id: import('mongoose').Types.ObjectId;
-    } & {
-      __v: number;
-    })[]
-  > {
+  /** Retrieves all conversation tags for a user, ordered by position ascending. */
+  async function getConversationTags(user: string): Promise<LeanConversationTag[]> {
     try {
-      const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
-      return await ConversationTag.find({ user }).sort({ position: 1 }).lean();
+      const rows = await getDb()
+        .select()
+        .from(conversationTags)
+        .where(eq(conversationTags.userId, user))
+        .orderBy(asc(conversationTags.position));
+      return rows.map(toConversationTagDoc);
     } catch (error) {
       logger.error('[getConversationTags] Error getting conversation tags', error);
       throw new Error('Error getting conversation tags');
@@ -175,7 +136,8 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
   }
 
   /**
-   * Creates a new conversation tag.
+   * Creates a new conversation tag. Existing tags short-circuit (returned as-is, without touching
+   * the conversation). New tags take the next position and upsert on `(tag, user_id, tenant_id)`.
    */
   async function createConversationTag(
     user: string,
@@ -185,196 +147,194 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
       addToConversation?: boolean;
       conversationId?: string;
     },
-  ): Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
-        _id: import('mongoose').Types.ObjectId;
-      } & {
-        __v: number;
-      })
-    | null
-  > {
+  ): Promise<LeanConversationTag | null> {
     try {
-      const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
-      const Conversation = mongoose.models.Conversation;
+      const db = getDb();
       const { tag, description, addToConversation, conversationId } = data;
 
-      const existingTag = await ConversationTag.findOne({ user, tag }).lean();
-      if (existingTag) {
-        return existingTag;
+      const [existing] = await db
+        .select()
+        .from(conversationTags)
+        .where(and(eq(conversationTags.userId, user), eq(conversationTags.tag, tag)))
+        .limit(1);
+      if (existing) {
+        return toConversationTagDoc(existing);
       }
 
-      const maxPosition = await ConversationTag.findOne({ user }).sort('-position').lean();
-      const position = (maxPosition?.position || 0) + 1;
+      const [maxRow] = await db
+        .select({ position: conversationTags.position })
+        .from(conversationTags)
+        .where(eq(conversationTags.userId, user))
+        .orderBy(desc(conversationTags.position))
+        .limit(1);
+      const position = (maxRow?.position ?? 0) + 1;
+      const count = addToConversation ? 1 : 0;
 
-      const newTag = await ConversationTag.findOneAndUpdate(
-        { tag, user },
-        {
+      const [row] = await db
+        .insert(conversationTags)
+        .values({
           tag,
-          user,
-          count: addToConversation ? 1 : 0,
+          userId: user,
+          count,
           position,
-          description,
-          $setOnInsert: { createdAt: new Date() },
-        },
-        {
-          new: true,
-          upsert: true,
-          lean: true,
-        },
-      );
+          description: description ?? null,
+          tenantId: getInsertTenantId(),
+        })
+        .onConflictDoUpdate({
+          target: [conversationTags.tag, conversationTags.userId, conversationTags.tenantId],
+          set: { count, position, description: description ?? null },
+        })
+        .returning();
 
-      if (addToConversation && conversationId) {
-        await Conversation.findOneAndUpdate(
-          { user, conversationId },
-          { $addToSet: { tags: tag } },
-          { new: true },
-        );
+      if (addToConversation && conversationId && isUuidString(conversationId)) {
+        await db
+          .update(conversations)
+          .set({
+            tags: sql`CASE WHEN ${tag} = ANY(${conversations.tags}) THEN ${conversations.tags} ELSE array_append(${conversations.tags}, ${tag}) END`,
+          })
+          .where(
+            and(eq(conversations.userId, user), eq(conversations.conversationId, conversationId)),
+          );
       }
 
-      return newTag;
+      return toConversationTagDoc(row);
     } catch (error) {
       logger.error('[createConversationTag] Error creating conversation tag', error);
       throw new Error('Error creating conversation tag');
     }
   }
 
-  /**
-   * Adjusts positions of tags when a tag's position is changed.
-   */
-  async function adjustPositions(user: string, oldPosition: number, newPosition: number) {
+  /** Shifts sibling positions when a tag moves, mirroring the Mongo range `$inc` shift. */
+  async function adjustPositions(
+    user: string,
+    oldPosition: number,
+    newPosition: number,
+  ): Promise<void> {
     if (oldPosition === newPosition) {
       return;
     }
 
-    const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
+    const db = getDb();
+    if (oldPosition < newPosition) {
+      await db
+        .update(conversationTags)
+        .set({ position: sql`${conversationTags.position} - 1` })
+        .where(
+          and(
+            eq(conversationTags.userId, user),
+            gt(conversationTags.position, oldPosition),
+            sql`${conversationTags.position} <= ${newPosition}`,
+          ),
+        );
+      return;
+    }
 
-    const update =
-      oldPosition < newPosition ? { $inc: { position: -1 } } : { $inc: { position: 1 } };
-    const position =
-      oldPosition < newPosition
-        ? {
-            $gt: Math.min(oldPosition, newPosition),
-            $lte: Math.max(oldPosition, newPosition),
-          }
-        : {
-            $gte: Math.min(oldPosition, newPosition),
-            $lt: Math.max(oldPosition, newPosition),
-          };
-
-    await ConversationTag.updateMany({ user, position }, update);
+    await db
+      .update(conversationTags)
+      .set({ position: sql`${conversationTags.position} + 1` })
+      .where(
+        and(
+          eq(conversationTags.userId, user),
+          sql`${conversationTags.position} >= ${newPosition}`,
+          sql`${conversationTags.position} < ${oldPosition}`,
+        ),
+      );
   }
 
-  /**
-   * Updates an existing conversation tag.
-   */
+  /** Updates an existing conversation tag (rename, description, and/or reposition). */
   async function updateConversationTag(
     user: string,
     oldTag: string,
     data: { tag?: string; description?: string; position?: number },
-  ): Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
-        _id: import('mongoose').Types.ObjectId;
-      } & {
-        __v: number;
-      })
-    | null
-  > {
+  ): Promise<LeanConversationTag | null> {
     try {
-      const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
-      const Conversation = mongoose.models.Conversation;
+      const db = getDb();
       const { tag: newTag, description, position } = data;
 
-      const existingTag = await ConversationTag.findOne({ user, tag: oldTag }).lean();
-      if (!existingTag) {
+      const [existing] = await db
+        .select()
+        .from(conversationTags)
+        .where(and(eq(conversationTags.userId, user), eq(conversationTags.tag, oldTag)))
+        .limit(1);
+      if (!existing) {
         return null;
       }
 
       if (newTag && newTag !== oldTag) {
-        const tagAlreadyExists = await ConversationTag.findOne({ user, tag: newTag }).lean();
-        if (tagAlreadyExists) {
+        const [conflict] = await db
+          .select({ id: conversationTags.id })
+          .from(conversationTags)
+          .where(and(eq(conversationTags.userId, user), eq(conversationTags.tag, newTag)))
+          .limit(1);
+        if (conflict) {
           throw new Error('Tag already exists');
         }
 
-        await Conversation.updateMany({ user, tags: oldTag }, { $set: { 'tags.$': newTag } });
+        await db
+          .update(conversations)
+          .set({ tags: sql`array_replace(${conversations.tags}, ${oldTag}, ${newTag})` })
+          .where(and(eq(conversations.userId, user), sql`${oldTag} = ANY(${conversations.tags})`));
       }
 
-      const updateData: Record<string, unknown> = {};
+      const set: Partial<typeof conversationTags.$inferInsert> = {};
       if (newTag) {
-        updateData.tag = newTag;
+        set.tag = newTag;
       }
       if (description !== undefined) {
-        updateData.description = description;
+        set.description = description;
       }
       if (position !== undefined) {
-        await adjustPositions(user, existingTag.position, position);
-        updateData.position = position;
+        await adjustPositions(user, existing.position, position);
+        set.position = position;
       }
 
-      return await ConversationTag.findOneAndUpdate({ user, tag: oldTag }, updateData, {
-        new: true,
-        lean: true,
-      });
+      if (Object.keys(set).length === 0) {
+        return toConversationTagDoc(existing);
+      }
+
+      const [row] = await db
+        .update(conversationTags)
+        .set(set)
+        .where(and(eq(conversationTags.userId, user), eq(conversationTags.tag, oldTag)))
+        .returning();
+      return row ? toConversationTagDoc(row) : null;
     } catch (error) {
       logger.error('[updateConversationTag] Error updating conversation tag', error);
       throw new Error('Error updating conversation tag');
     }
   }
 
-  /**
-   * Deletes a conversation tag.
-   */
+  /** Deletes a tag, strips it from every conversation, and closes the position gap. */
   async function deleteConversationTag(
     user: string,
     tag: string,
-  ): Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
-        _id: import('mongoose').Types.ObjectId;
-      } & {
-        __v: number;
-      })
-    | null
-  > {
+  ): Promise<LeanConversationTag | null> {
     try {
-      const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
-      const Conversation = mongoose.models.Conversation;
-
-      const deletedTag = await ConversationTag.findOneAndDelete({ user, tag }).lean();
+      const db = getDb();
+      const [deletedTag] = await db
+        .delete(conversationTags)
+        .where(and(eq(conversationTags.userId, user), eq(conversationTags.tag, tag)))
+        .returning();
       if (!deletedTag) {
         return null;
       }
 
-      await Conversation.updateMany({ user, tags: tag }, { $pullAll: { tags: [tag] } });
+      await db
+        .update(conversations)
+        .set({ tags: sql`array_remove(${conversations.tags}, ${tag})` })
+        .where(and(eq(conversations.userId, user), sql`${tag} = ANY(${conversations.tags})`));
 
-      await ConversationTag.updateMany(
-        { user, position: { $gt: deletedTag.position } },
-        { $inc: { position: -1 } },
-      );
+      await db
+        .update(conversationTags)
+        .set({ position: sql`${conversationTags.position} - 1` })
+        .where(
+          and(
+            eq(conversationTags.userId, user),
+            gt(conversationTags.position, deletedTag.position),
+          ),
+        );
 
-      return deletedTag;
+      return toConversationTagDoc(deletedTag);
     } catch (error) {
       logger.error('[deleteConversationTag] Error deleting conversation tag', error);
       throw new Error('Error deleting conversation tag');
@@ -382,7 +342,8 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
   }
 
   /**
-   * Updates tags for a specific conversation.
+   * Reconciles a conversation's tags: increments (upsert) newly-added tags, decrements removed
+   * ones (existing rows only, no clamp — matching the former bulk-write), then writes the tag set.
    */
   async function updateTagsForConversation(
     user: string,
@@ -390,109 +351,98 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
     tags: string[],
   ): Promise<string[]> {
     try {
-      const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
-      const Conversation = mongoose.models.Conversation;
+      const db = getDb();
+      if (!isUuidString(conversationId)) {
+        throw new Error('Conversation not found');
+      }
 
-      const conversation = await Conversation.findOne({ user, conversationId }).lean();
+      const [conversation] = await db
+        .select({ tags: conversations.tags })
+        .from(conversations)
+        .where(
+          and(eq(conversations.userId, user), eq(conversations.conversationId, conversationId)),
+        )
+        .limit(1);
       if (!conversation) {
         throw new Error('Conversation not found');
       }
 
-      const oldTags = new Set<string>(
-        ((conversation as Record<string, unknown>).tags as string[]) ?? [],
-      );
+      const oldTags = new Set<string>(conversation.tags ?? []);
       const newTags = new Set(tags);
-
       const addedTags = [...newTags].filter((tag) => !oldTags.has(tag));
       const removedTags = [...oldTags].filter((tag) => !newTags.has(tag));
 
-      const bulkOps: Array<{
-        updateOne: {
-          filter: Record<string, unknown>;
-          update: Record<string, unknown>;
-          upsert?: boolean;
-        };
-      }> = [];
-
       for (const tag of addedTags) {
-        bulkOps.push({
-          updateOne: {
-            filter: { user, tag },
-            update: { $inc: { count: 1 } },
-            upsert: true,
-          },
-        });
+        await db
+          .insert(conversationTags)
+          .values({ tag, userId: user, count: 1, tenantId: getInsertTenantId() })
+          .onConflictDoUpdate({
+            target: [conversationTags.tag, conversationTags.userId, conversationTags.tenantId],
+            set: { count: sql`${conversationTags.count} + 1` },
+          });
       }
 
       for (const tag of removedTags) {
-        bulkOps.push({
-          updateOne: {
-            filter: { user, tag },
-            update: { $inc: { count: -1 } },
-          },
-        });
+        await db
+          .update(conversationTags)
+          .set({ count: sql`${conversationTags.count} - 1` })
+          .where(and(eq(conversationTags.userId, user), eq(conversationTags.tag, tag)));
       }
 
-      if (bulkOps.length > 0) {
-        await tenantSafeBulkWrite(ConversationTag, bulkOps);
-      }
-
-      const updatedConversation = (
-        await Conversation.findOneAndUpdate(
-          { user, conversationId },
-          { $set: { tags: [...newTags] } },
-          { new: true },
+      const [updated] = await db
+        .update(conversations)
+        .set({ tags: [...newTags] })
+        .where(
+          and(eq(conversations.userId, user), eq(conversations.conversationId, conversationId)),
         )
-      ).toObject();
+        .returning({ tags: conversations.tags });
 
-      return updatedConversation.tags;
+      return updated.tags;
     } catch (error) {
       logger.error('[updateTagsForConversation] Error updating tags', error);
       throw new Error('Error updating tags for conversation');
     }
   }
 
-  /**
-   * Increments tag counts for existing tags only.
-   */
+  /** Increments tag counts for existing tags only (no upsert). Errors are swallowed. */
   async function bulkIncrementTagCounts(user: string, tags: string[]): Promise<void> {
     if (!tags || tags.length === 0) {
       return;
     }
 
     try {
-      const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
       const uniqueTags = [...new Set(tags.filter(Boolean))];
       if (uniqueTags.length === 0) {
         return;
       }
 
-      const bulkOps = uniqueTags.map((tag) => ({
-        updateOne: {
-          filter: { user, tag },
-          update: { $inc: { count: 1 } },
-        },
-      }));
-
-      const result = await tenantSafeBulkWrite(ConversationTag, bulkOps);
-      if (result && result.modifiedCount > 0) {
-        logger.debug(
-          `user: ${user} | Incremented tag counts - modified ${result.modifiedCount} tags`,
-        );
+      const result = await getDb()
+        .update(conversationTags)
+        .set({ count: sql`${conversationTags.count} + 1` })
+        .where(and(eq(conversationTags.userId, user), inArray(conversationTags.tag, uniqueTags)));
+      const modifiedCount = result.rowCount ?? 0;
+      if (modifiedCount > 0) {
+        logger.debug(`user: ${user} | Incremented tag counts - modified ${modifiedCount} tags`);
       }
     } catch (error) {
       logger.error('[bulkIncrementTagCounts] Error incrementing tag counts', error);
     }
   }
 
-  /**
-   * Deletes all conversation tags matching the given filter.
-   */
+  /** Deletes all conversation tags matching the given filter (`user` / `tag`). */
   async function deleteConversationTags(filter: Record<string, unknown>): Promise<number> {
     try {
-      const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
-      const result = await ConversationTag.deleteMany(filter);
-      return result.deletedCount;
+      const conditions: SQL[] = [];
+      if (typeof filter.user === 'string') {
+        conditions.push(eq(conversationTags.userId, filter.user));
+      }
+      if (typeof filter.tag === 'string') {
+        conditions.push(eq(conversationTags.tag, filter.tag));
+      }
+      const result = await getDb()
+        .delete(conversationTags)
+        .where(conditions.length ? and(...conditions) : undefined);
+      return result.rowCount ?? 0;
     } catch (error) {
       logger.error('[deleteConversationTags] Error deleting conversation tags', error);
       throw new Error('Error deleting conversation tags');

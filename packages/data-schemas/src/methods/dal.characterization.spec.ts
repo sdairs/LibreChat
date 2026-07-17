@@ -1,26 +1,24 @@
 /**
  * Characterization tests for the hottest DAL methods (plans/datastack.md §7 P0).
  *
- * These lock in the *current* observable behavior of the public DAL surface so the
- * upcoming Postgres port (P2) has an executable contract to satisfy. They exercise
- * ONLY methods returned by `createMethods` — never mongoose models, never Mongo
- * query internals, and they treat every id as an opaque string (no ObjectId
- * semantics beyond "some methods require a 24-hex-char id", which is captured as
- * current behavior, not relied upon structurally).
+ * These lock in the observable behavior of the public DAL surface. Every method they
+ * exercise is now Postgres-backed (P2 waves a/c/e/f), so the suite runs entirely on the
+ * PG harness — no MongoMemoryServer. They exercise ONLY methods returned by `createMethods`,
+ * treat every id as an opaque string, and seed FK-satisfying `users` rows (Mongo's synthetic
+ * `user_<uuid>` / 24-hex fixtures no longer satisfy the `user_id uuid NOT NULL REFERENCES users`
+ * columns).
  *
- * Where behavior is surprising or looks buggy it is asserted AS-IS with a comment;
- * the port must reproduce it (or a follow-up must consciously change it).
+ * Where behavior is surprising or looks buggy it is asserted AS-IS with a comment. The two
+ * sanctioned behavior changes from the port (p1-decisions §3) are marked inline.
  */
 import mongoose from 'mongoose';
 import { v4 as uuidv4 } from 'uuid';
-import { MongoMemoryServer } from 'mongodb-memory-server';
 import type { AllMethods } from './index';
 import type { TestDb } from '~/testing';
 import { matchModelName, findMatchingPattern } from './test-helpers';
 import { createTestDb, seedUser, truncateAllTables } from '~/testing';
-import { setDbForTests, getDb } from '~/db';
+import { setDbForTests, getDb, newId } from '~/db';
 import { createMethods } from './index';
-import { createModels } from '~/models';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -31,32 +29,18 @@ jest.mock('~/config/winston', () => ({
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 
-/** A fresh, unique conversation-facing user id (message/conversation `user` is a String). */
-const userId = () => `user_${uuidv4()}`;
-
-/** A fresh 24-hex-char id. The still-Mongo domains (memory, toolCalls, favorites) require
- *  ObjectId-valid ids; this captures that requirement without importing ObjectId. */
-let hexCounter = 0;
-const hexId = () => {
-  const base = (Date.now().toString(16) + (hexCounter++).toString(16)).padStart(24, '0');
-  return base.slice(-24);
-};
-
-let mongoServer: InstanceType<typeof MongoMemoryServer>;
 let dal: AllMethods;
-/** PG harness backing the ported domains (tokens, sessions, balances, transactions/spendTokens). */
+/** PG harness backing every domain under test. */
 let t: TestDb;
 
-/** Seeds a real (FK-satisfying) `users` row for the PG-backed domains and returns its uuid id. */
+/** Seeds a real (FK-satisfying) `users` row and returns its uuid id. */
 const seedPgUser = () => seedUser(getDb());
 
 beforeAll(async () => {
   process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'test-refresh-secret';
-  mongoServer = await MongoMemoryServer.create();
-  const models = createModels(mongoose);
-  Object.assign(mongoose.models, models);
+  // `mongoose` is passed to `createMethods` purely to satisfy the factory signature; the ported
+  // methods ignore it and never connect (unexercised domains touch it only at call time).
   dal = createMethods(mongoose, { matchModelName, findMatchingPattern });
-  await mongoose.connect(mongoServer.getUri());
   t = await createTestDb();
   setDbForTests(t.app);
 });
@@ -64,8 +48,6 @@ beforeAll(async () => {
 afterAll(async () => {
   setDbForTests(undefined);
   await t.drop();
-  await mongoose.disconnect();
-  await mongoServer.stop();
 });
 
 beforeEach(async () => {
@@ -74,11 +56,14 @@ beforeEach(async () => {
 
 describe('DAL characterization — messages', () => {
   it('saveMessage upserts idempotently on (messageId, user)', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     const messageId = uuidv4();
 
-    const first = await dal.saveMessage({ userId: user }, { messageId, conversationId, text: 'v1' });
+    const first = await dal.saveMessage(
+      { userId: user },
+      { messageId, conversationId, text: 'v1' },
+    );
     const second = await dal.saveMessage(
       { userId: user },
       { messageId, conversationId, text: 'v2' },
@@ -95,7 +80,7 @@ describe('DAL characterization — messages', () => {
   });
 
   it('saveMessage returns undefined (and does not persist) for a non-UUID conversationId', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const result = await dal.saveMessage(
       { userId: user },
       { messageId: uuidv4(), conversationId: 'not-a-uuid', text: 'nope' },
@@ -110,50 +95,50 @@ describe('DAL characterization — messages', () => {
     ).rejects.toThrow('User not authenticated');
   });
 
-  it('recordMessage upserts by (user, messageId) WITHOUT UUID validation', async () => {
-    const user = userId();
-    // conversationId is NOT a UUID here; recordMessage still records it.
+  it('recordMessage upserts by (user, messageId) without app-level id validation', async () => {
+    const user = await seedPgUser();
+    const messageId = uuidv4();
+    const conversationId = uuidv4();
+    // recordMessage does no app-level UUID check (unlike saveMessage); it records straight through.
     const recorded = await dal.recordMessage({
       user,
-      messageId: 'plain-message-id',
-      conversationId: 'plain-convo-id',
+      messageId,
+      conversationId,
       text: 'recorded',
     });
-    expect(recorded?.messageId).toBe('plain-message-id');
+    expect(recorded?.messageId).toBe(messageId);
 
     const again = await dal.recordMessage({
       user,
-      messageId: 'plain-message-id',
-      conversationId: 'plain-convo-id',
+      messageId,
+      conversationId,
       text: 'recorded-again',
     });
     expect(again?.text).toBe('recorded-again');
 
-    const found = await dal.getMessage({ user, messageId: 'plain-message-id' });
+    const found = await dal.getMessage({ user, messageId });
     expect(found?.text).toBe('recorded-again');
   });
 
   it('updateMessage returns a sanitized subset and enforces (messageId, user) ownership', async () => {
-    const owner = userId();
+    const owner = await seedPgUser();
     const conversationId = uuidv4();
     const messageId = uuidv4();
     await dal.saveMessage({ userId: owner }, { messageId, conversationId, text: 'orig' });
 
     const updated = await dal.updateMessage(owner, { messageId, text: 'edited' });
     // updateMessage returns ONLY a fixed sanitized field set, not the whole document.
-    expect(updated).toEqual(
-      expect.objectContaining({ messageId, conversationId, text: 'edited' }),
-    );
+    expect(updated).toEqual(expect.objectContaining({ messageId, conversationId, text: 'edited' }));
     expect(updated).not.toHaveProperty('user');
     expect(updated).not.toHaveProperty('_id');
 
-    await expect(
-      dal.updateMessage('attacker', { messageId, text: 'hijack' }),
-    ).rejects.toThrow('Message not found or user not authorized.');
+    await expect(dal.updateMessage(newId(), { messageId, text: 'hijack' })).rejects.toThrow(
+      'Message not found or user not authorized.',
+    );
   });
 
   it('getMessages defaults to ascending createdAt order', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     for (const text of ['a', 'b', 'c']) {
       await dal.saveMessage({ userId: user }, { messageId: uuidv4(), conversationId, text });
@@ -164,13 +149,22 @@ describe('DAL characterization — messages', () => {
   });
 
   it('deleteMessages scopes strictly to the provided filter (user / conversationIds)', async () => {
-    const userA = userId();
-    const userB = userId();
+    const userA = await seedPgUser();
+    const userB = await seedPgUser();
     const convoA = uuidv4();
     const convoB = uuidv4();
-    await dal.saveMessage({ userId: userA }, { messageId: uuidv4(), conversationId: convoA, text: '1' });
-    await dal.saveMessage({ userId: userA }, { messageId: uuidv4(), conversationId: convoB, text: '2' });
-    await dal.saveMessage({ userId: userB }, { messageId: uuidv4(), conversationId: convoA, text: '3' });
+    await dal.saveMessage(
+      { userId: userA },
+      { messageId: uuidv4(), conversationId: convoA, text: '1' },
+    );
+    await dal.saveMessage(
+      { userId: userA },
+      { messageId: uuidv4(), conversationId: convoB, text: '2' },
+    );
+    await dal.saveMessage(
+      { userId: userB },
+      { messageId: uuidv4(), conversationId: convoA, text: '3' },
+    );
 
     const res = await dal.deleteMessages({ user: userA, conversationIds: [convoA] });
     expect(res.deletedCount).toBe(1);
@@ -180,12 +174,15 @@ describe('DAL characterization — messages', () => {
   });
 
   it('deleteMessagesSince deletes only messages STRICTLY newer than the anchor', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     const anchorId = uuidv4();
     await dal.saveMessage({ userId: user }, { messageId: uuidv4(), conversationId, text: 'old' });
     await tick();
-    await dal.saveMessage({ userId: user }, { messageId: anchorId, conversationId, text: 'anchor' });
+    await dal.saveMessage(
+      { userId: user },
+      { messageId: anchorId, conversationId, text: 'anchor' },
+    );
     await tick();
     await dal.saveMessage({ userId: user }, { messageId: uuidv4(), conversationId, text: 'newer' });
 
@@ -198,28 +195,27 @@ describe('DAL characterization — messages', () => {
   });
 
   it('deleteMessagesSince returns undefined when the anchor does not belong to the user', async () => {
-    const res = await dal.deleteMessagesSince('nobody', {
-      messageId: 'missing',
+    const res = await dal.deleteMessagesSince(newId(), {
+      messageId: uuidv4(),
       conversationId: uuidv4(),
     });
     expect(res).toBeUndefined();
   });
 
-  it('getMessagesByCursor: desc-by-createdAt with a SECOND-PRECISION string cursor', async () => {
-    const user = userId();
+  it('getMessagesByCursor: desc-by-createdAt with a full-precision ISO cursor', async () => {
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     const texts: string[] = [];
-    // QUIRK (captured, not endorsed): nextCursor is `String(createdAt)`, i.e. a
-    // Date.toString() with NO millisecond component. Two messages in the SAME
-    // wall-clock second straddling a page boundary are therefore skipped, because
-    // the next page filters `createdAt < <second-truncated cursor>`. We space
-    // messages >1s apart so each lands in a distinct second and pagination is
-    // lossless; the ms-truncation itself is the discovered behavior.
+    // SANCTIONED CHANGE (p1-decisions §3, change #2): the PG keyset cursor is the full
+    // millisecond-precision `created_at` ISO string, replacing the P0 second-truncated
+    // `Date.toString()` cursor that silently skipped same-second boundary messages. The message
+    // cursor is single-field (no id tiebreaker), so we still space inserts into distinct
+    // milliseconds to keep pagination lossless.
     for (let i = 0; i < 3; i++) {
       const text = `m${i}`;
       texts.push(text);
       await dal.saveMessage({ userId: user }, { messageId: uuidv4(), conversationId, text });
-      await new Promise((resolve) => setTimeout(resolve, 1100));
+      await tick();
     }
 
     const page1 = await dal.getMessagesByCursor({ conversationId }, { limit: 2 });
@@ -227,8 +223,8 @@ describe('DAL characterization — messages', () => {
     // default sort is createdAt desc → newest first
     expect(page1.messages.map((m) => m.text)).toEqual(['m2', 'm1']);
     expect(page1.nextCursor).toBeTruthy();
-    // The cursor is a bare Date.toString() (second precision, no ".NNN" millis).
-    expect(page1.nextCursor).not.toMatch(/\.\d{3}/);
+    // The cursor now carries millisecond precision (ISO `.NNN`).
+    expect(page1.nextCursor).toMatch(/\.\d{3}/);
 
     const seen = new Set(page1.messages.map((m) => m.text));
     let cursor = page1.nextCursor;
@@ -248,7 +244,7 @@ describe('DAL characterization — messages', () => {
 
 describe('DAL characterization — conversations', () => {
   it('saveConvo upserts and MERGES fields across saves (unspecified fields persist)', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     const created = await dal.saveConvo(
       { userId: user },
@@ -262,7 +258,7 @@ describe('DAL characterization — conversations', () => {
   });
 
   it('saveConvo with noUpsert returns null for a conversation that does not exist', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const result = await dal.saveConvo(
       { userId: user },
       { conversationId: uuidv4(), title: 'ghost' },
@@ -272,15 +268,15 @@ describe('DAL characterization — conversations', () => {
   });
 
   it('getConvo scopes to (user, conversationId)', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId, title: 'mine' });
     expect((await dal.getConvo(user, conversationId))?.title).toBe('mine');
-    expect(await dal.getConvo('other', conversationId)).toBeNull();
+    expect(await dal.getConvo(newId(), conversationId)).toBeNull();
   });
 
   it('getConvoTitle returns stored title, else the "New Chat" default', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const withTitle = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId: withTitle, title: 'Named' });
     expect(await dal.getConvoTitle(user, withTitle)).toBe('Named');
@@ -288,8 +284,8 @@ describe('DAL characterization — conversations', () => {
     expect(await dal.getConvoTitle(user, uuidv4())).toBe('New Chat');
   });
 
-  it('getConvosByCursor: desc-by-updatedAt, base64 composite cursor with NO id tiebreaker', async () => {
-    const user = userId();
+  it('getConvosByCursor: desc-by-updatedAt, base64 composite cursor WITH an id tiebreaker', async () => {
+    const user = await seedPgUser();
     const ids: string[] = [];
     for (let i = 0; i < 5; i++) {
       const conversationId = uuidv4();
@@ -304,12 +300,16 @@ describe('DAL characterization — conversations', () => {
     expect(page1.conversations.map((c) => c.title)).toEqual(['c4', 'c3']);
     expect(page1.nextCursor).toBeTruthy();
 
-    // The cursor is base64(JSON) and, when sorting by updatedAt, its secondary
-    // tiebreaker IS updatedAt again — there is no independent id tiebreaker.
+    // SANCTIONED CHANGE (p1-decisions §3, change #1): the base64(JSON) cursor gains an
+    // independent `id` (uuidv7 string) tiebreaker. When sorting by updatedAt the primary and
+    // secondary members still both carry updatedAt, but the payload now pins the last row's id so
+    // equal-timestamp rows paginate deterministically.
     const decoded = JSON.parse(Buffer.from(page1.nextCursor as string, 'base64').toString());
     expect(decoded).toHaveProperty('primary');
     expect(decoded).toHaveProperty('secondary');
     expect(decoded.primary).toBe(decoded.secondary);
+    expect(decoded).toHaveProperty('id');
+    expect(typeof decoded.id).toBe('string');
 
     const seen = new Set(page1.conversations.map((c) => c.title));
     let cursor = page1.nextCursor;
@@ -326,13 +326,13 @@ describe('DAL characterization — conversations', () => {
   });
 
   it('getConvosByCursor rejects an invalid sortBy field', async () => {
-    await expect(dal.getConvosByCursor(userId(), { sortBy: 'bogus' })).rejects.toThrow(
+    await expect(dal.getConvosByCursor(newId(), { sortBy: 'bogus' })).rejects.toThrow(
       /Invalid sortBy field/,
     );
   });
 
   it('deleteConvos cascades to messages and returns conversationIds; throws when nothing matches', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId, title: 'doomed' });
     await dal.saveMessage({ userId: user }, { messageId: uuidv4(), conversationId, text: 'x' });
@@ -353,7 +353,7 @@ describe('DAL characterization — conversations', () => {
 
 describe('DAL characterization — conversation tags', () => {
   it('createConversationTag is idempotent and assigns incrementing positions', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const first = await dal.createConversationTag(user, { tag: 't1' });
     expect(first?.position).toBe(1);
     expect(first?.count).toBe(0);
@@ -369,7 +369,7 @@ describe('DAL characterization — conversation tags', () => {
   });
 
   it('createConversationTag with addToConversation seeds count=1 and tags the conversation', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId, title: 'c' });
 
@@ -383,7 +383,7 @@ describe('DAL characterization — conversation tags', () => {
   });
 
   it('updateTagsForConversation adjusts per-tag counts by the add/remove delta', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId, title: 'c' });
 
@@ -402,7 +402,7 @@ describe('DAL characterization — conversation tags', () => {
   });
 
   it('deleteConversationTag removes the tag, pulls it from conversations, and reindexes positions', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId, title: 'c' });
     await dal.createConversationTag(user, { tag: 'a' });
@@ -422,7 +422,7 @@ describe('DAL characterization — conversation tags', () => {
   });
 
   it('deleteConvos decrements the bookmark counts of the deleted conversation tags', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId, title: 'c' });
     await dal.updateTagsForConversation(user, conversationId, ['shared']);
@@ -602,8 +602,7 @@ describe('DAL characterization — sessions', () => {
 
 describe('DAL characterization — tool favorites', () => {
   it('addToolFavorite is idempotent (added:false on repeat) and removeToolFavorite reports removal', async () => {
-    // ToolFavorite.user is an ObjectId ref, so the id must be ObjectId-valid today.
-    const user = hexId();
+    const user = await seedPgUser();
     const params = { userId: user, itemType: 'tool' as const, itemId: 'calc' };
 
     expect(await dal.addToolFavorite(params)).toEqual({ ok: true, added: true });
@@ -622,7 +621,7 @@ describe('DAL characterization — tool favorites', () => {
 
 describe('DAL characterization — presets', () => {
   it('savePreset upserts, and setting a new default clears the previous default', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const p1 = uuidv4();
     const p2 = uuidv4();
 
@@ -634,11 +633,13 @@ describe('DAL characterization — presets', () => {
     await dal.savePreset(user, { presetId: p2, title: 'Second', defaultPreset: true });
     stored = await dal.getPreset(user, p1);
     expect((stored as { defaultPreset?: boolean }).defaultPreset).toBeUndefined();
-    expect((await dal.getPreset(user, p2) as { defaultPreset?: boolean }).defaultPreset).toBe(true);
+    expect(((await dal.getPreset(user, p2)) as { defaultPreset?: boolean }).defaultPreset).toBe(
+      true,
+    );
   });
 
   it('getPresets sorts by order asc then updatedAt desc; deletePresets scopes to the user', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const withOrder = uuidv4();
     const noOrder = uuidv4();
     await dal.savePreset(user, { presetId: noOrder, title: 'NoOrder' });
@@ -651,13 +652,13 @@ describe('DAL characterization — presets', () => {
 
     const del = await dal.deletePresets(user, { presetId: withOrder });
     expect(del.deletedCount).toBe(1);
-    expect((await dal.getPresets(user) as Array<unknown>)).toHaveLength(1);
+    expect((await dal.getPresets(user)) as Array<unknown>).toHaveLength(1);
   });
 });
 
 describe('DAL characterization — shared links', () => {
   it('createSharedLink snapshots the conversation, getSharedMessages anonymizes, and duplicates throw', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId, title: 'Shared Convo' });
     await dal.saveMessage({ userId: user }, { messageId: uuidv4(), conversationId, text: 'hi' });
@@ -676,18 +677,22 @@ describe('DAL characterization — shared links', () => {
     expect(shared?.conversationId).not.toBe(conversationId);
 
     // A second share for the same (user, conversation) is rejected.
-    await expect(dal.createSharedLink(user, conversationId)).rejects.toThrow('Share already exists');
+    await expect(dal.createSharedLink(user, conversationId)).rejects.toThrow(
+      'Share already exists',
+    );
   });
 
   it('createSharedLink throws when the conversation has no messages', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId, title: 'Empty' });
-    await expect(dal.createSharedLink(user, conversationId)).rejects.toThrow('No messages to share');
+    await expect(dal.createSharedLink(user, conversationId)).rejects.toThrow(
+      'No messages to share',
+    );
   });
 
   it('deleteSharedLink removes the link', async () => {
-    const user = userId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     await dal.saveConvo({ userId: user }, { conversationId, title: 'ToDelete' });
     await dal.saveMessage({ userId: user }, { messageId: uuidv4(), conversationId, text: 'x' });
@@ -700,8 +705,7 @@ describe('DAL characterization — shared links', () => {
 
 describe('DAL characterization — tool calls', () => {
   it('createToolCall then read by id, message, and conversation; update; delete-by-user', async () => {
-    // ToolCall.user is an ObjectId ref, so the id must be ObjectId-valid today.
-    const user = hexId();
+    const user = await seedPgUser();
     const conversationId = uuidv4();
     const messageId = uuidv4();
     const created = await dal.createToolCall({
@@ -728,13 +732,15 @@ describe('DAL characterization — tool calls', () => {
 
 describe('DAL characterization — memories', () => {
   it('createMemory rejects duplicate keys; setMemory upserts', async () => {
-    const user = hexId();
-    expect(await dal.createMemory({ userId: user, key: 'name', value: 'Ada', tokenCount: 3 })).toEqual({
+    const user = await seedPgUser();
+    expect(
+      await dal.createMemory({ userId: user, key: 'name', value: 'Ada', tokenCount: 3 }),
+    ).toEqual({
       ok: true,
     });
-    await expect(
-      dal.createMemory({ userId: user, key: 'name', value: 'again' }),
-    ).rejects.toThrow('Memory with this key already exists');
+    await expect(dal.createMemory({ userId: user, key: 'name', value: 'again' })).rejects.toThrow(
+      'Memory with this key already exists',
+    );
 
     // setMemory overwrites in place.
     await dal.setMemory({ userId: user, key: 'name', value: 'Grace', tokenCount: 5 });
@@ -744,30 +750,32 @@ describe('DAL characterization — memories', () => {
   });
 
   it('the reserved key "nothing" is a no-op returning ok:false', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     expect(await dal.createMemory({ userId: user, key: 'nothing', value: 'v' })).toEqual({
       ok: false,
     });
-    expect(await dal.setMemory({ userId: user, key: 'NOTHING', value: 'v' })).toEqual({ ok: false });
+    expect(await dal.setMemory({ userId: user, key: 'NOTHING', value: 'v' })).toEqual({
+      ok: false,
+    });
     expect(await dal.getUserMemories({ userId: user })).toHaveLength(0);
   });
 
   it('memories are partitioned by agentId; the personal pool excludes agent-scoped entries', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     await dal.setMemory({ userId: user, key: 'shared', value: 'pool' });
     await dal.setMemory({ userId: user, key: 'scoped', value: 'agent', agentId: 'agent-1' });
 
     // Personal pool (no agentId) only sees the un-scoped entry.
     expect((await dal.getUserMemories({ userId: user })).map((m) => m.key)).toEqual(['shared']);
-    expect((await dal.getUserMemories({ userId: user, agentId: 'agent-1' })).map((m) => m.key)).toEqual([
-      'scoped',
-    ]);
+    expect(
+      (await dal.getUserMemories({ userId: user, agentId: 'agent-1' })).map((m) => m.key),
+    ).toEqual(['scoped']);
     // getAllUserMemories spans every partition.
     expect(await dal.getAllUserMemories(user)).toHaveLength(2);
   });
 
   it('getFormattedMemories renders keyed/unkeyed text and totals tokens', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     await dal.setMemory({ userId: user, key: 'a', value: 'first', tokenCount: 2 });
     await dal.setMemory({ userId: user, key: 'b', value: 'second', tokenCount: 3 });
 

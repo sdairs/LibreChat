@@ -1,6 +1,7 @@
-import { Types } from 'mongoose';
+import { randomUUID } from 'node:crypto';
 import { PrincipalType } from 'librechat-data-provider';
 import type { IGroup, IUser } from '@librechat/data-schemas';
+import type { Types } from 'mongoose';
 import type { Response } from 'express';
 import type { ServerRequest } from '~/types/http';
 import type { AdminGroupsDeps } from './groups';
@@ -16,13 +17,15 @@ describe('createAdminGroupsHandlers', () => {
   let validUserId: string;
 
   beforeEach(() => {
-    validId = new Types.ObjectId().toString();
-    validUserId = new Types.ObjectId().toString();
+    validId = randomUUID();
+    validUserId = randomUUID();
   });
 
-  function mockGroup(overrides: Partial<IGroup> = {}): IGroup {
+  function mockGroup(
+    overrides: Partial<Omit<IGroup, '_id'>> & { _id?: Types.ObjectId | string } = {},
+  ): IGroup {
     return {
-      _id: new Types.ObjectId(validId),
+      _id: validId,
       name: 'Test Group',
       source: 'local',
       memberIds: [],
@@ -32,9 +35,11 @@ describe('createAdminGroupsHandlers', () => {
     } as IGroup;
   }
 
-  function mockUser(overrides: Partial<IUser> = {}): IUser {
+  function mockUser(
+    overrides: Partial<Omit<IUser, '_id'>> & { _id?: Types.ObjectId | string } = {},
+  ): IUser {
     return {
-      _id: new Types.ObjectId(validUserId),
+      _id: validUserId,
       name: 'Test User',
       email: 'test@example.com',
       avatar: 'https://example.com/avatar.png',
@@ -262,8 +267,8 @@ describe('createAdminGroupsHandlers', () => {
     });
 
     it('normalizes memberIds to idOnTheSource values', async () => {
-      const userId = new Types.ObjectId().toString();
-      const user = { _id: new Types.ObjectId(userId), idOnTheSource: 'ext-norm-1' } as IUser;
+      const userId = randomUUID();
+      const user = mockUser({ _id: userId, idOnTheSource: 'ext-norm-1' });
       const group = mockGroup();
       const deps = createDeps({
         createGroup: jest.fn().mockResolvedValue(group),
@@ -283,9 +288,9 @@ describe('createAdminGroupsHandlers', () => {
       );
     });
 
-    it('logs warning when memberIds contain non-existent user ObjectIds', async () => {
+    it('logs warning when memberIds contain non-existent user ids', async () => {
       const { logger } = jest.requireMock('@librechat/data-schemas');
-      const unknownId = new Types.ObjectId().toString();
+      const unknownId = randomUUID();
       const group = mockGroup();
       const deps = createDeps({
         createGroup: jest.fn().mockResolvedValue(group),
@@ -300,7 +305,7 @@ describe('createAdminGroupsHandlers', () => {
 
       expect(status).toHaveBeenCalledWith(201);
       expect(logger.warn).toHaveBeenCalledWith(
-        '[adminGroups] createGroup: memberIds contain unknown user ObjectIds:',
+        '[adminGroups] createGroup: memberIds contain unknown user ids:',
         [unknownId],
       );
     });
@@ -806,7 +811,7 @@ describe('createAdminGroupsHandlers', () => {
       expect(deps.deleteConfig).toHaveBeenCalledWith(PrincipalType.GROUP, validId);
       expect(deps.deleteAclEntries).toHaveBeenCalledWith({
         principalType: PrincipalType.GROUP,
-        principalId: new Types.ObjectId(validId),
+        principalId: validId,
       });
     });
 
@@ -821,7 +826,7 @@ describe('createAdminGroupsHandlers', () => {
       expect(deps.deleteConfig).toHaveBeenCalledWith(PrincipalType.GROUP, validId);
       expect(deps.deleteAclEntries).toHaveBeenCalledWith({
         principalType: PrincipalType.GROUP,
-        principalId: new Types.ObjectId(validId),
+        principalId: validId,
       });
     });
   });
@@ -1104,7 +1109,7 @@ describe('createAdminGroupsHandlers', () => {
       expect(json).toHaveBeenCalledWith({ error: 'userId is required' });
     });
 
-    it('returns 400 for non-ObjectId userId', async () => {
+    it('returns 400 for a non-uuid userId', async () => {
       const deps = createDeps();
       const handlers = createAdminGroupsHandlers(deps);
       const { req, res, status, json } = createReqRes({
@@ -1116,7 +1121,7 @@ describe('createAdminGroupsHandlers', () => {
 
       expect(status).toHaveBeenCalledWith(400);
       expect(json).toHaveBeenCalledWith({
-        error: 'Only native user ObjectIds can be added via this endpoint',
+        error: 'Only native user ids can be added via this endpoint',
       });
     });
 

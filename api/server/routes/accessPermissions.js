@@ -1,4 +1,3 @@
-const mongoose = require('mongoose');
 const express = require('express');
 const {
   AccessRoleIds,
@@ -20,7 +19,7 @@ const {
 } = require('~/server/middleware/checkSharePublicAccess');
 const { requireJwtAuth, checkBan, uaParser, canAccessResource } = require('~/server/middleware');
 const { checkPeoplePickerAccess } = require('~/server/middleware/checkPeoplePickerAccess');
-const { findMCPServerByObjectId, getSkillById } = require('~/models');
+const { findMCPServerByObjectId, getSkillById, getSharedLinkOwner } = require('~/models');
 
 const router = express.Router();
 
@@ -133,9 +132,7 @@ const rejectSharedLinkOwnerPermissionChanges = async (req, res, next) => {
   }
 
   try {
-    const SharedLink = mongoose.models.SharedLink;
-    const link = await SharedLink.findById(req.params.resourceId, 'user').lean();
-    const ownerId = link?.user?.toString();
+    const ownerId = await getSharedLinkOwner(req.params.resourceId);
     const touchesOwner = ownerId
       ? userMutations.some((principal) => principal.id?.toString() === ownerId)
       : false;

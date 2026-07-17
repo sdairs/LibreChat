@@ -1,10 +1,12 @@
-import mongoose from 'mongoose';
-import type { TMessage } from 'librechat-data-provider';
+import { and, asc, eq } from 'drizzle-orm';
 import { buildTree } from 'librechat-data-provider';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import { createModels } from '~/models';
-import { createMessageMethods } from './message';
-import type { IMessage } from '..';
+
+import type { TMessage } from 'librechat-data-provider';
+import type { TestDb } from '~/testing';
+
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
+import { messages } from '~/db/schema';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -13,285 +15,209 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-let mongod: InstanceType<typeof MongoMemoryServer>;
-let Message: mongoose.Model<IMessage>;
-let getMessages: ReturnType<typeof createMessageMethods>['getMessages'];
-let bulkSaveMessages: ReturnType<typeof createMessageMethods>['bulkSaveMessages'];
+let t: TestDb;
+let userId: string;
+let conversationId: string;
+
+interface MessageSpec {
+  localId: string;
+  parentLocalId: string | null;
+  text: string;
+  createdAt: Date;
+}
+
+/** Inserts messages directly into the PG `messages` table, mapping local ids to real uuids. */
+async function insertMessages(specs: MessageSpec[]): Promise<Map<string, string>> {
+  const idByLocal = new Map<string, string>();
+  for (const spec of specs) {
+    idByLocal.set(spec.localId, newId());
+  }
+  await t.db.insert(messages).values(
+    specs.map((spec) => ({
+      id: newId(),
+      messageId: idByLocal.get(spec.localId) as string,
+      conversationId,
+      userId,
+      parentMessageId: spec.parentLocalId ? (idByLocal.get(spec.parentLocalId) as string) : null,
+      text: spec.text,
+      isCreatedByUser: false,
+      error: false,
+      unfinished: false,
+      createdAt: spec.createdAt,
+      updatedAt: spec.createdAt,
+      tenantId: getInsertTenantId(),
+    })),
+  );
+  return idByLocal;
+}
+
+/** Reads the conversation's messages ordered by `created_at` and returns the built tree + rows. */
+async function readTree(): Promise<{
+  tree: ReturnType<typeof buildTree>;
+  rows: Array<{ messageId: string; parentMessageId: string | null; text: string | null }>;
+}> {
+  const rows = await t.db
+    .select({
+      messageId: messages.messageId,
+      parentMessageId: messages.parentMessageId,
+      text: messages.text,
+      conversationId: messages.conversationId,
+    })
+    .from(messages)
+    .where(and(eq(messages.conversationId, conversationId), eq(messages.userId, userId)))
+    .orderBy(asc(messages.createdAt));
+  const tree = buildTree({ messages: rows as TMessage[] });
+  return { tree, rows };
+}
 
 beforeAll(async () => {
-  mongod = await MongoMemoryServer.create();
-  const uri = mongod.getUri();
-
-  const models = createModels(mongoose);
-  Object.assign(mongoose.models, models);
-  Message = mongoose.models.Message;
-
-  const methods = createMessageMethods(mongoose);
-  getMessages = methods.getMessages;
-  bulkSaveMessages = methods.bulkSaveMessages;
-
-  await mongoose.connect(uri);
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongod.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await Message.deleteMany({});
+  await truncateAllTables(t);
+  userId = await seedUser(t.db);
+  conversationId = newId();
 });
 
 describe('Conversation Structure Tests', () => {
   test('Conversation folding/corrupting with inconsistent timestamps', async () => {
-    const userId = 'testUser';
-    const conversationId = 'testConversation';
-
-    // Create messages with inconsistent timestamps
-    const messages = [
+    await insertMessages([
       {
-        messageId: 'message0',
-        parentMessageId: null,
+        localId: 'message0',
+        parentLocalId: null,
         text: 'Message 0',
         createdAt: new Date('2023-01-01T00:00:00Z'),
       },
       {
-        messageId: 'message1',
-        parentMessageId: 'message0',
+        localId: 'message1',
+        parentLocalId: 'message0',
         text: 'Message 1',
         createdAt: new Date('2023-01-01T00:02:00Z'),
       },
+      // Earlier than its parent — sorts before it, so the tree folds.
       {
-        messageId: 'message2',
-        parentMessageId: 'message1',
+        localId: 'message2',
+        parentLocalId: 'message1',
         text: 'Message 2',
         createdAt: new Date('2023-01-01T00:01:00Z'),
-      }, // Note: Earlier than its parent
+      },
       {
-        messageId: 'message3',
-        parentMessageId: 'message1',
+        localId: 'message3',
+        parentLocalId: 'message1',
         text: 'Message 3',
         createdAt: new Date('2023-01-01T00:03:00Z'),
       },
       {
-        messageId: 'message4',
-        parentMessageId: 'message2',
+        localId: 'message4',
+        parentLocalId: 'message2',
         text: 'Message 4',
         createdAt: new Date('2023-01-01T00:04:00Z'),
       },
-    ];
+    ]);
 
-    // Add common properties to all messages
-    messages.forEach((msg) => {
-      Object.assign(msg, {
-        conversationId,
-        user: userId,
-        isCreatedByUser: false,
-        error: false,
-        unfinished: false,
-      });
-    });
-
-    // Save messages with overrideTimestamp omitted (default is false)
-    await bulkSaveMessages(messages, true);
-
-    // Retrieve messages (this will sort by createdAt)
-    const retrievedMessages = await getMessages({ conversationId, user: userId });
-
-    // Build tree
-    const tree = buildTree({ messages: retrievedMessages as TMessage[] });
-
-    // Check if the tree is incorrect (folded/corrupted)
-    expect(tree!.length).toBeGreaterThan(1); // Should have multiple root messages, indicating corruption
-  });
-
-  test('Fix: Conversation structure maintained with more than 16 messages', async () => {
-    const userId = 'testUser';
-    const conversationId = 'testConversation';
-
-    // Create more than 16 messages
-    const messages = Array.from({ length: 20 }, (_, i) => ({
-      messageId: `message${i}`,
-      parentMessageId: i === 0 ? null : `message${i - 1}`,
-      conversationId,
-      user: userId,
-      text: `Message ${i}`,
-      createdAt: new Date(Date.now() + i * 1000),
-    }));
-
-    // Save messages preserving original timestamps so sort order is deterministic
-    await bulkSaveMessages(messages, true);
-
-    // Retrieve messages (this will sort by createdAt, but it shouldn't matter now)
-    const retrievedMessages = await getMessages({ conversationId, user: userId });
-
-    // Build tree
-    const tree = buildTree({ messages: retrievedMessages as TMessage[] });
-
-    // Check if the tree is correct
-    expect(tree!.length).toBe(1); // Should have only one root message
-    let currentNode = tree![0];
-    for (let i = 1; i < 20; i++) {
-      expect(currentNode.children!.length).toBe(1);
-      currentNode = currentNode.children![0];
-      expect(currentNode.text).toBe(`Message ${i}`);
-    }
-    expect(currentNode.children!.length).toBe(0); // Last message should have no children
-  });
-
-  test('Simulate MongoDB ordering issue with more than 16 messages and close timestamps', async () => {
-    const userId = 'testUser';
-    const conversationId = 'testConversation';
-
-    // Create more than 16 messages with very close timestamps
-    const messages = Array.from({ length: 20 }, (_, i) => ({
-      messageId: `message${i}`,
-      parentMessageId: i === 0 ? null : `message${i - 1}`,
-      conversationId,
-      user: userId,
-      text: `Message ${i}`,
-      createdAt: new Date(Date.now() + (i % 2 === 0 ? i * 1 : -i * 1)),
-    }));
-
-    // Add common properties to all messages
-    messages.forEach((msg) => {
-      Object.assign(msg, { isCreatedByUser: false, error: false, unfinished: false });
-    });
-
-    await bulkSaveMessages(messages, true);
-    const retrievedMessages = await getMessages({ conversationId, user: userId });
-    const tree = buildTree({ messages: retrievedMessages as TMessage[] });
+    const { tree } = await readTree();
     expect(tree!.length).toBeGreaterThan(1);
   });
 
-  test('Fix: Preserve order with more than 16 messages by maintaining original timestamps', async () => {
-    const userId = 'testUser';
-    const conversationId = 'testConversation';
-
-    // Create more than 16 messages with distinct timestamps
-    const messages = Array.from({ length: 20 }, (_, i) => ({
-      messageId: `message${i}`,
-      parentMessageId: i === 0 ? null : `message${i - 1}`,
-      conversationId,
-      user: userId,
+  test('Fix: Conversation structure maintained with more than 16 messages', async () => {
+    const specs: MessageSpec[] = Array.from({ length: 20 }, (_, i) => ({
+      localId: `message${i}`,
+      parentLocalId: i === 0 ? null : `message${i - 1}`,
       text: `Message ${i}`,
-      createdAt: new Date(Date.now() + i * 1000), // Ensure each message has a distinct timestamp
+      createdAt: new Date(Date.UTC(2026, 0, 1) + i * 1000),
     }));
+    await insertMessages(specs);
 
-    // Add common properties to all messages
-    messages.forEach((msg) => {
-      Object.assign(msg, { isCreatedByUser: false, error: false, unfinished: false });
-    });
-
-    // Save messages with overriding timestamps (preserve original timestamps)
-    await bulkSaveMessages(messages, true);
-
-    // Retrieve messages (this will sort by createdAt)
-    const retrievedMessages = await getMessages({ conversationId, user: userId });
-
-    // Build tree
-    const tree = buildTree({ messages: retrievedMessages as TMessage[] });
-
-    // Check if the tree is correct
-    expect(tree!.length).toBe(1); // Should have only one root message
+    const { tree } = await readTree();
+    expect(tree!.length).toBe(1);
     let currentNode = tree![0];
     for (let i = 1; i < 20; i++) {
       expect(currentNode.children!.length).toBe(1);
       currentNode = currentNode.children![0];
       expect(currentNode.text).toBe(`Message ${i}`);
     }
-    expect(currentNode.children!.length).toBe(0); // Last message should have no children
+    expect(currentNode.children!.length).toBe(0);
+  });
+
+  test('Simulate ordering issue with more than 16 messages and close timestamps', async () => {
+    const base = Date.UTC(2026, 0, 1);
+    const specs: MessageSpec[] = Array.from({ length: 20 }, (_, i) => ({
+      localId: `message${i}`,
+      parentLocalId: i === 0 ? null : `message${i - 1}`,
+      text: `Message ${i}`,
+      createdAt: new Date(base + (i % 2 === 0 ? i : -i)),
+    }));
+    await insertMessages(specs);
+
+    const { tree } = await readTree();
+    expect(tree!.length).toBeGreaterThan(1);
+  });
+
+  test('Fix: Preserve order with more than 16 messages by maintaining timestamps', async () => {
+    const specs: MessageSpec[] = Array.from({ length: 20 }, (_, i) => ({
+      localId: `message${i}`,
+      parentLocalId: i === 0 ? null : `message${i - 1}`,
+      text: `Message ${i}`,
+      createdAt: new Date(Date.UTC(2026, 0, 1) + i * 1000),
+    }));
+    await insertMessages(specs);
+
+    const { tree } = await readTree();
+    expect(tree!.length).toBe(1);
+    let currentNode = tree![0];
+    for (let i = 1; i < 20; i++) {
+      expect(currentNode.children!.length).toBe(1);
+      currentNode = currentNode.children![0];
+      expect(currentNode.text).toBe(`Message ${i}`);
+    }
+    expect(currentNode.children!.length).toBe(0);
   });
 
   test('Random order dates between parent and children messages', async () => {
-    const userId = 'testUser';
-    const conversationId = 'testConversation';
-
-    // Create messages with deliberately out-of-order timestamps but sequential creation
-    const messages = [
+    const idByLocal = await insertMessages([
       {
-        messageId: 'parent',
-        parentMessageId: null,
+        localId: 'parent',
+        parentLocalId: null,
         text: 'Parent Message',
-        createdAt: new Date('2023-01-01T00:00:00Z'), // Make parent earliest
+        createdAt: new Date('2023-01-01T00:00:00Z'),
       },
       {
-        messageId: 'child1',
-        parentMessageId: 'parent',
+        localId: 'child1',
+        parentLocalId: 'parent',
         text: 'Child Message 1',
         createdAt: new Date('2023-01-01T00:01:00Z'),
       },
       {
-        messageId: 'child2',
-        parentMessageId: 'parent',
+        localId: 'child2',
+        parentLocalId: 'parent',
         text: 'Child Message 2',
         createdAt: new Date('2023-01-01T00:02:00Z'),
       },
       {
-        messageId: 'grandchild1',
-        parentMessageId: 'child1',
+        localId: 'grandchild1',
+        parentLocalId: 'child1',
         text: 'Grandchild Message 1',
         createdAt: new Date('2023-01-01T00:03:00Z'),
       },
-    ];
+    ]);
 
-    // Add common properties to all messages
-    messages.forEach((msg) => {
-      Object.assign(msg, {
-        conversationId,
-        user: userId,
-        isCreatedByUser: false,
-        error: false,
-        unfinished: false,
-      });
-    });
+    const { tree, rows } = await readTree();
 
-    // Save messages with overrideTimestamp set to true
-    await bulkSaveMessages(messages, true);
+    expect(rows.length).toBe(4);
+    const parentMsg = rows.find((m) => m.messageId === idByLocal.get('parent'));
+    expect(parentMsg!.parentMessageId).toBeNull();
+    const childMsg1 = rows.find((m) => m.messageId === idByLocal.get('child1'));
+    expect(childMsg1!.parentMessageId).toBe(idByLocal.get('parent'));
 
-    // Retrieve messages
-    const retrievedMessages = await getMessages({ conversationId, user: userId });
-
-    // Debug log to see what's being returned
-    console.log(
-      'Retrieved Messages:',
-      retrievedMessages.map((msg) => ({
-        messageId: msg.messageId,
-        parentMessageId: msg.parentMessageId,
-        createdAt: msg.createdAt,
-      })),
-    );
-
-    // Build tree
-    const tree = buildTree({ messages: retrievedMessages as TMessage[] });
-
-    // Debug log to see the tree structure
-    console.log(
-      'Tree structure:',
-      tree!.map((root) => ({
-        messageId: root.messageId,
-        children: root.children!.map((child) => ({
-          messageId: child.messageId,
-          children: child.children!.map((grandchild) => ({
-            messageId: grandchild.messageId,
-          })),
-        })),
-      })),
-    );
-
-    // Verify the structure before making assertions
-    expect(retrievedMessages.length).toBe(4); // Should have all 4 messages
-
-    // Check if messages are properly linked
-    const parentMsg = retrievedMessages.find((msg) => msg.messageId === 'parent');
-    expect(parentMsg!.parentMessageId).toBeNull(); // Parent should have null parentMessageId
-
-    const childMsg1 = retrievedMessages.find((msg) => msg.messageId === 'child1');
-    expect(childMsg1!.parentMessageId).toBe('parent');
-
-    // Then check tree structure
-    expect(tree!.length).toBe(1); // Should have only one root message
-    expect(tree![0].messageId).toBe('parent');
-    expect(tree![0].children!.length).toBe(2); // Should have two children
+    expect(tree!.length).toBe(1);
+    expect(tree![0].messageId).toBe(idByLocal.get('parent'));
+    expect(tree![0].children!.length).toBe(2);
   });
 });

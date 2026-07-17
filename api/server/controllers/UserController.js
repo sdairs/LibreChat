@@ -137,13 +137,12 @@ const deleteUserFiles = async (req) => {
 const deleteUserMcpServers = async (userId) => {
   try {
     const MCPServer = mongoose.models.MCPServer;
-    const AclEntry = mongoose.models.AclEntry;
     if (!MCPServer) {
       return;
     }
 
     const userObjectId = new mongoose.Types.ObjectId(userId);
-    const soleOwnedIds = await db.getSoleOwnedResourceIds(userObjectId, ResourceType.MCPSERVER);
+    const soleOwnedIds = await db.getSoleOwnedResourceIds(userId, ResourceType.MCPSERVER);
 
     const authoredServers = await MCPServer.find({ author: userObjectId })
       .select('_id serverName')
@@ -151,12 +150,10 @@ const deleteUserMcpServers = async (userId) => {
 
     const migratedEntries =
       authoredServers.length > 0
-        ? await AclEntry.find({
-            resourceType: ResourceType.MCPSERVER,
-            resourceId: { $in: authoredServers.map((s) => s._id) },
-          })
-            .select('resourceId')
-            .lean()
+        ? await db.findEntriesByResources(
+            ResourceType.MCPSERVER,
+            authoredServers.map((s) => s._id),
+          )
         : [];
     const migratedIds = new Set(migratedEntries.map((e) => e.resourceId.toString()));
     const legacyServers = authoredServers.filter((s) => !migratedIds.has(s._id.toString()));
@@ -186,7 +183,7 @@ const deleteUserMcpServers = async (userId) => {
       );
     }
 
-    await AclEntry.deleteMany({
+    await db.deleteAclEntries({
       resourceType: ResourceType.MCPSERVER,
       resourceId: { $in: allServerIdsToDelete },
     });

@@ -10,7 +10,6 @@ const {
 
 jest.mock('@librechat/data-schemas', () => ({
   ...jest.requireActual('@librechat/data-schemas'),
-  getTransactionSupport: jest.fn().mockResolvedValue(false),
 }));
 
 jest.mock('~/server/services/GraphApiService', () => ({

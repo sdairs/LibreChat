@@ -1,6 +1,6 @@
-import { Types } from 'mongoose';
+import type { Types } from 'mongoose';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
-import { logger, isValidObjectIdString } from '@librechat/data-schemas';
+import { logger, isUuidString } from '@librechat/data-schemas';
 import type {
   IUser,
   IConfig,
@@ -129,7 +129,7 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
     try {
       const { id } = req.params as { id: string };
 
-      if (!isValidObjectIdString(id)) {
+      if (!isUuidString(id)) {
         return res.status(400).json({ error: 'Invalid user ID format' });
       }
 
@@ -162,10 +162,9 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
         }
       }
 
-      const objectId = new Types.ObjectId(id);
       const cleanupResults = await Promise.allSettled([
         deleteConfig(PrincipalType.USER, id),
-        deleteAclEntries({ principalType: PrincipalType.USER, principalId: objectId }),
+        deleteAclEntries({ principalType: PrincipalType.USER, principalId: id }),
       ]);
       for (const r of cleanupResults) {
         if (r.status === 'rejected') {

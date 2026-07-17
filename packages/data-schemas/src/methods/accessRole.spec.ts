@@ -1,30 +1,30 @@
 import mongoose from 'mongoose';
 import { AccessRoleIds, ResourceType, PermissionBits } from 'librechat-data-provider';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+
 import type * as t from '~/types';
+import type { TestDb } from '~/testing';
+
+import { createTestDb, truncateAllTables } from '~/testing';
 import { createAccessRoleMethods } from './accessRole';
-import accessRoleSchema from '~/schema/accessRole';
+import { setDbForTests } from '~/db';
 import { RoleBits } from '~/common';
 
-let mongoServer: MongoMemoryServer;
-let AccessRole: mongoose.Model<t.IAccessRole>;
+let testDb: TestDb;
 let methods: ReturnType<typeof createAccessRoleMethods>;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-  AccessRole = mongoose.models.AccessRole || mongoose.model('AccessRole', accessRoleSchema);
+  testDb = await createTestDb();
+  setDbForTests(testDb.app);
   methods = createAccessRoleMethods(mongoose);
-  await mongoose.connect(mongoUri);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await testDb.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(testDb);
 });
 
 describe('AccessRole Model Tests', () => {
@@ -116,9 +116,6 @@ describe('AccessRole Model Tests', () => {
 
   describe('Resource and Permission Queries', () => {
     beforeEach(async () => {
-      await AccessRole.deleteMany({});
-
-      // Create sample roles for testing
       await Promise.all([
         methods.createRole({
           accessRoleId: AccessRoleIds.AGENT_VIEWER,
@@ -184,10 +181,6 @@ describe('AccessRole Model Tests', () => {
   });
 
   describe('seedDefaultRoles', () => {
-    beforeEach(async () => {
-      await AccessRole.deleteMany({});
-    });
-
     test('should seed default roles', async () => {
       const result = await methods.seedDefaultRoles();
 
@@ -252,8 +245,6 @@ describe('AccessRole Model Tests', () => {
 
   describe('getRoleForPermissions', () => {
     beforeEach(async () => {
-      await AccessRole.deleteMany({});
-
       // Create sample roles with ascending permission levels
       await Promise.all([
         methods.createRole({

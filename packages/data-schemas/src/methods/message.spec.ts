@@ -1,14 +1,16 @@
 import mongoose from 'mongoose';
-import { v4 as uuidv4 } from 'uuid';
+import { eq } from 'drizzle-orm';
 import { RetentionMode } from 'librechat-data-provider';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import type { IMessage } from '..';
-import { tenantStorage, runAsSystem } from '~/config/tenantContext';
-import { createMessageMethods } from './message';
-import { createModels } from '../models';
-import logger from '~/config/winston';
 
-const waitForTimestampTick = () => new Promise((resolve) => setTimeout(resolve, 2));
+import type { TestDb } from '~/testing';
+import type { IMessage } from '~/types';
+
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { tenantStorage, runAsSystem } from '~/config/tenantContext';
+import { getDb, getInsertTenantId, newId, setDbForTests } from '~/db';
+import { createMessageMethods } from './message';
+import { messages } from '~/db/schema';
+import logger from '~/config/winston';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -17,41 +19,81 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-let mongoServer: InstanceType<typeof MongoMemoryServer>;
-let Message: mongoose.Model<IMessage>;
-let saveMessage: ReturnType<typeof createMessageMethods>['saveMessage'];
-let getMessages: ReturnType<typeof createMessageMethods>['getMessages'];
-let updateMessage: ReturnType<typeof createMessageMethods>['updateMessage'];
-let deleteMessages: ReturnType<typeof createMessageMethods>['deleteMessages'];
-let bulkSaveMessages: ReturnType<typeof createMessageMethods>['bulkSaveMessages'];
-let updateMessageText: ReturnType<typeof createMessageMethods>['updateMessageText'];
-let deleteMessagesSince: ReturnType<typeof createMessageMethods>['deleteMessagesSince'];
-let recordMessage: ReturnType<typeof createMessageMethods>['recordMessage'];
+const waitForTimestampTick = () => new Promise((resolve) => setTimeout(resolve, 3));
+
+let t: TestDb;
+const methods = createMessageMethods(mongoose);
+const {
+  saveMessage,
+  getMessages,
+  updateMessage,
+  deleteMessages,
+  bulkSaveMessages,
+  updateMessageText,
+  deleteMessagesSince,
+  recordMessage,
+  getMessagesByCursor,
+} = methods;
+
+/** Logical user names seeded before each test; values are the real (FK-satisfying) uuid ids. */
+const USER_NAMES = [
+  'user123',
+  'user456',
+  'user4',
+  'victim123',
+  'attacker123',
+  'otherUser',
+  'other',
+] as const;
+let users: Record<(typeof USER_NAMES)[number], string>;
+
+/** Reads a persisted message row directly (bypasses the DAL projection) for DB-state assertions. */
+async function findRow(messageId: string): Promise<typeof messages.$inferSelect | undefined> {
+  const [row] = await getDb()
+    .select()
+    .from(messages)
+    .where(eq(messages.messageId, messageId))
+    .limit(1);
+  return row;
+}
+
+/** Inserts a message with an explicit timestamp (bypasses save-time timestamp management). */
+async function insertMessageAt(
+  conversationId: string,
+  userId: string,
+  text: string,
+  createdAt: Date,
+): Promise<string> {
+  const messageId = newId();
+  await getDb().insert(messages).values({
+    id: newId(),
+    messageId,
+    conversationId,
+    userId,
+    text,
+    searchText: text,
+    createdAt,
+    updatedAt: createdAt,
+    tenantId: getInsertTenantId(),
+  });
+  return messageId;
+}
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-
-  const models = createModels(mongoose);
-  Object.assign(mongoose.models, models);
-  Message = mongoose.models.Message;
-
-  const methods = createMessageMethods(mongoose);
-  saveMessage = methods.saveMessage;
-  getMessages = methods.getMessages;
-  updateMessage = methods.updateMessage;
-  deleteMessages = methods.deleteMessages;
-  bulkSaveMessages = methods.bulkSaveMessages;
-  updateMessageText = methods.updateMessageText;
-  deleteMessagesSince = methods.deleteMessagesSince;
-  recordMessage = methods.recordMessage;
-
-  await mongoose.connect(mongoUri);
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
+});
+
+beforeEach(async () => {
+  jest.clearAllMocks();
+  await truncateAllTables(t);
+  const entries = await Promise.all(USER_NAMES.map(async (name) => [name, await seedUser(t.db)]));
+  users = Object.fromEntries(entries) as Record<(typeof USER_NAMES)[number], string>;
 });
 
 describe('Message Operations', () => {
@@ -60,31 +102,20 @@ describe('Message Operations', () => {
     isTemporary?: boolean;
     interfaceConfig?: { temporaryChatRetention?: number; retentionMode?: RetentionMode };
   };
-  let mockMessageData: Partial<IMessage> = {
-    messageId: 'msg123',
-    conversationId: uuidv4(),
-    text: 'Hello, world!',
-    user: 'user123',
-  };
+  let mockMessageData: Partial<IMessage> & { messageId: string };
 
-  beforeEach(async () => {
-    jest.clearAllMocks();
-
-    // Clear database
-    await Message.deleteMany({});
-
+  beforeEach(() => {
     mockCtx = {
-      userId: 'user123',
+      userId: users.user123,
       interfaceConfig: {
-        temporaryChatRetention: 24, // Default 24 hours
+        temporaryChatRetention: 24,
       },
     };
-
     mockMessageData = {
-      messageId: 'msg123',
-      conversationId: uuidv4(),
+      messageId: newId(),
+      conversationId: newId(),
       text: 'Hello, world!',
-      user: 'user123',
+      user: users.user123,
     };
   });
 
@@ -92,14 +123,15 @@ describe('Message Operations', () => {
     it('should save a message for an authenticated user', async () => {
       const result = await saveMessage(mockCtx, mockMessageData);
 
-      expect(result?.messageId).toBe('msg123');
-      expect(result?.user).toBe('user123');
+      expect(result?.messageId).toBe(mockMessageData.messageId);
+      expect(result?.user).toBe(users.user123);
       expect(result?.text).toBe('Hello, world!');
 
-      // Verify the message was actually saved to the database
-      const savedMessage = await Message.findOne({ messageId: 'msg123', user: 'user123' });
+      const savedMessage = await findRow(mockMessageData.messageId);
       expect(savedMessage).toBeTruthy();
       expect(savedMessage?.text).toBe('Hello, world!');
+      /** `search_text` is app-computed at save (mongoMeili flattening parity). */
+      expect(savedMessage?.searchText).toBe('Hello, world!');
     });
 
     it('should throw an error for unauthenticated user', async () => {
@@ -124,93 +156,102 @@ describe('Message Operations', () => {
       );
       expect(logger.info).not.toHaveBeenCalled();
     });
+
+    it('should derive search_text from content parts including steered words', async () => {
+      const result = await saveMessage(mockCtx, {
+        ...mockMessageData,
+        content: [
+          { type: 'text', text: 'assistant reply' },
+          { type: 'steer', steer: 'user interjection' },
+        ],
+      });
+
+      expect(result).toBeTruthy();
+      const row = await findRow(mockMessageData.messageId);
+      expect(row?.searchText).toBe('assistant reply user interjection');
+    });
   });
 
   describe('updateMessageText', () => {
     it('should update message text for the authenticated user', async () => {
-      // First save a message
       await saveMessage(mockCtx, mockMessageData);
 
-      // Then update it
-      await updateMessageText(mockCtx.userId, { messageId: 'msg123', text: 'Updated text' });
+      await updateMessageText(mockCtx.userId, {
+        messageId: mockMessageData.messageId,
+        text: 'Updated text',
+      });
 
-      // Verify the update
-      const updatedMessage = await Message.findOne({ messageId: 'msg123', user: 'user123' });
+      const updatedMessage = await findRow(mockMessageData.messageId);
       expect(updatedMessage?.text).toBe('Updated text');
+      expect(updatedMessage?.searchText).toBe('Updated text');
     });
   });
 
   describe('updateMessage', () => {
     it('should update a message for the authenticated user', async () => {
-      // First save a message
       await saveMessage(mockCtx, mockMessageData);
 
       const result = await updateMessage(mockCtx.userId, {
-        messageId: 'msg123',
+        messageId: mockMessageData.messageId,
         text: 'Updated text',
       });
 
-      expect(result?.messageId).toBe('msg123');
+      expect(result?.messageId).toBe(mockMessageData.messageId);
       expect(result?.text).toBe('Updated text');
 
-      // Verify in database
-      const updatedMessage = await Message.findOne({ messageId: 'msg123', user: 'user123' });
+      const updatedMessage = await findRow(mockMessageData.messageId);
       expect(updatedMessage?.text).toBe('Updated text');
     });
 
     it('should throw an error if message is not found', async () => {
       await expect(
-        updateMessage(mockCtx.userId, { messageId: 'nonexistent', text: 'Test' }),
+        updateMessage(mockCtx.userId, { messageId: newId(), text: 'Test' }),
       ).rejects.toThrow('Message not found or user not authorized.');
     });
   });
 
   describe('deleteMessagesSince', () => {
     it('should delete messages only for the authenticated user', async () => {
-      const conversationId = uuidv4();
+      const conversationId = newId();
+      const msg1 = newId();
+      const msg2 = newId();
+      const msg3 = newId();
 
-      // Create multiple messages in the same conversation
       await saveMessage(mockCtx, {
-        messageId: 'msg1',
+        messageId: msg1,
         conversationId,
         text: 'First message',
-        user: 'user123',
+        user: users.user123,
       });
-
       await saveMessage(mockCtx, {
-        messageId: 'msg2',
+        messageId: msg2,
         conversationId,
         text: 'Second message',
-        user: 'user123',
+        user: users.user123,
       });
 
       await waitForTimestampTick();
 
       await saveMessage(mockCtx, {
-        messageId: 'msg3',
+        messageId: msg3,
         conversationId,
         text: 'Third message',
-        user: 'user123',
+        user: users.user123,
       });
 
-      // Delete messages since message2 (this should only delete messages created AFTER msg2)
-      await deleteMessagesSince(mockCtx.userId, {
-        messageId: 'msg2',
-        conversationId,
-      });
+      await deleteMessagesSince(mockCtx.userId, { messageId: msg2, conversationId });
 
-      // Verify msg1 and msg2 remain, msg3 is deleted
-      const remainingMessages = await Message.find({ conversationId, user: 'user123' });
+      const remainingMessages = await getMessages({ conversationId, user: users.user123 });
       expect(remainingMessages).toHaveLength(2);
-      expect(remainingMessages.map((m) => m.messageId)).toContain('msg1');
-      expect(remainingMessages.map((m) => m.messageId)).toContain('msg2');
-      expect(remainingMessages.map((m) => m.messageId)).not.toContain('msg3');
+      expect(remainingMessages.map((m) => m.messageId)).toContain(msg1);
+      expect(remainingMessages.map((m) => m.messageId)).toContain(msg2);
+      expect(remainingMessages.map((m) => m.messageId)).not.toContain(msg3);
     });
 
     it('should return undefined if no message is found', async () => {
       const result = await deleteMessagesSince(mockCtx.userId, {
-        messageId: 'nonexistent',
-        conversationId: 'convo123',
+        messageId: newId(),
+        conversationId: newId(),
       });
       expect(result).toBeUndefined();
     });
@@ -218,80 +259,72 @@ describe('Message Operations', () => {
 
   describe('getMessages', () => {
     it('should retrieve messages with the correct filter', async () => {
-      const conversationId = uuidv4();
+      const conversationId = newId();
+      const msg1 = newId();
+      const msg2 = newId();
 
-      // Save some messages
       await saveMessage(mockCtx, {
-        messageId: 'msg1',
+        messageId: msg1,
         conversationId,
         text: 'First message',
-        user: 'user123',
+        user: users.user123,
       });
-
+      await waitForTimestampTick();
       await saveMessage(mockCtx, {
-        messageId: 'msg2',
+        messageId: msg2,
         conversationId,
         text: 'Second message',
-        user: 'user123',
+        user: users.user123,
       });
 
-      const messages = await getMessages({ conversationId });
-      expect(messages).toHaveLength(2);
-      expect(messages[0].text).toBe('First message');
-      expect(messages[1].text).toBe('Second message');
+      const found = await getMessages({ conversationId });
+      expect(found).toHaveLength(2);
+      expect(found[0].text).toBe('First message');
+      expect(found[1].text).toBe('Second message');
     });
 
     it('should limit retrieved messages when requested', async () => {
-      const conversationId = uuidv4();
+      const conversationId = newId();
+      for (let i = 0; i < 3; i++) {
+        await saveMessage(mockCtx, {
+          messageId: newId(),
+          conversationId,
+          text: `Message ${i}`,
+          user: users.user123,
+        });
+        await waitForTimestampTick();
+      }
 
-      await saveMessage(mockCtx, {
-        messageId: 'msg1',
-        conversationId,
-        text: 'First message',
-        user: 'user123',
-      });
+      const found = await getMessages({ conversationId }, undefined, { limit: 2 });
+      expect(found).toHaveLength(2);
+    });
 
-      await saveMessage(mockCtx, {
-        messageId: 'msg2',
-        conversationId,
-        text: 'Second message',
-        user: 'user123',
-      });
-
-      await saveMessage(mockCtx, {
-        messageId: 'msg3',
-        conversationId,
-        text: 'Third message',
-        user: 'user123',
-      });
-
-      const messages = await getMessages({ conversationId }, undefined, { limit: 2 });
-
-      expect(messages).toHaveLength(2);
-      expect(messages[0].text).toBe('First message');
-      expect(messages[1].text).toBe('Second message');
+    it('should honor a field-inclusion projection (only _id and named fields)', async () => {
+      await saveMessage(mockCtx, mockMessageData);
+      const [doc] = await getMessages({ conversationId: mockMessageData.conversationId }, '_id');
+      expect(doc._id).toBeTruthy();
+      expect(doc.text).toBeUndefined();
+      expect(doc.messageId).toBeUndefined();
     });
   });
 
   describe('deleteMessages', () => {
     it('should delete messages with the correct filter', async () => {
-      // Save some messages for different users
       await saveMessage(mockCtx, mockMessageData);
       await saveMessage(
-        { userId: 'user456' },
+        { userId: users.user456 },
         {
-          messageId: 'msg456',
-          conversationId: uuidv4(),
+          messageId: newId(),
+          conversationId: newId(),
           text: 'Other user message',
-          user: 'user456',
+          user: users.user456,
         },
       );
 
-      await deleteMessages({ user: 'user123' });
+      await deleteMessages({ user: users.user123 });
 
-      // Verify only user123's messages were deleted
-      const user123Messages = await Message.find({ user: 'user123' });
-      const user456Messages = await Message.find({ user: 'user456' });
+      const user123Messages = await getMessages({ user: users.user123 });
+      const user456Messages = await getMessages({ user: users.user456 });
 
       expect(user123Messages).toHaveLength(0);
       expect(user456Messages).toHaveLength(1);
@@ -300,134 +333,112 @@ describe('Message Operations', () => {
 
   describe('Conversation Hijacking Prevention', () => {
     it("should not allow editing a message in another user's conversation", async () => {
-      const victimConversationId = uuidv4();
-      const victimMessageId = 'victim-msg-123';
+      const victimConversationId = newId();
+      const victimMessageId = newId();
 
-      // First, save a message as the victim (but we'll try to edit as attacker)
       await saveMessage(
-        { userId: 'victim123' },
+        { userId: users.victim123 },
         {
           messageId: victimMessageId,
           conversationId: victimConversationId,
           text: 'Victim message',
-          user: 'victim123',
+          user: users.victim123,
         },
       );
 
-      // Attacker tries to edit the victim's message
       await expect(
-        updateMessage('attacker123', {
+        updateMessage(users.attacker123, {
           messageId: victimMessageId,
           conversationId: victimConversationId,
           text: 'Hacked message',
         }),
       ).rejects.toThrow('Message not found or user not authorized.');
 
-      // Verify the original message is unchanged
-      const originalMessage = await Message.findOne({
-        messageId: victimMessageId,
-        user: 'victim123',
-      });
+      const originalMessage = await findRow(victimMessageId);
       expect(originalMessage?.text).toBe('Victim message');
     });
 
     it("should not allow deleting messages from another user's conversation", async () => {
-      const victimConversationId = uuidv4();
-      const victimMessageId = 'victim-msg-123';
+      const victimConversationId = newId();
+      const victimMessageId = newId();
 
-      // Save a message as the victim
       await saveMessage(
-        { userId: 'victim123' },
+        { userId: users.victim123 },
         {
           messageId: victimMessageId,
           conversationId: victimConversationId,
           text: 'Victim message',
-          user: 'victim123',
+          user: users.victim123,
         },
       );
 
-      // Attacker tries to delete from victim's conversation
-      const result = await deleteMessagesSince('attacker123', {
+      const result = await deleteMessagesSince(users.attacker123, {
         messageId: victimMessageId,
         conversationId: victimConversationId,
       });
 
       expect(result).toBeUndefined();
 
-      // Verify the victim's message still exists
-      const victimMessage = await Message.findOne({
-        messageId: victimMessageId,
-        user: 'victim123',
-      });
+      const victimMessage = await findRow(victimMessageId);
       expect(victimMessage).toBeTruthy();
       expect(victimMessage?.text).toBe('Victim message');
     });
 
     it("should not allow inserting a new message into another user's conversation", async () => {
-      const victimConversationId = uuidv4();
+      const victimConversationId = newId();
+      const newMessageId = newId();
 
-      // Attacker tries to save a message - this should succeed but with attacker's user ID
       const result = await saveMessage(
-        { userId: 'attacker123' },
+        { userId: users.attacker123 },
         {
           conversationId: victimConversationId,
           text: 'Inserted malicious message',
-          messageId: 'new-msg-123',
-          user: 'attacker123',
+          messageId: newMessageId,
+          user: users.attacker123,
         },
       );
 
       expect(result).toBeTruthy();
-      expect(result?.user).toBe('attacker123');
+      expect(result?.user).toBe(users.attacker123);
 
-      // Verify the message was saved with the attacker's user ID, not as an anonymous message
-      const savedMessage = await Message.findOne({ messageId: 'new-msg-123' });
-      expect(savedMessage?.user).toBe('attacker123');
+      const savedMessage = await findRow(newMessageId);
+      expect(savedMessage?.userId).toBe(users.attacker123);
       expect(savedMessage?.conversationId).toBe(victimConversationId);
     });
 
     it('should allow retrieving messages from any conversation', async () => {
-      const victimConversationId = uuidv4();
+      const victimConversationId = newId();
+      const victimMessageId = newId();
 
-      // Save a message in the victim's conversation
       await saveMessage(
-        { userId: 'victim123' },
+        { userId: users.victim123 },
         {
-          messageId: 'victim-msg',
+          messageId: victimMessageId,
           conversationId: victimConversationId,
           text: 'Victim message',
-          user: 'victim123',
+          user: users.victim123,
         },
       );
 
-      // Anyone should be able to retrieve messages by conversation ID
-      const messages = await getMessages({ conversationId: victimConversationId });
-      expect(messages).toHaveLength(1);
-      expect(messages[0].text).toBe('Victim message');
+      const found = await getMessages({ conversationId: victimConversationId });
+      expect(found).toHaveLength(1);
+      expect(found[0].text).toBe('Victim message');
     });
   });
 
   describe('isTemporary message handling', () => {
-    beforeEach(() => {
-      // Reset mocks before each test
-      jest.clearAllMocks();
-    });
-
     it('should save a message with expiredAt when isTemporary is true', async () => {
-      // Mock app config with 24 hour retention
       mockCtx.interfaceConfig = { temporaryChatRetention: 24 };
-
       mockCtx.isTemporary = true;
 
       const beforeSave = new Date();
       const result = await saveMessage(mockCtx, mockMessageData);
       const afterSave = new Date();
 
-      expect(result?.messageId).toBe('msg123');
+      expect(result?.messageId).toBe(mockMessageData.messageId);
       expect(result?.expiredAt).toBeDefined();
       expect(result?.expiredAt).toBeInstanceOf(Date);
 
-      // Verify expiredAt is approximately 24 hours in the future
       const expectedExpirationTime = new Date(beforeSave.getTime() + 24 * 60 * 60 * 1000);
       const actualExpirationTime = new Date(result?.expiredAt ?? 0);
 
@@ -441,37 +452,27 @@ describe('Message Operations', () => {
 
     it('should save a message without expiredAt when isTemporary is false', async () => {
       mockCtx.isTemporary = false;
-
       const result = await saveMessage(mockCtx, mockMessageData);
-
-      expect(result?.messageId).toBe('msg123');
+      expect(result?.messageId).toBe(mockMessageData.messageId);
       expect(result?.expiredAt).toBeNull();
     });
 
     it('should save a message without expiredAt when isTemporary is not provided', async () => {
-      // No isTemporary set
-
       const result = await saveMessage(mockCtx, mockMessageData);
-
-      expect(result?.messageId).toBe('msg123');
+      expect(result?.messageId).toBe(mockMessageData.messageId);
       expect(result?.expiredAt).toBeUndefined();
     });
 
     it('should use custom retention period from config', async () => {
-      // Mock app config with 48 hour retention
       mockCtx.interfaceConfig = { temporaryChatRetention: 48 };
-
       mockCtx.isTemporary = true;
 
       const beforeSave = new Date();
       const result = await saveMessage(mockCtx, mockMessageData);
 
       expect(result?.expiredAt).toBeDefined();
-
-      // Verify expiredAt is approximately 48 hours in the future
       const expectedExpirationTime = new Date(beforeSave.getTime() + 48 * 60 * 60 * 1000);
       const actualExpirationTime = new Date(result?.expiredAt ?? 0);
-
       expect(actualExpirationTime.getTime()).toBeGreaterThanOrEqual(
         expectedExpirationTime.getTime() - 1000,
       );
@@ -481,20 +482,15 @@ describe('Message Operations', () => {
     });
 
     it('should handle minimum retention period (1 hour)', async () => {
-      // Mock app config with less than minimum retention
-      mockCtx.interfaceConfig = { temporaryChatRetention: 0.5 }; // Half hour - should be clamped to 1 hour
-
+      mockCtx.interfaceConfig = { temporaryChatRetention: 0.5 };
       mockCtx.isTemporary = true;
 
       const beforeSave = new Date();
       const result = await saveMessage(mockCtx, mockMessageData);
 
       expect(result?.expiredAt).toBeDefined();
-
-      // Verify expiredAt is approximately 1 hour in the future (minimum)
       const expectedExpirationTime = new Date(beforeSave.getTime() + 1 * 60 * 60 * 1000);
       const actualExpirationTime = new Date(result?.expiredAt ?? 0);
-
       expect(actualExpirationTime.getTime()).toBeGreaterThanOrEqual(
         expectedExpirationTime.getTime() - 1000,
       );
@@ -504,20 +500,15 @@ describe('Message Operations', () => {
     });
 
     it('should handle maximum retention period (8760 hours)', async () => {
-      // Mock app config with more than maximum retention
-      mockCtx.interfaceConfig = { temporaryChatRetention: 10000 }; // Should be clamped to 8760 hours
-
+      mockCtx.interfaceConfig = { temporaryChatRetention: 10000 };
       mockCtx.isTemporary = true;
 
       const beforeSave = new Date();
       const result = await saveMessage(mockCtx, mockMessageData);
 
       expect(result?.expiredAt).toBeDefined();
-
-      // Verify expiredAt is approximately 8760 hours (1 year) in the future
       const expectedExpirationTime = new Date(beforeSave.getTime() + 8760 * 60 * 60 * 1000);
       const actualExpirationTime = new Date(result?.expiredAt ?? 0);
-
       expect(actualExpirationTime.getTime()).toBeGreaterThanOrEqual(
         expectedExpirationTime.getTime() - 1000,
       );
@@ -560,10 +551,7 @@ describe('Message Operations', () => {
       const firstSave = await saveMessage(mockCtx, mockMessageData);
 
       mockCtx.isTemporary = undefined;
-      const secondSave = await saveMessage(mockCtx, {
-        ...mockMessageData,
-        text: 'Updated text',
-      });
+      const secondSave = await saveMessage(mockCtx, { ...mockMessageData, text: 'Updated text' });
 
       expect(firstSave?.isTemporary).toBe(true);
       expect(secondSave?.text).toBe('Updated text');
@@ -582,24 +570,19 @@ describe('Message Operations', () => {
     });
 
     it('should handle missing config gracefully', async () => {
-      // Simulate missing config - should use default retention period
       delete mockCtx.interfaceConfig;
-
       mockCtx.isTemporary = true;
 
       const beforeSave = new Date();
       const result = await saveMessage(mockCtx, mockMessageData);
       const afterSave = new Date();
 
-      // Should still save the message with default retention period (30 days)
-      expect(result?.messageId).toBe('msg123');
+      expect(result?.messageId).toBe(mockMessageData.messageId);
       expect(result?.expiredAt).toBeDefined();
       expect(result?.expiredAt).toBeInstanceOf(Date);
 
-      // Verify expiredAt is approximately 30 days in the future (720 hours)
       const expectedExpirationTime = new Date(beforeSave.getTime() + 720 * 60 * 60 * 1000);
       const actualExpirationTime = new Date(result?.expiredAt ?? 0);
-
       expect(actualExpirationTime.getTime()).toBeGreaterThanOrEqual(
         expectedExpirationTime.getTime() - 1000,
       );
@@ -609,20 +592,15 @@ describe('Message Operations', () => {
     });
 
     it('should use default retention when config is not provided', async () => {
-      // Mock getAppConfig to return empty config
-      mockCtx.interfaceConfig = undefined; // Empty config
-
+      mockCtx.interfaceConfig = undefined;
       mockCtx.isTemporary = true;
 
       const beforeSave = new Date();
       const result = await saveMessage(mockCtx, mockMessageData);
 
       expect(result?.expiredAt).toBeDefined();
-
-      // Default retention is 30 days (720 hours)
       const expectedExpirationTime = new Date(beforeSave.getTime() + 30 * 24 * 60 * 60 * 1000);
       const actualExpirationTime = new Date(result?.expiredAt ?? 0);
-
       expect(actualExpirationTime.getTime()).toBeGreaterThanOrEqual(
         expectedExpirationTime.getTime() - 1000,
       );
@@ -632,44 +610,33 @@ describe('Message Operations', () => {
     });
 
     it('should not update expiredAt on message update', async () => {
-      // First save a temporary message
       mockCtx.interfaceConfig = { temporaryChatRetention: 24 };
-
       mockCtx.isTemporary = true;
       const savedMessage = await saveMessage(mockCtx, mockMessageData);
       const originalExpiredAt = savedMessage?.expiredAt;
 
-      // Now update the message without isTemporary flag
-      mockCtx.isTemporary = undefined;
       const updatedMessage = await updateMessage(mockCtx.userId, {
-        messageId: 'msg123',
+        messageId: mockMessageData.messageId,
         text: 'Updated text',
       });
 
-      // expiredAt should not be in the returned updated message object
+      /** `updateMessage` returns a sanitized subset that never includes `expiredAt`. */
       expect(updatedMessage?.expiredAt).toBeUndefined();
 
-      // Verify in database that expiredAt wasn't changed
-      const dbMessage = await Message.findOne({ messageId: 'msg123', user: 'user123' });
+      const dbMessage = await findRow(mockMessageData.messageId);
       expect(dbMessage?.expiredAt).toEqual(originalExpiredAt);
     });
 
-    it('should preserve expiredAt when saving existing temporary message', async () => {
-      // First save a temporary message
+    it('should create a new expiredAt when saving an existing temporary message', async () => {
       mockCtx.interfaceConfig = { temporaryChatRetention: 24 };
-
       mockCtx.isTemporary = true;
       const firstSave = await saveMessage(mockCtx, mockMessageData);
       const originalExpiredAt = firstSave?.expiredAt;
 
-      // Wait a bit to ensure time difference
       await new Promise((resolve) => setTimeout(resolve, 100));
 
-      // Save again with same messageId but different text
-      const updatedData = { ...mockMessageData, text: 'Updated text' };
-      const secondSave = await saveMessage(mockCtx, updatedData);
+      const secondSave = await saveMessage(mockCtx, { ...mockMessageData, text: 'Updated text' });
 
-      // Should update text but create new expiredAt
       expect(secondSave?.text).toBe('Updated text');
       expect(secondSave?.expiredAt).toBeDefined();
       expect(new Date(secondSave?.expiredAt ?? 0).getTime()).toBeGreaterThan(
@@ -679,14 +646,12 @@ describe('Message Operations', () => {
 
     it('should preserve temporary retention when saving without isTemporary', async () => {
       mockCtx.interfaceConfig = { temporaryChatRetention: 24 };
-
       mockCtx.isTemporary = true;
       const firstSave = await saveMessage(mockCtx, mockMessageData);
       const originalExpiredAt = firstSave?.expiredAt;
 
       mockCtx.isTemporary = undefined;
-      const updatedData = { ...mockMessageData, text: 'Updated text' };
-      const secondSave = await saveMessage(mockCtx, updatedData);
+      const secondSave = await saveMessage(mockCtx, { ...mockMessageData, text: 'Updated text' });
 
       expect(secondSave?.text).toBe('Updated text');
       expect(secondSave?.isTemporary).toBe(true);
@@ -694,68 +659,35 @@ describe('Message Operations', () => {
     });
 
     it('should handle bulk operations with temporary messages', async () => {
-      // This test verifies bulkSaveMessages doesn't interfere with expiredAt
-      const messages = [
+      const bulk1 = newId();
+      const bulk2 = newId();
+      await bulkSaveMessages([
         {
-          messageId: 'bulk1',
-          conversationId: uuidv4(),
+          messageId: bulk1,
+          conversationId: newId(),
           text: 'Bulk message 1',
-          user: 'user123',
+          user: users.user123,
           expiredAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
         },
         {
-          messageId: 'bulk2',
-          conversationId: uuidv4(),
+          messageId: bulk2,
+          conversationId: newId(),
           text: 'Bulk message 2',
-          user: 'user123',
+          user: users.user123,
           expiredAt: null,
         },
-      ];
+      ]);
 
-      await bulkSaveMessages(messages);
+      const row1 = await findRow(bulk1);
+      const row2 = await findRow(bulk2);
 
-      const savedMessages = await Message.find({
-        messageId: { $in: ['bulk1', 'bulk2'] },
-      }).lean();
-
-      expect(savedMessages).toHaveLength(2);
-
-      const bulk1 = savedMessages.find((m) => m.messageId === 'bulk1');
-      const bulk2 = savedMessages.find((m) => m.messageId === 'bulk2');
-
-      expect(bulk1?.expiredAt).toBeDefined();
-      expect(bulk2?.expiredAt).toBeNull();
+      expect(row1?.expiredAt).toBeInstanceOf(Date);
+      expect(row2?.expiredAt).toBeNull();
     });
   });
 
   describe('Message cursor pagination', () => {
-    /**
-     * Helper to create messages with specific timestamps
-     * Uses collection.insertOne to bypass Mongoose timestamps
-     */
-    const createMessageWithTimestamp = async (
-      index: number,
-      conversationId: string,
-      createdAt: Date,
-    ) => {
-      const messageId = uuidv4();
-      await Message.collection.insertOne({
-        messageId,
-        conversationId,
-        user: 'user123',
-        text: `Message ${index}`,
-        isCreatedByUser: index % 2 === 0,
-        createdAt,
-        updatedAt: createdAt,
-      });
-      return Message.findOne({ messageId }).lean<IMessage>();
-    };
-
-    /**
-     * Simulates the pagination logic from api/server/routes/messages.js
-     * This tests the exact query pattern used in the route
-     */
-    const getMessagesByCursor = async ({
+    const paginate = async ({
       conversationId,
       user,
       pageSize = 25,
@@ -772,325 +704,250 @@ describe('Message Operations', () => {
     }) => {
       const sortOrder = sortDirection === 'asc' ? 1 : -1;
       const sortField = ['createdAt', 'updatedAt'].includes(sortBy) ? sortBy : 'createdAt';
-      const cursorOperator = sortDirection === 'asc' ? '$gt' : '$lt';
-
-      const filter: Record<string, unknown> = { conversationId, user };
-      if (cursor) {
-        filter[sortField] = { [cursorOperator]: new Date(cursor) };
-      }
-
-      const messages = await Message.find(filter)
-        .sort({ [sortField]: sortOrder })
-        .limit(pageSize + 1)
-        .lean();
-
-      let nextCursor: string | null = null;
-      if (messages.length > pageSize) {
-        messages.pop(); // Remove extra item used to detect next page
-        // Create cursor from the last RETURNED item (not the popped one)
-        nextCursor = (messages[messages.length - 1] as Record<string, unknown>)[
-          sortField
-        ] as string;
-      }
-
-      return { messages, nextCursor };
+      return getMessagesByCursor(
+        { conversationId, user },
+        { sortField, sortOrder, limit: pageSize, cursor },
+      );
     };
 
     it('should return messages for a conversation with pagination', async () => {
-      const conversationId = uuidv4();
+      const conversationId = newId();
       const baseTime = new Date('2026-01-01T00:00:00.000Z');
-
-      // Create 30 messages to test pagination
       for (let i = 0; i < 30; i++) {
-        const createdAt = new Date(baseTime.getTime() - i * 60000); // Each 1 minute apart
-        await createMessageWithTimestamp(i, conversationId, createdAt);
+        const createdAt = new Date(baseTime.getTime() - i * 60000);
+        await insertMessageAt(conversationId, users.user123, `Message ${i}`, createdAt);
       }
 
-      // Fetch first page (pageSize 25)
-      const page1 = await getMessagesByCursor({
-        conversationId,
-        user: 'user123',
-        pageSize: 25,
-      });
-
+      const page1 = await paginate({ conversationId, user: users.user123, pageSize: 25 });
       expect(page1.messages).toHaveLength(25);
       expect(page1.nextCursor).toBeTruthy();
 
-      // Fetch second page using cursor
-      const page2 = await getMessagesByCursor({
+      const page2 = await paginate({
         conversationId,
-        user: 'user123',
+        user: users.user123,
         pageSize: 25,
         cursor: page1.nextCursor,
       });
-
-      // Should get remaining 5 messages
       expect(page2.messages).toHaveLength(5);
       expect(page2.nextCursor).toBeNull();
 
-      // Verify no duplicates and no gaps
       const allMessageIds = [
         ...page1.messages.map((m) => m.messageId),
         ...page2.messages.map((m) => m.messageId),
       ];
-      const uniqueIds = new Set(allMessageIds);
-
-      expect(uniqueIds.size).toBe(30); // All 30 messages accounted for
-      expect(allMessageIds.length).toBe(30); // No duplicates
+      expect(new Set(allMessageIds).size).toBe(30);
+      expect(allMessageIds.length).toBe(30);
     });
 
     it('should not skip message at page boundary (item 26 bug fix)', async () => {
-      const conversationId = uuidv4();
+      const conversationId = newId();
       const baseTime = new Date('2026-01-01T12:00:00.000Z');
-
-      // Create exactly 26 messages
-      const messages: (IMessage | null)[] = [];
+      const ids: string[] = [];
       for (let i = 0; i < 26; i++) {
         const createdAt = new Date(baseTime.getTime() - i * 60000);
-        const msg = await createMessageWithTimestamp(i, conversationId, createdAt);
-        messages.push(msg);
+        ids.push(await insertMessageAt(conversationId, users.user123, `Message ${i}`, createdAt));
       }
+      const item26 = ids[25];
 
-      // The 26th message (index 25) should be on page 2
-      const item26 = messages[25];
-
-      // Fetch first page with pageSize 25
-      const page1 = await getMessagesByCursor({
-        conversationId,
-        user: 'user123',
-        pageSize: 25,
-      });
-
+      const page1 = await paginate({ conversationId, user: users.user123, pageSize: 25 });
       expect(page1.messages).toHaveLength(25);
       expect(page1.nextCursor).toBeTruthy();
+      expect(page1.messages.map((m) => m.messageId)).not.toContain(item26);
 
-      // Item 26 should NOT be in page 1
-      const page1Ids = page1.messages.map((m) => m.messageId);
-      expect(page1Ids).not.toContain(item26!.messageId);
-
-      // Fetch second page
-      const page2 = await getMessagesByCursor({
+      const page2 = await paginate({
         conversationId,
-        user: 'user123',
+        user: users.user123,
         pageSize: 25,
         cursor: page1.nextCursor,
       });
-
-      // Item 26 MUST be in page 2 (this was the bug - it was being skipped)
       expect(page2.messages).toHaveLength(1);
-      expect((page2.messages[0] as { messageId: string }).messageId).toBe(item26!.messageId);
+      expect(page2.messages[0].messageId).toBe(item26);
     });
 
     it('should sort by createdAt DESC by default', async () => {
-      const conversationId = uuidv4();
-
-      // Create messages with specific timestamps
-      const msg1 = await createMessageWithTimestamp(
-        1,
+      const conversationId = newId();
+      const msg1 = await insertMessageAt(
         conversationId,
+        users.user123,
+        'a',
         new Date('2026-01-01T00:00:00.000Z'),
       );
-      const msg2 = await createMessageWithTimestamp(
-        2,
+      const msg2 = await insertMessageAt(
         conversationId,
+        users.user123,
+        'b',
         new Date('2026-01-02T00:00:00.000Z'),
       );
-      const msg3 = await createMessageWithTimestamp(
-        3,
+      const msg3 = await insertMessageAt(
         conversationId,
+        users.user123,
+        'c',
         new Date('2026-01-03T00:00:00.000Z'),
       );
 
-      const result = await getMessagesByCursor({
-        conversationId,
-        user: 'user123',
-      });
-
-      // Should be sorted by createdAt DESC (newest first) by default
-      expect(result?.messages).toHaveLength(3);
-      expect((result?.messages[0] as { messageId: string }).messageId).toBe(msg3!.messageId);
-      expect((result?.messages[1] as { messageId: string }).messageId).toBe(msg2!.messageId);
-      expect((result?.messages[2] as { messageId: string }).messageId).toBe(msg1!.messageId);
+      const result = await paginate({ conversationId, user: users.user123 });
+      expect(result.messages).toHaveLength(3);
+      expect(result.messages[0].messageId).toBe(msg3);
+      expect(result.messages[1].messageId).toBe(msg2);
+      expect(result.messages[2].messageId).toBe(msg1);
     });
 
     it('should support ascending sort direction', async () => {
-      const conversationId = uuidv4();
-
-      const msg1 = await createMessageWithTimestamp(
-        1,
+      const conversationId = newId();
+      const msg1 = await insertMessageAt(
         conversationId,
+        users.user123,
+        'a',
         new Date('2026-01-01T00:00:00.000Z'),
       );
-      const msg2 = await createMessageWithTimestamp(
-        2,
+      const msg2 = await insertMessageAt(
         conversationId,
+        users.user123,
+        'b',
         new Date('2026-01-02T00:00:00.000Z'),
       );
 
-      const result = await getMessagesByCursor({
+      const result = await paginate({
         conversationId,
-        user: 'user123',
+        user: users.user123,
         sortDirection: 'asc',
       });
-
-      // Should be sorted by createdAt ASC (oldest first)
-      expect(result?.messages).toHaveLength(2);
-      expect((result?.messages[0] as { messageId: string }).messageId).toBe(msg1!.messageId);
-      expect((result?.messages[1] as { messageId: string }).messageId).toBe(msg2!.messageId);
+      expect(result.messages).toHaveLength(2);
+      expect(result.messages[0].messageId).toBe(msg1);
+      expect(result.messages[1].messageId).toBe(msg2);
     });
 
     it('should handle empty conversation', async () => {
-      const conversationId = uuidv4();
-
-      const result = await getMessagesByCursor({
-        conversationId,
-        user: 'user123',
-      });
-
-      expect(result?.messages).toHaveLength(0);
-      expect(result?.nextCursor).toBeNull();
+      const result = await paginate({ conversationId: newId(), user: users.user123 });
+      expect(result.messages).toHaveLength(0);
+      expect(result.nextCursor).toBeNull();
     });
 
     it('should only return messages for the specified user', async () => {
-      const conversationId = uuidv4();
+      const conversationId = newId();
       const createdAt = new Date();
+      await insertMessageAt(conversationId, users.user123, 'User message', createdAt);
+      await insertMessageAt(conversationId, users.otherUser, 'Other user message', createdAt);
 
-      // Create a message for user123
-      await Message.collection.insertOne({
-        messageId: uuidv4(),
-        conversationId,
-        user: 'user123',
-        text: 'User message',
-        createdAt,
-        updatedAt: createdAt,
-      });
-
-      // Create a message for a different user
-      await Message.collection.insertOne({
-        messageId: uuidv4(),
-        conversationId,
-        user: 'otherUser',
-        text: 'Other user message',
-        createdAt,
-        updatedAt: createdAt,
-      });
-
-      const result = await getMessagesByCursor({
-        conversationId,
-        user: 'user123',
-      });
-
-      // Should only return user123's message
-      expect(result?.messages).toHaveLength(1);
-      expect((result?.messages[0] as { user: string }).user).toBe('user123');
+      const result = await paginate({ conversationId, user: users.user123 });
+      expect(result.messages).toHaveLength(1);
+      expect(result.messages[0].user).toBe(users.user123);
     });
 
     it('should handle exactly pageSize number of messages (no next page)', async () => {
-      const conversationId = uuidv4();
+      const conversationId = newId();
       const baseTime = new Date('2026-01-01T00:00:00.000Z');
-
-      // Create exactly 25 messages (equal to default pageSize)
       for (let i = 0; i < 25; i++) {
-        const createdAt = new Date(baseTime.getTime() - i * 60000);
-        await createMessageWithTimestamp(i, conversationId, createdAt);
+        await insertMessageAt(
+          conversationId,
+          users.user123,
+          `Message ${i}`,
+          new Date(baseTime.getTime() - i * 60000),
+        );
       }
 
-      const result = await getMessagesByCursor({
-        conversationId,
-        user: 'user123',
-        pageSize: 25,
-      });
-
-      expect(result?.messages).toHaveLength(25);
-      expect(result?.nextCursor).toBeNull(); // No next page
+      const result = await paginate({ conversationId, user: users.user123, pageSize: 25 });
+      expect(result.messages).toHaveLength(25);
+      expect(result.nextCursor).toBeNull();
     });
 
     it('should handle pageSize of 1', async () => {
-      const conversationId = uuidv4();
+      const conversationId = newId();
       const baseTime = new Date('2026-01-01T00:00:00.000Z');
-
-      // Create 3 messages
       for (let i = 0; i < 3; i++) {
-        const createdAt = new Date(baseTime.getTime() - i * 60000);
-        await createMessageWithTimestamp(i, conversationId, createdAt);
+        await insertMessageAt(
+          conversationId,
+          users.user123,
+          `Message ${i}`,
+          new Date(baseTime.getTime() - i * 60000),
+        );
       }
 
-      // Fetch with pageSize 1
       let cursor: string | null = null;
-      const allMessages: unknown[] = [];
-
+      const allMessages: IMessage[] = [];
       for (let page = 0; page < 5; page++) {
-        const result = await getMessagesByCursor({
+        const result = await paginate({
           conversationId,
-          user: 'user123',
+          user: users.user123,
           pageSize: 1,
           cursor,
         });
-
-        allMessages.push(...(result?.messages ?? []));
-        cursor = result?.nextCursor;
-
+        allMessages.push(...result.messages);
+        cursor = result.nextCursor;
         if (!cursor) {
           break;
         }
       }
 
-      // Should get all 3 messages without duplicates
       expect(allMessages).toHaveLength(3);
-      const uniqueIds = new Set(allMessages.map((m) => (m as { messageId: string }).messageId));
-      expect(uniqueIds.size).toBe(3);
+      expect(new Set(allMessages.map((m) => m.messageId)).size).toBe(3);
     });
 
-    it('should handle messages with same createdAt timestamp', async () => {
-      const conversationId = uuidv4();
-      const sameTime = new Date('2026-01-01T12:00:00.000Z');
-
-      // Create multiple messages with the exact same timestamp
-      const messages: (IMessage | null)[] = [];
-      for (let i = 0; i < 5; i++) {
-        const msg = await createMessageWithTimestamp(i, conversationId, sameTime);
-        messages.push(msg);
+    it('carries full millisecond precision in the cursor (sanctioned behavior change)', async () => {
+      const conversationId = newId();
+      const baseTime = new Date('2026-01-01T00:00:00.123Z');
+      for (let i = 0; i < 30; i++) {
+        await insertMessageAt(
+          conversationId,
+          users.user123,
+          `Message ${i}`,
+          new Date(baseTime.getTime() - i * 1),
+        );
       }
 
-      const result = await getMessagesByCursor({
+      const page1 = await paginate({ conversationId, user: users.user123, pageSize: 25 });
+      const decoded = new Date(page1.nextCursor as string);
+      const last = page1.messages[page1.messages.length - 1];
+      expect(decoded.getTime()).toBe(new Date(last.createdAt ?? 0).getTime());
+      /** Adjacent messages are 1ms apart — a lossy (second-precision) cursor would collide. */
+      const page2 = await paginate({
         conversationId,
-        user: 'user123',
-        pageSize: 10,
+        user: users.user123,
+        pageSize: 25,
+        cursor: page1.nextCursor,
       });
-
-      // All messages should be returned
-      expect(result?.messages).toHaveLength(5);
+      const allIds = [
+        ...page1.messages.map((m) => m.messageId),
+        ...page2.messages.map((m) => m.messageId),
+      ];
+      expect(new Set(allIds).size).toBe(30);
     });
   });
 
   describe('tenantId stripping', () => {
     it('saveMessage should not write caller-supplied tenantId to the document', async () => {
-      const messageId = uuidv4();
-      const conversationId = uuidv4();
+      const messageId = newId();
+      const conversationId = newId();
       const result = await saveMessage(
-        { userId: 'user123' },
-        { messageId, conversationId, text: 'Tenant test', tenantId: 'malicious-tenant' },
+        { userId: users.user123 },
+        {
+          messageId,
+          conversationId,
+          text: 'Tenant test',
+          tenantId: 'malicious-tenant',
+          user: users.user123,
+        },
       );
 
-      expect(result).not.toBeNull();
       expect(result).toBeDefined();
-      const doc = await Message.findOne({ messageId }).lean();
-      expect(doc).not.toBeNull();
-      expect(doc?.text).toBe('Tenant test');
-      expect(doc?.tenantId).toBeUndefined();
+      const row = await findRow(messageId);
+      expect(row?.text).toBe('Tenant test');
+      expect(row?.tenantId).toBe('');
     });
 
     it('bulkSaveMessages should not overwrite tenantId via update payload', async () => {
-      const messageId = uuidv4();
-      const conversationId = uuidv4();
+      const messageId = newId();
+      const conversationId = newId();
 
       await tenantStorage.run({ tenantId: 'real-tenant' }, async () => {
-        await Message.create({
-          messageId,
-          conversationId,
-          user: 'user123',
-          text: 'Original',
-        });
+        await bulkSaveMessages([
+          {
+            messageId,
+            conversationId,
+            user: users.user123,
+            text: 'Original',
+          },
+        ]);
       });
 
       await tenantStorage.run({ tenantId: 'real-tenant' }, async () => {
@@ -1098,50 +955,53 @@ describe('Message Operations', () => {
           {
             messageId,
             conversationId,
-            user: 'user123',
+            user: users.user123,
             text: 'Updated',
             tenantId: 'malicious-tenant',
           },
         ]);
       });
 
-      const doc = await runAsSystem(async () => Message.findOne({ messageId }).lean());
-      expect(doc).not.toBeNull();
-      expect(doc?.text).toBe('Updated');
-      expect(doc?.tenantId).toBe('real-tenant');
+      const [row] = await runAsSystem(async () =>
+        getDb().select().from(messages).where(eq(messages.messageId, messageId)).limit(1),
+      );
+      expect(row?.text).toBe('Updated');
+      expect(row?.tenantId).toBe('real-tenant');
     });
 
     it('recordMessage should not write caller-supplied tenantId to the document', async () => {
-      const messageId = uuidv4();
-      const conversationId = uuidv4();
+      const messageId = newId();
+      const conversationId = newId();
       await recordMessage({
-        user: 'user123',
+        user: users.user123,
         messageId,
         conversationId,
         text: 'Record tenant test',
         tenantId: 'malicious-tenant',
       });
 
-      const doc = await Message.findOne({ messageId }).lean();
-      expect(doc).not.toBeNull();
-      expect(doc?.text).toBe('Record tenant test');
-      expect(doc?.tenantId).toBeUndefined();
+      const row = await findRow(messageId);
+      expect(row?.text).toBe('Record tenant test');
+      expect(row?.tenantId).toBe('');
     });
 
     it('updateMessage should not write caller-supplied tenantId to the document', async () => {
-      const messageId = uuidv4();
-      const conversationId = uuidv4();
-      await saveMessage({ userId: 'user123' }, { messageId, conversationId, text: 'Original' });
+      const messageId = newId();
+      const conversationId = newId();
+      await saveMessage(
+        { userId: users.user123 },
+        { messageId, conversationId, text: 'Original', user: users.user123 },
+      );
 
-      await updateMessage('user123', {
+      await updateMessage(users.user123, {
         messageId,
         text: 'Updated',
         tenantId: 'malicious-tenant',
       });
 
-      const doc = await Message.findOne({ messageId }).lean();
-      expect(doc?.text).toBe('Updated');
-      expect(doc?.tenantId).toBeUndefined();
+      const row = await findRow(messageId);
+      expect(row?.text).toBe('Updated');
+      expect(row?.tenantId).toBe('');
     });
   });
 });

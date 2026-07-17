@@ -1,12 +1,12 @@
-import { Types } from 'mongoose';
 import {
   ResourceType,
   PrincipalType,
   PermissionBits,
   AccessRoleIds,
 } from 'librechat-data-provider';
-import { SYSTEM_TENANT_ID, getTenantId, permissionBitSupersets } from '@librechat/data-schemas';
-import type { PipelineStage, AnyBulkWriteOperation } from 'mongoose';
+import { SYSTEM_TENANT_ID, getTenantId } from '@librechat/data-schemas';
+
+import type { AnyBulkWriteOperation, Types } from 'mongoose';
 
 export interface Principal {
   type: string;
@@ -20,101 +20,95 @@ export interface Principal {
   isImplicit?: boolean;
 }
 
+/** Joined user record returned alongside a resource-owner principal. */
+export interface ResourceOwnerUserInfo {
+  _id: string;
+  name?: string;
+  username?: string;
+  email?: string;
+  avatar?: string;
+  idOnTheSource?: string;
+  tenantId?: string;
+}
+
+/** A USER principal owning (holding the queried bit on) a resource, with its joined user info. */
+export interface ResourceOwner {
+  principalId: string;
+  userInfo?: ResourceOwnerUserInfo;
+}
+
 export interface EnricherDependencies {
-  aggregateAclEntries: (pipeline: PipelineStage[]) => Promise<Record<string, unknown>[]>;
+  findResourceOwnersWithUser: (
+    resourceType: string,
+    resourceId: string | Types.ObjectId,
+    requiredPermBit: number,
+  ) => Promise<ResourceOwner[]>;
   bulkWriteAclEntries: (
     ops: AnyBulkWriteOperation[],
     options?: Record<string, unknown>,
   ) => Promise<unknown>;
   findRoleByIdentifier: (
     accessRoleId: string,
-  ) => Promise<{ _id: Types.ObjectId; permBits: number } | null>;
+  ) => Promise<{ _id: Types.ObjectId | string; permBits: number } | null>;
   logger: { error: (msg: string, ...args: unknown[]) => void };
 }
 
 export interface EnrichResult {
   principals: Principal[];
-  entriesToBackfill: Types.ObjectId[];
+  entriesToBackfill: string[];
 }
 
-function matchesCurrentTenant(principal: Record<string, unknown>, tenantId?: string): boolean {
+function matchesCurrentTenant(principal: { tenantId?: string }, tenantId?: string): boolean {
   if (!tenantId || tenantId === SYSTEM_TENANT_ID) {
     return true;
   }
   return principal.tenantId === tenantId;
 }
 
-/** Enriches REMOTE_AGENT principals with implicit AGENT owners */
+/** Enriches REMOTE_AGENT principals with implicit AGENT owners (SHARE-bit holders). */
 export async function enrichRemoteAgentPrincipals(
   deps: EnricherDependencies,
   resourceId: string | Types.ObjectId,
   principals: Principal[],
 ): Promise<EnrichResult> {
-  const resourceObjectId =
-    typeof resourceId === 'string' && /^[a-f\d]{24}$/i.test(resourceId)
-      ? Types.ObjectId.createFromHexString(resourceId)
-      : resourceId;
   const tenantId = getTenantId();
 
   /**
-   * Filter `permBits` with `$in: permissionBitSupersets(SHARE)` instead of
-   * `$bitsAllSet` for Cosmos DB for MongoDB compatibility. `$in` is indexable
-   * and, for the current 4-bit permission set, expands to at most 8 values.
+   * The SHARE-bit filter and user join live in the DAL method (Cosmos-incompatible bitwise
+   * operators were removed; the SQL port expands SHARE into an `IN` list, apiKeys/permissions).
    */
-  const agentOwnerEntries = await deps.aggregateAclEntries([
-    {
-      $match: {
-        resourceType: ResourceType.AGENT,
-        resourceId: resourceObjectId,
-        principalType: PrincipalType.USER,
-        permBits: { $in: permissionBitSupersets(PermissionBits.SHARE) },
-      },
-    },
-    {
-      $lookup: {
-        from: 'users',
-        localField: 'principalId',
-        foreignField: '_id',
-        as: 'userInfo',
-      },
-    },
-    {
-      $project: {
-        principalId: 1,
-        userInfo: { $arrayElemAt: ['$userInfo', 0] },
-      },
-    },
-  ]);
+  const agentOwnerEntries = await deps.findResourceOwnersWithUser(
+    ResourceType.AGENT,
+    resourceId,
+    PermissionBits.SHARE,
+  );
 
   const enrichedPrincipals = [...principals];
-  const entriesToBackfill: Types.ObjectId[] = [];
+  const entriesToBackfill: string[] = [];
 
   for (const entry of agentOwnerEntries) {
-    if (!entry.userInfo) {
+    const userInfo = entry.userInfo;
+    if (!userInfo) {
       continue;
     }
-
-    const userInfo = entry.userInfo as Record<string, unknown>;
     if (!matchesCurrentTenant(userInfo, tenantId)) {
       continue;
     }
 
-    const principalId = entry.principalId as Types.ObjectId;
-
+    const principalId = entry.principalId;
     const alreadyIncluded = enrichedPrincipals.some(
-      (p) => p.type === PrincipalType.USER && p.id === principalId.toString(),
+      (p) => p.type === PrincipalType.USER && p.id === principalId,
     );
 
     if (!alreadyIncluded) {
       enrichedPrincipals.unshift({
         type: PrincipalType.USER,
-        id: (userInfo._id as Types.ObjectId).toString(),
+        id: userInfo._id,
         name: (userInfo.name || userInfo.username) as string,
-        email: userInfo.email as string,
-        avatar: userInfo.avatar as string,
+        email: userInfo.email,
+        avatar: userInfo.avatar,
         source: 'local',
-        idOnTheSource:
-          (userInfo.idOnTheSource as string) || (userInfo._id as Types.ObjectId).toString(),
+        idOnTheSource: userInfo.idOnTheSource || userInfo._id,
         accessRoleId: AccessRoleIds.REMOTE_AGENT_OWNER,
         isImplicit: true,
       });
@@ -130,18 +124,13 @@ export async function enrichRemoteAgentPrincipals(
 export function backfillRemoteAgentPermissions(
   deps: EnricherDependencies,
   resourceId: string | Types.ObjectId,
-  entriesToBackfill: Types.ObjectId[],
+  entriesToBackfill: string[],
 ): void {
   if (entriesToBackfill.length === 0) {
     return;
   }
 
   const { logger } = deps;
-
-  const resourceObjectId =
-    typeof resourceId === 'string' && /^[a-f\d]{24}$/i.test(resourceId)
-      ? Types.ObjectId.createFromHexString(resourceId)
-      : resourceId;
 
   deps
     .findRoleByIdentifier(AccessRoleIds.REMOTE_AGENT_OWNER)
@@ -157,7 +146,7 @@ export function backfillRemoteAgentPermissions(
             principalType: PrincipalType.USER,
             principalId,
             resourceType: ResourceType.REMOTE_AGENT,
-            resourceId: resourceObjectId,
+            resourceId,
           },
           update: {
             $setOnInsert: {
@@ -165,7 +154,7 @@ export function backfillRemoteAgentPermissions(
               principalId,
               principalModel: 'User',
               resourceType: ResourceType.REMOTE_AGENT,
-              resourceId: resourceObjectId,
+              resourceId,
               permBits: role.permBits,
               roleId: role._id,
               grantedBy: principalId,
@@ -176,7 +165,7 @@ export function backfillRemoteAgentPermissions(
         },
       }));
 
-      return deps.bulkWriteAclEntries(bulkOps, { ordered: false });
+      return deps.bulkWriteAclEntries(bulkOps as AnyBulkWriteOperation[], { ordered: false });
     })
     .catch((err: unknown) => {
       logger.error('[backfillRemoteAgentPermissions] Failed to backfill:', err);

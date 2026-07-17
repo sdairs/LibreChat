@@ -1,6 +1,6 @@
-import { Types } from 'mongoose';
+import type { Types } from 'mongoose';
 import { PrincipalType } from 'librechat-data-provider';
-import { logger, isValidObjectIdString } from '@librechat/data-schemas';
+import { logger, isUuidString } from '@librechat/data-schemas';
 import type {
   IGroup,
   IUser,
@@ -139,7 +139,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
   async function getGroupHandler(req: ServerRequest, res: Response) {
     try {
       const { id } = req.params as GroupIdParams;
-      if (!isValidObjectIdString(id)) {
+      if (!isUuidString(id)) {
         return res.status(400).json({ error: 'Invalid group ID format' });
       }
       const group = await findGroupById(id);
@@ -195,7 +195,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
           .json({ error: `memberIds must not exceed ${MAX_CREATE_MEMBER_IDS} entries` });
       }
       let memberIds = rawIds;
-      const objectIds = rawIds.filter(isValidObjectIdString);
+      const objectIds = rawIds.filter(isUuidString);
       if (objectIds.length > 0) {
         const users = await findUsers({ _id: { $in: objectIds } }, 'idOnTheSource');
         const idMap = new Map<string, string>();
@@ -205,10 +205,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
         }
         const unmapped = objectIds.filter((oid) => !idMap.has(oid));
         if (unmapped.length > 0) {
-          logger.warn(
-            '[adminGroups] createGroup: memberIds contain unknown user ObjectIds:',
-            unmapped,
-          );
+          logger.warn('[adminGroups] createGroup: memberIds contain unknown user ids:', unmapped);
         }
         memberIds = rawIds.map((id) => idMap.get(id) || id);
       }
@@ -235,7 +232,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
   async function updateGroupHandler(req: ServerRequest, res: Response) {
     try {
       const { id } = req.params as GroupIdParams;
-      if (!isValidObjectIdString(id)) {
+      if (!isUuidString(id)) {
         return res.status(400).json({ error: 'Invalid group ID format' });
       }
       const body = req.body as UpdateGroupRequest;
@@ -302,23 +299,18 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
   async function deleteGroupHandler(req: ServerRequest, res: Response) {
     try {
       const { id } = req.params as GroupIdParams;
-      if (!isValidObjectIdString(id)) {
+      if (!isUuidString(id)) {
         return res.status(400).json({ error: 'Invalid group ID format' });
       }
       const deleted = await deleteGroup(id);
       if (!deleted) {
         return res.status(404).json({ error: 'Group not found' });
       }
-      /**
-       * deleteAclEntries is a raw deleteMany wrapper with no type casting.
-       * grantPermission stores group principalId as ObjectId, so we must
-       * cast here. deleteConfig normalizes internally.
-       */
       const cleanupResults = await Promise.allSettled([
         deleteConfig(PrincipalType.GROUP, id),
         deleteAclEntries({
           principalType: PrincipalType.GROUP,
-          principalId: new Types.ObjectId(id),
+          principalId: id,
         }),
       ]);
       for (const result of cleanupResults) {
@@ -336,7 +328,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
   async function getGroupMembersHandler(req: ServerRequest, res: Response) {
     try {
       const { id } = req.params as GroupIdParams;
-      if (!isValidObjectIdString(id)) {
+      if (!isUuidString(id)) {
         return res.status(400).json({ error: 'Invalid group ID format' });
       }
       const group = await findGroupById(id, { memberIds: 1 });
@@ -359,7 +351,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
 
       const memberIds = allMemberIds.slice(offset, offset + limit);
 
-      const validObjectIds = memberIds.filter(isValidObjectIdString);
+      const validObjectIds = memberIds.filter(isUuidString);
       const conditions: FilterQuery<IUser>[] = [{ idOnTheSource: { $in: memberIds } }];
       if (validObjectIds.length > 0) {
         conditions.push({ _id: { $in: validObjectIds } });
@@ -403,17 +395,17 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
   async function addGroupMemberHandler(req: ServerRequest, res: Response) {
     try {
       const { id } = req.params as GroupIdParams;
-      if (!isValidObjectIdString(id)) {
+      if (!isUuidString(id)) {
         return res.status(400).json({ error: 'Invalid group ID format' });
       }
       const { userId } = req.body as { userId: string };
       if (!userId || typeof userId !== 'string') {
         return res.status(400).json({ error: 'userId is required' });
       }
-      if (!isValidObjectIdString(userId)) {
+      if (!isUuidString(userId)) {
         return res
           .status(400)
-          .json({ error: 'Only native user ObjectIds can be added via this endpoint' });
+          .json({ error: 'Only native user ids can be added via this endpoint' });
       }
 
       const { group } = await addUserToGroup(userId, id);
@@ -453,11 +445,11 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
   async function removeGroupMemberHandler(req: ServerRequest, res: Response) {
     try {
       const { id, userId } = req.params as GroupMemberParams;
-      if (!isValidObjectIdString(id)) {
+      if (!isUuidString(id)) {
         return res.status(400).json({ error: 'Invalid group ID format' });
       }
 
-      const group = isValidObjectIdString(userId)
+      const group = isUuidString(userId)
         ? await removeObjectIdMember(id, userId)
         : await removeMemberById(id, userId);
 

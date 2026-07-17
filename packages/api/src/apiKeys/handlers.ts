@@ -49,6 +49,9 @@ interface AuthenticatedRequest extends Request {
   };
 }
 
+const paramString = (value: string | string[] | undefined): string =>
+  Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
+
 export function createApiKeyHandlers(deps: ApiKeyHandlerDependencies): {
   createApiKey: (req: AuthenticatedRequest, res: Response) => Promise<Response | undefined>;
   listApiKeys: (req: AuthenticatedRequest, res: Response) => Promise<void>;
@@ -103,7 +106,7 @@ export function createApiKeyHandlers(deps: ApiKeyHandlerDependencies): {
     res: Response,
   ): Promise<Response | undefined> {
     try {
-      const key = await deps.getAgentApiKeyById(req.params.id, req.user?.id || '');
+      const key = await deps.getAgentApiKeyById(paramString(req.params.id), req.user?.id || '');
 
       if (!key) {
         return res.status(404).json({ error: 'API key not found' });
@@ -121,7 +124,7 @@ export function createApiKeyHandlers(deps: ApiKeyHandlerDependencies): {
     res: Response,
   ): Promise<Response | undefined> {
     try {
-      const deleted = await deps.deleteAgentApiKey(req.params.id, req.user?.id || '');
+      const deleted = await deps.deleteAgentApiKey(paramString(req.params.id), req.user?.id || '');
 
       if (!deleted) {
         return res.status(404).json({ error: 'API key not found' });

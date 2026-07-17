@@ -1,33 +1,37 @@
-import mongoose, { Types } from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import mongoose from 'mongoose';
 import { PrincipalType, PrincipalModel } from 'librechat-data-provider';
-import type { IConfig } from '~/types';
-import { createConfigMethods } from './config';
-import configSchema from '~/schema/config';
 
-let mongoServer: MongoMemoryServer;
+import type { TestDb } from '~/testing';
+
+import { createTestDb, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
+import { createConfigMethods } from './config';
+import { configs } from '~/db/schema';
+
+let t: TestDb;
 let methods: ReturnType<typeof createConfigMethods>;
 
+/** Total number of `configs` rows currently visible. */
+async function configCount(): Promise<number> {
+  return (await t.db.select().from(configs)).length;
+}
+
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  if (!mongoose.models.Config) {
-    mongoose.model<IConfig>('Config', configSchema);
-  }
-  await mongoose.models.Config.init();
+  t = await createTestDb();
+  setDbForTests(t.app);
   methods = createConfigMethods(mongoose);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.models.Config.deleteMany({});
+  await truncateAllTables(t);
 });
 
-describe('upsertConfig tombstone preservation', () => {
+describe('upsertConfig', () => {
   it('creates a new config document', async () => {
     const result = await methods.upsertConfig(
       PrincipalType.ROLE,
@@ -53,7 +57,6 @@ describe('upsertConfig tombstone preservation', () => {
       { interface: { modelSelect: false } },
       10,
     );
-
     await methods.upsertConfig(
       PrincipalType.ROLE,
       'admin',
@@ -62,8 +65,7 @@ describe('upsertConfig tombstone preservation', () => {
       10,
     );
 
-    const count = await mongoose.models.Config.countDocuments({});
-    expect(count).toBe(1);
+    expect(await configCount()).toBe(1);
   });
 
   it('increments configVersion on each upsert', async () => {
@@ -74,7 +76,6 @@ describe('upsertConfig tombstone preservation', () => {
       { interface: { modelSelect: true } },
       10,
     );
-
     const second = await methods.upsertConfig(
       PrincipalType.ROLE,
       'admin',
@@ -87,13 +88,39 @@ describe('upsertConfig tombstone preservation', () => {
     expect(second!.configVersion).toBe(2);
   });
 
-  it('normalizes ObjectId principalId to string', async () => {
-    const oid = new Types.ObjectId();
-    await methods.upsertConfig(PrincipalType.USER, oid, PrincipalModel.USER, { cache: true }, 100);
+  it('stores the string principalId round-trip', async () => {
+    const principalId = newId();
+    await methods.upsertConfig(
+      PrincipalType.USER,
+      principalId,
+      PrincipalModel.USER,
+      { cache: true },
+      100,
+    );
 
-    const found = await methods.findConfigByPrincipal(PrincipalType.USER, oid.toString());
+    const found = await methods.findConfigByPrincipal(PrincipalType.USER, principalId);
     expect(found).toBeTruthy();
-    expect(found!.principalId).toBe(oid.toString());
+    expect(found!.principalId).toBe(principalId);
+  });
+
+  it('preserves tombstones when replacing overrides', async () => {
+    await methods.tombstoneConfigField(
+      PrincipalType.ROLE,
+      'admin',
+      PrincipalModel.ROLE,
+      'mcpServers.github',
+      10,
+    );
+
+    const result = await methods.upsertConfig(
+      PrincipalType.ROLE,
+      'admin',
+      PrincipalModel.ROLE,
+      { interface: { modelSelect: false } },
+      10,
+    );
+
+    expect(result!.tombstones).toContain('mcpServers.github');
   });
 });
 
@@ -130,6 +157,23 @@ describe('findConfigByPrincipal', () => {
     const result = await methods.findConfigByPrincipal(PrincipalType.ROLE, 'admin');
     expect(result).toBeNull();
   });
+
+  it('finds inactive configs when includeInactive is set', async () => {
+    await methods.upsertConfig(
+      PrincipalType.ROLE,
+      'admin',
+      PrincipalModel.ROLE,
+      { cache: true },
+      10,
+    );
+    await methods.toggleConfigActive(PrincipalType.ROLE, 'admin', false);
+
+    const result = await methods.findConfigByPrincipal(PrincipalType.ROLE, 'admin', {
+      includeInactive: true,
+    });
+    expect(result).toBeTruthy();
+    expect(result!.isActive).toBe(false);
+  });
 });
 
 describe('listAllConfigs', () => {
@@ -161,8 +205,8 @@ describe('listAllConfigs', () => {
     await methods.upsertConfig(PrincipalType.ROLE, 'low', PrincipalModel.ROLE, {}, 0);
     await methods.upsertConfig(PrincipalType.ROLE, 'mid', PrincipalModel.ROLE, {}, 50);
 
-    const configs = await methods.listAllConfigs();
-    expect(configs.map((c) => c.principalId)).toEqual(['low', 'mid', 'high']);
+    const rows = await methods.listAllConfigs();
+    expect(rows.map((c) => c.principalId)).toEqual(['low', 'mid', 'high']);
   });
 });
 
@@ -176,9 +220,9 @@ describe('getApplicableConfigs', () => {
       0,
     );
 
-    const configs = await methods.getApplicableConfigs([]);
-    expect(configs).toHaveLength(1);
-    expect(configs[0].principalId).toBe('__base__');
+    const rows = await methods.getApplicableConfigs([]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].principalId).toBe('__base__');
   });
 
   it('returns base + matching principals', async () => {
@@ -204,39 +248,39 @@ describe('getApplicableConfigs', () => {
       10,
     );
 
-    const configs = await methods.getApplicableConfigs([
+    const rows = await methods.getApplicableConfigs([
       { principalType: PrincipalType.ROLE, principalId: 'admin' },
     ]);
 
-    expect(configs).toHaveLength(2);
-    expect(configs.map((c) => c.principalId).sort()).toEqual(['__base__', 'admin']);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((c) => c.principalId).sort()).toEqual(['__base__', 'admin']);
   });
 
   it('returns sorted by priority', async () => {
     await methods.upsertConfig(PrincipalType.ROLE, '__base__', PrincipalModel.ROLE, {}, 0);
     await methods.upsertConfig(PrincipalType.ROLE, 'admin', PrincipalModel.ROLE, {}, 10);
 
-    const configs = await methods.getApplicableConfigs([
+    const rows = await methods.getApplicableConfigs([
       { principalType: PrincipalType.ROLE, principalId: 'admin' },
     ]);
 
-    expect(configs[0].principalId).toBe('__base__');
-    expect(configs[1].principalId).toBe('admin');
+    expect(rows[0].principalId).toBe('__base__');
+    expect(rows[1].principalId).toBe('admin');
   });
 
   it('skips principals with undefined principalId', async () => {
     await methods.upsertConfig(PrincipalType.ROLE, '__base__', PrincipalModel.ROLE, {}, 0);
 
-    const configs = await methods.getApplicableConfigs([
+    const rows = await methods.getApplicableConfigs([
       { principalType: PrincipalType.GROUP, principalId: undefined },
     ]);
 
-    expect(configs).toHaveLength(1);
+    expect(rows).toHaveLength(1);
   });
 });
 
 describe('patchConfigFields', () => {
-  it('atomically sets specific fields via $set', async () => {
+  it('atomically sets specific fields', async () => {
     await methods.upsertConfig(
       PrincipalType.ROLE,
       'admin',
@@ -270,6 +314,8 @@ describe('patchConfigFields', () => {
 
     expect(result).toBeTruthy();
     expect(result!.principalId).toBe('newrole');
+    const overrides = result!.overrides as Record<string, unknown>;
+    expect((overrides.interface as Record<string, unknown>).modelSelect).toBe(false);
   });
 
   it('clears tombstones for patched paths and their ancestors', async () => {
@@ -321,14 +367,8 @@ describe('tombstoneConfigField', () => {
       PrincipalModel.ROLE,
       {
         mcpServers: {
-          github: {
-            type: 'streamable-http',
-            url: 'https://github.example.com',
-          },
-          slack: {
-            type: 'streamable-http',
-            url: 'https://slack.example.com',
-          },
+          github: { type: 'streamable-http', url: 'https://github.example.com' },
+          slack: { type: 'streamable-http', url: 'https://slack.example.com' },
         },
       },
       10,
@@ -365,6 +405,25 @@ describe('tombstoneConfigField', () => {
     expect(result!.tombstones).toContain('mcpServers.github');
   });
 
+  it('does not duplicate a tombstone re-added for the same path', async () => {
+    await methods.tombstoneConfigField(
+      PrincipalType.ROLE,
+      'admin',
+      PrincipalModel.ROLE,
+      'mcpServers.github',
+      10,
+    );
+    const result = await methods.tombstoneConfigField(
+      PrincipalType.ROLE,
+      'admin',
+      PrincipalModel.ROLE,
+      'mcpServers.github',
+      10,
+    );
+
+    expect(result!.tombstones).toEqual(['mcpServers.github']);
+  });
+
   it('preserves inactive configs when adding a tombstone', async () => {
     await methods.upsertConfig(PrincipalType.ROLE, 'admin', PrincipalModel.ROLE, {}, 10);
     await methods.toggleConfigActive(PrincipalType.ROLE, 'admin', false);
@@ -382,30 +441,8 @@ describe('tombstoneConfigField', () => {
   });
 });
 
-describe('upsertConfig', () => {
-  it('preserves tombstones when replacing overrides', async () => {
-    await methods.tombstoneConfigField(
-      PrincipalType.ROLE,
-      'admin',
-      PrincipalModel.ROLE,
-      'mcpServers.github',
-      10,
-    );
-
-    const result = await methods.upsertConfig(
-      PrincipalType.ROLE,
-      'admin',
-      PrincipalModel.ROLE,
-      { interface: { modelSelect: false } },
-      10,
-    );
-
-    expect(result!.tombstones).toContain('mcpServers.github');
-  });
-});
-
 describe('unsetConfigField', () => {
-  it('removes a field from overrides via $unset', async () => {
+  it('removes a field from overrides', async () => {
     await methods.upsertConfig(
       PrincipalType.ROLE,
       'admin',
@@ -425,7 +462,7 @@ describe('unsetConfigField', () => {
     expect(iface.parameters).toBe(false);
   });
 
-  it('returns null for non-existent config', async () => {
+  it('returns null for a non-existent config', async () => {
     const result = await methods.unsetConfigField(PrincipalType.ROLE, 'ghost', 'a.b');
     expect(result).toBeNull();
   });
@@ -455,7 +492,7 @@ describe('deleteConfig', () => {
     expect(found).toBeNull();
   });
 
-  it('returns null when deleting non-existent config', async () => {
+  it('returns null when deleting a non-existent config', async () => {
     const result = await methods.deleteConfig(PrincipalType.ROLE, 'ghost');
     expect(result).toBeNull();
   });
@@ -476,6 +513,11 @@ describe('toggleConfigActive', () => {
     const result = await methods.toggleConfigActive(PrincipalType.ROLE, 'admin', true);
     expect(result!.isActive).toBe(true);
   });
+
+  it('returns null for a non-existent config', async () => {
+    const result = await methods.toggleConfigActive(PrincipalType.ROLE, 'ghost', false);
+    expect(result).toBeNull();
+  });
 });
 
 describe('expectEmpty atomic guard', () => {
@@ -486,9 +528,7 @@ describe('expectEmpty atomic guard', () => {
       expectEmpty: true,
     });
     expect(result).toBeTruthy();
-
-    const remaining = await mongoose.models.Config.countDocuments({});
-    expect(remaining).toBe(0);
+    expect(await configCount()).toBe(0);
   });
 
   it('deleteConfig with expectEmpty returns null when overrides is non-empty (doc preserved)', async () => {
@@ -504,13 +544,11 @@ describe('expectEmpty atomic guard', () => {
       expectEmpty: true,
     });
     expect(result).toBeNull();
-
-    const remaining = await mongoose.models.Config.countDocuments({});
-    expect(remaining).toBe(1);
+    expect(await configCount()).toBe(1);
   });
 
   it('deleteConfig with expectEmpty returns null when tombstones is non-empty (doc preserved)', async () => {
-    await mongoose.models.Config.create({
+    await t.db.insert(configs).values({
       principalType: PrincipalType.ROLE,
       principalId: 'admin',
       principalModel: PrincipalModel.ROLE,
@@ -519,15 +557,14 @@ describe('expectEmpty atomic guard', () => {
       priority: 10,
       isActive: true,
       configVersion: 1,
+      tenantId: getInsertTenantId(),
     });
 
     const result = await methods.deleteConfig(PrincipalType.ROLE, 'admin', undefined, {
       expectEmpty: true,
     });
     expect(result).toBeNull();
-
-    const remaining = await mongoose.models.Config.countDocuments({});
-    expect(remaining).toBe(1);
+    expect(await configCount()).toBe(1);
   });
 
   it('toggleConfigActive with expectEmpty matches and toggles an empty doc', async () => {
@@ -540,7 +577,7 @@ describe('expectEmpty atomic guard', () => {
     expect(result!.isActive).toBe(false);
   });
 
-  it('toggleConfigActive with expectEmpty returns null on non-empty doc (isActive preserved)', async () => {
+  it('toggleConfigActive with expectEmpty returns null on a non-empty doc (isActive preserved)', async () => {
     await methods.upsertConfig(
       PrincipalType.ROLE,
       'admin',
@@ -621,7 +658,7 @@ describe('expectEmpty atomic guard', () => {
     expect(result!.configVersion).toBe(2);
   });
 
-  it('upsertConfig with expectEmpty returns null when existing doc has non-empty overrides', async () => {
+  it('upsertConfig with expectEmpty returns null when the existing doc has non-empty overrides', async () => {
     await methods.upsertConfig(
       PrincipalType.ROLE,
       'admin',

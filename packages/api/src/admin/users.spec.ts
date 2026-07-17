@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Types } from 'mongoose';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 import type { IUser, UserDeleteResult } from '@librechat/data-schemas';
@@ -11,9 +12,11 @@ jest.mock('@librechat/data-schemas', () => ({
   logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() },
 }));
 
-const validUserId = new Types.ObjectId().toString();
+const validUserId = randomUUID();
 
-function mockUser(overrides: Partial<IUser> = {}): IUser {
+function mockUser(
+  overrides: Partial<Omit<IUser, '_id'>> & { _id?: Types.ObjectId | string } = {},
+): IUser {
   return {
     _id: new Types.ObjectId(),
     name: 'Test User',
@@ -65,10 +68,7 @@ function createDeps(overrides: Partial<AdminUsersDeps> = {}): AdminUsersDeps {
 describe('createAdminUsersHandlers', () => {
   describe('listUsers', () => {
     it('returns paginated users with total count', async () => {
-      const users = [
-        mockUser({ _id: new Types.ObjectId(validUserId) }),
-        mockUser({ name: 'Other' }),
-      ];
+      const users = [mockUser({ _id: validUserId }), mockUser({ name: 'Other' })];
       const deps = createDeps({
         findUsers: jest.fn().mockResolvedValue(users),
         countUsers: jest.fn().mockResolvedValue(2),
@@ -355,12 +355,12 @@ describe('createAdminUsersHandlers', () => {
     });
 
     it('returns 403 when deleting own account', async () => {
-      const userId = new Types.ObjectId();
+      const userId = randomUUID();
       const deps = createDeps();
       const handlers = createAdminUsersHandlers(deps);
       const { req, res, status, json } = createReqRes({
-        params: { id: userId.toString() },
-        user: { _id: userId, role: 'admin' },
+        params: { id: userId },
+        user: { id: userId, role: 'admin' },
       });
 
       await handlers.deleteUser(req, res);
@@ -371,7 +371,7 @@ describe('createAdminUsersHandlers', () => {
     });
 
     it('returns 400 when deleting the last admin', async () => {
-      const targetId = new Types.ObjectId().toString();
+      const targetId = randomUUID();
       const deps = createDeps({
         findUsers: jest.fn().mockResolvedValue([mockUser({ role: SystemRoles.ADMIN })]),
         countUsers: jest.fn().mockResolvedValue(1),
@@ -388,7 +388,7 @@ describe('createAdminUsersHandlers', () => {
     });
 
     it('allows deleting an admin when other admins exist', async () => {
-      const targetId = new Types.ObjectId().toString();
+      const targetId = randomUUID();
       const deps = createDeps({
         findUsers: jest.fn().mockResolvedValue([mockUser({ role: SystemRoles.ADMIN })]),
         countUsers: jest.fn().mockResolvedValue(3),
@@ -403,7 +403,7 @@ describe('createAdminUsersHandlers', () => {
     });
 
     it('does not check admin count when target is a regular user', async () => {
-      const targetId = new Types.ObjectId().toString();
+      const targetId = randomUUID();
       const deps = createDeps({
         findUsers: jest.fn().mockResolvedValue([mockUser({ role: 'USER' })]),
       });
@@ -431,7 +431,7 @@ describe('createAdminUsersHandlers', () => {
       expect(deps.deleteConfig).toHaveBeenCalledWith(PrincipalType.USER, validUserId);
       expect(deps.deleteAclEntries).toHaveBeenCalledWith({
         principalType: PrincipalType.USER,
-        principalId: expect.any(Types.ObjectId),
+        principalId: validUserId,
       });
     });
 
@@ -466,7 +466,7 @@ describe('createAdminUsersHandlers', () => {
       expect(deps.deleteAclEntries).not.toHaveBeenCalled();
     });
 
-    it('returns 400 for invalid ObjectId', async () => {
+    it('returns 400 for an invalid user id', async () => {
       const deps = createDeps();
       const handlers = createAdminUsersHandlers(deps);
       const { req, res, status, json } = createReqRes({ params: { id: 'not-valid' } });

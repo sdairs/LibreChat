@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Types } from 'mongoose';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 import type { IRole, IUser } from '@librechat/data-schemas';
@@ -13,7 +14,7 @@ jest.mock('@librechat/data-schemas', () => ({
   logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() },
 }));
 
-const validUserId = new Types.ObjectId().toString();
+const validUserId = randomUUID();
 
 function mockRole(overrides: Partial<IRole> = {}): IRole {
   return {
@@ -24,9 +25,11 @@ function mockRole(overrides: Partial<IRole> = {}): IRole {
   } as IRole;
 }
 
-function mockUser(overrides: Partial<IUser> = {}): IUser {
+function mockUser(
+  overrides: Partial<Omit<IUser, '_id'>> & { _id?: Types.ObjectId | string } = {},
+): IUser {
   return {
-    _id: new Types.ObjectId(validUserId),
+    _id: validUserId,
     name: 'Test User',
     email: 'test@example.com',
     avatar: 'https://example.com/avatar.png',

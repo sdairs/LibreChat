@@ -1,84 +1,95 @@
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import type * as t from '~/types';
-import { createUserGroupMethods } from './userGroup';
-import groupSchema from '~/schema/group';
-import userSchema from '~/schema/user';
 
-/** Mocking logger */
+import type { TestDb } from '~/testing';
+
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
+import { createUserGroupMethods } from './userGroup';
+import { groups } from '~/db/schema';
+
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
   info: jest.fn(),
   debug: jest.fn(),
 }));
 
-let mongoServer: MongoMemoryServer;
-let Group: mongoose.Model<t.IGroup>;
-let User: mongoose.Model<t.IUser>;
+let t: TestDb;
 let methods: ReturnType<typeof createUserGroupMethods>;
 
+interface GroupSeed {
+  name?: string;
+  source?: 'local' | 'entra';
+  description?: string;
+  email?: string;
+  avatar?: string;
+  memberIds?: string[];
+  idOnTheSource?: string;
+}
+
+/** Inserts a real `groups` row and returns it (`.id` is the uuid primary key). */
+async function seedGroup(data: GroupSeed): Promise<typeof groups.$inferSelect> {
+  const [row] = await t.db
+    .insert(groups)
+    .values({
+      id: newId(),
+      name: data.name ?? '',
+      source: data.source ?? 'local',
+      memberIds: data.memberIds ?? [],
+      description: data.description,
+      email: data.email,
+      avatar: data.avatar,
+      idOnTheSource: data.idOnTheSource,
+      tenantId: getInsertTenantId(),
+    })
+    .returning();
+  return row;
+}
+
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-  await mongoose.connect(mongoUri);
-
-  /** Register models */
-  Group = mongoose.models.Group || mongoose.model<t.IGroup>('Group', groupSchema);
-  User = mongoose.models.User || mongoose.model<t.IUser>('User', userSchema);
-
-  /** Initialize methods */
+  t = await createTestDb();
+  setDbForTests(t.app);
   methods = createUserGroupMethods(mongoose);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(t);
 });
 
 describe('UserGroup Methods - Detailed Tests', () => {
   describe('findGroupById', () => {
-    test('should find group by ObjectId', async () => {
-      const group = await Group.create({
-        name: 'Test Group',
-        source: 'local',
-        memberIds: [],
-      });
+    test('should find group by uuid', async () => {
+      const group = await seedGroup({ name: 'Test Group', source: 'local', memberIds: [] });
 
-      const found = await methods.findGroupById(group._id as mongoose.Types.ObjectId);
+      const found = await methods.findGroupById(group.id);
 
       expect(found).toBeDefined();
-      expect(found?._id.toString()).toBe(group._id.toString());
+      expect(found?._id.toString()).toBe(group.id);
       expect(found?.name).toBe('Test Group');
     });
 
     test('should find group by string ID', async () => {
-      const group = await Group.create({
-        name: 'Test Group',
-        source: 'local',
-        memberIds: [],
-      });
+      const group = await seedGroup({ name: 'Test Group', source: 'local', memberIds: [] });
 
-      const found = await methods.findGroupById(group._id as mongoose.Types.ObjectId);
+      const found = await methods.findGroupById(group.id);
 
       expect(found).toBeDefined();
-      expect(found?._id.toString()).toBe(group._id.toString());
+      expect(found?._id.toString()).toBe(group.id);
     });
 
     test('should apply projection correctly', async () => {
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Test Group',
         source: 'local',
         description: 'Test Description',
         memberIds: ['user1', 'user2'],
       });
 
-      const found = await methods.findGroupById(group._id as mongoose.Types.ObjectId, {
-        name: 1,
-      });
+      const found = await methods.findGroupById(group.id, { name: 1 });
 
       expect(found).toBeDefined();
       expect(found?.name).toBe('Test Group');
@@ -87,8 +98,7 @@ describe('UserGroup Methods - Detailed Tests', () => {
     });
 
     test('should return null for non-existent group', async () => {
-      const fakeId = new mongoose.Types.ObjectId();
-      const found = await methods.findGroupById(fakeId as mongoose.Types.ObjectId);
+      const found = await methods.findGroupById(newId());
 
       expect(found).toBeNull();
     });
@@ -96,7 +106,7 @@ describe('UserGroup Methods - Detailed Tests', () => {
 
   describe('findGroupByExternalId', () => {
     test('should find group by external ID and source', async () => {
-      await Group.create({
+      await seedGroup({
         name: 'Entra Group',
         source: 'entra',
         idOnTheSource: 'entra-123',
@@ -111,7 +121,7 @@ describe('UserGroup Methods - Detailed Tests', () => {
     });
 
     test('should not find group with wrong source', async () => {
-      await Group.create({
+      await seedGroup({
         name: 'Entra Group',
         source: 'entra',
         idOnTheSource: 'entra-123',
@@ -126,138 +136,106 @@ describe('UserGroup Methods - Detailed Tests', () => {
     test('should handle multiple groups with same external ID but different sources', async () => {
       const id = 'shared-id';
 
-      await Group.create({
-        name: 'Entra Group',
-        source: 'entra',
-        idOnTheSource: id,
-        memberIds: [],
-      });
-
-      await Group.create({
-        name: 'Local Group',
-        source: 'local',
-        memberIds: [],
-      });
+      await seedGroup({ name: 'Entra Group', source: 'entra', idOnTheSource: id, memberIds: [] });
+      await seedGroup({ name: 'Local Group', source: 'local', memberIds: [] });
 
       const entraGroup = await methods.findGroupByExternalId(id, 'entra');
       const localGroup = await methods.findGroupByExternalId(id, 'local');
 
       expect(entraGroup?.name).toBe('Entra Group');
-      expect(localGroup).toBeNull(); // local groups don't use idOnTheSource by default
+      expect(localGroup).toBeNull();
     });
   });
 
   describe('findGroupsByNamePattern', () => {
     beforeEach(async () => {
-      await Group.create([
-        { name: 'Engineering Team', source: 'local', memberIds: [] },
-        { name: 'Engineering Managers', source: 'local', memberIds: [] },
-        { name: 'Marketing Team', source: 'local', memberIds: [] },
-        {
-          name: 'Remote Engineering',
-          source: 'entra',
-          idOnTheSource: 'entra-remote-eng',
-          memberIds: [],
-        },
-      ]);
+      await seedGroup({ name: 'Engineering Team', source: 'local', memberIds: [] });
+      await seedGroup({ name: 'Engineering Managers', source: 'local', memberIds: [] });
+      await seedGroup({ name: 'Marketing Team', source: 'local', memberIds: [] });
+      await seedGroup({
+        name: 'Remote Engineering',
+        source: 'entra',
+        idOnTheSource: 'entra-remote-eng',
+        memberIds: [],
+      });
     });
 
     test('should find groups by name pattern', async () => {
-      const groups = await methods.findGroupsByNamePattern('Engineering');
+      const results = await methods.findGroupsByNamePattern('Engineering');
 
-      expect(groups).toHaveLength(3);
-      expect(groups.every((g) => g.name.includes('Engineering'))).toBe(true);
+      expect(results).toHaveLength(3);
+      expect(results.every((g) => g.name.includes('Engineering'))).toBe(true);
     });
 
     test('should respect case insensitive search', async () => {
-      const groups = await methods.findGroupsByNamePattern('engineering');
+      const results = await methods.findGroupsByNamePattern('engineering');
 
-      expect(groups).toHaveLength(3);
+      expect(results).toHaveLength(3);
     });
 
     test('should filter by source when provided', async () => {
-      const groups = await methods.findGroupsByNamePattern('Engineering', 'local');
+      const results = await methods.findGroupsByNamePattern('Engineering', 'local');
 
-      expect(groups).toHaveLength(2);
-      expect(groups.every((g) => g.source === 'local')).toBe(true);
+      expect(results).toHaveLength(2);
+      expect(results.every((g) => g.source === 'local')).toBe(true);
     });
 
     test('should respect limit parameter', async () => {
-      const groups = await methods.findGroupsByNamePattern('Engineering', null, 2);
+      const results = await methods.findGroupsByNamePattern('Engineering', null, 2);
 
-      expect(groups).toHaveLength(2);
+      expect(results).toHaveLength(2);
     });
 
     test('should return empty array for no matches', async () => {
-      const groups = await methods.findGroupsByNamePattern('NonExistent');
+      const results = await methods.findGroupsByNamePattern('NonExistent');
 
-      expect(groups).toEqual([]);
+      expect(results).toEqual([]);
     });
   });
 
   describe('findGroupsByMemberId', () => {
-    let user1: mongoose.HydratedDocument<t.IUser>;
+    let user1Id: string;
 
     beforeEach(async () => {
-      user1 = await User.create({
+      user1Id = await seedUser(t.db, {
         name: 'User 1',
         email: 'user1@test.com',
         provider: 'local',
       });
     });
 
-    test('should find groups by member ObjectId', async () => {
-      await Group.create([
-        {
-          name: 'Group 1',
-          source: 'local',
-          memberIds: [(user1._id as mongoose.Types.ObjectId).toString(), 'other-user'],
-        },
-        {
-          name: 'Group 2',
-          source: 'local',
-          memberIds: [(user1._id as mongoose.Types.ObjectId).toString()],
-        },
-        {
-          name: 'Group 3',
-          source: 'local',
-          memberIds: ['other-user'],
-        },
-      ]);
+    test('should find groups by member id', async () => {
+      await seedGroup({ name: 'Group 1', source: 'local', memberIds: [user1Id, 'other-user'] });
+      await seedGroup({ name: 'Group 2', source: 'local', memberIds: [user1Id] });
+      await seedGroup({ name: 'Group 3', source: 'local', memberIds: ['other-user'] });
 
-      const groups = await methods.findGroupsByMemberId(user1._id as mongoose.Types.ObjectId);
+      const results = await methods.findGroupsByMemberId(user1Id);
 
-      expect(groups).toHaveLength(2);
-      expect(groups.map((g) => g.name).sort()).toEqual(['Group 1', 'Group 2']);
+      expect(results).toHaveLength(2);
+      expect(results.map((g) => g.name).sort()).toEqual(['Group 1', 'Group 2']);
     });
 
     test('should find groups by member string ID', async () => {
-      await Group.create([
-        {
-          name: 'Group 1',
-          source: 'local',
-          memberIds: [(user1._id as mongoose.Types.ObjectId).toString()],
-        },
-      ]);
+      await seedGroup({ name: 'Group 1', source: 'local', memberIds: [user1Id] });
 
-      const groups = await methods.findGroupsByMemberId(user1._id as mongoose.Types.ObjectId);
+      const results = await methods.findGroupsByMemberId(user1Id);
 
-      expect(groups).toHaveLength(1);
-      expect(groups[0].name).toBe('Group 1');
+      expect(results).toHaveLength(1);
+      expect(results[0].name).toBe('Group 1');
     });
 
     test('should return empty array for user with no groups', async () => {
-      const groups = await methods.findGroupsByMemberId(user1._id as mongoose.Types.ObjectId);
+      const results = await methods.findGroupsByMemberId(user1Id);
 
-      expect(groups).toEqual([]);
+      expect(results).toEqual([]);
     });
   });
 
   describe('createGroup', () => {
     test('should create a group with all fields', async () => {
-      const groupData: Partial<t.IGroup> = {
+      const groupData = {
         name: 'New Group',
-        source: 'local',
+        source: 'local' as const,
         description: 'A test group',
         email: 'group@test.com',
         avatar: 'avatar-url',
@@ -276,14 +254,12 @@ describe('UserGroup Methods - Detailed Tests', () => {
     });
 
     test('should create group with minimal data', async () => {
-      const group = await methods.createGroup({
-        name: 'Minimal Group',
-      });
+      const group = await methods.createGroup({ name: 'Minimal Group' });
 
       expect(group).toBeDefined();
       expect(group.name).toBe('Minimal Group');
-      expect(group.source).toBe('local'); // default
-      expect(group.memberIds).toEqual([]); // default
+      expect(group.source).toBe('local');
+      expect(group.memberIds).toEqual([]);
     });
   });
 
@@ -302,8 +278,7 @@ describe('UserGroup Methods - Detailed Tests', () => {
     });
 
     test('should update existing group', async () => {
-      // Create initial group
-      await Group.create({
+      await seedGroup({
         name: 'Original Name',
         source: 'entra',
         idOnTheSource: 'existing-id',
@@ -311,7 +286,6 @@ describe('UserGroup Methods - Detailed Tests', () => {
         memberIds: ['user1'],
       });
 
-      // Upsert with updates
       const updated = await methods.upsertGroupByExternalId('existing-id', 'entra', {
         name: 'Updated Name',
         description: 'Updated description',
@@ -322,130 +296,90 @@ describe('UserGroup Methods - Detailed Tests', () => {
       expect(updated?.name).toBe('Updated Name');
       expect(updated?.description).toBe('Updated description');
       expect(updated?.memberIds).toEqual(['user1', 'user2']);
-      expect(updated?.idOnTheSource).toBe('existing-id'); // unchanged
+      expect(updated?.idOnTheSource).toBe('existing-id');
     });
 
     test('should not update group from different source', async () => {
-      await Group.create({
-        name: 'Entra Group',
-        source: 'entra',
-        idOnTheSource: 'shared-id',
-      });
+      await seedGroup({ name: 'Entra Group', source: 'entra', idOnTheSource: 'shared-id' });
 
       const result = await methods.upsertGroupByExternalId('shared-id', 'local', {
         name: 'Azure Group',
       });
 
-      // Should create new group
       expect(result?.name).toBe('Azure Group');
       expect(result?.source).toBe('local');
 
-      // Verify both exist
-      const groups = await Group.find({ idOnTheSource: 'shared-id' });
-      expect(groups).toHaveLength(2);
+      const matched = await methods.findGroupsByExternalIds(['shared-id'], 'entra');
+      const matchedLocal = await methods.findGroupsByExternalIds(['shared-id'], 'local');
+      expect(matched).toHaveLength(1);
+      expect(matchedLocal).toHaveLength(1);
     });
   });
 
   describe('addUserToGroup and removeUserFromGroup', () => {
-    let user: mongoose.HydratedDocument<t.IUser>;
-    let userWithExternal: mongoose.HydratedDocument<t.IUser>;
-    let group: mongoose.HydratedDocument<t.IGroup>;
+    let userId: string;
+    let userWithExternalId: string;
+    let group: typeof groups.$inferSelect;
 
     beforeEach(async () => {
-      user = await User.create({
+      userId = await seedUser(t.db, {
         name: 'Test User',
         email: 'user@test.com',
         provider: 'local',
       });
-
-      userWithExternal = await User.create({
+      userWithExternalId = await seedUser(t.db, {
         name: 'External User',
         email: 'external@test.com',
         provider: 'entra',
         idOnTheSource: 'external-123',
       });
-
-      group = await Group.create({
-        name: 'Test Group',
-        source: 'local',
-        memberIds: [],
-      });
+      group = await seedGroup({ name: 'Test Group', source: 'local', memberIds: [] });
     });
 
     test('should add user to group using user ID', async () => {
-      const result = await methods.addUserToGroup(
-        user._id as mongoose.Types.ObjectId,
-        group._id as mongoose.Types.ObjectId,
-      );
+      const result = await methods.addUserToGroup(userId, group.id);
 
       expect(result.user).toBeDefined();
       expect(result.group).toBeDefined();
-      expect(result.group?.memberIds).toContain((user._id as mongoose.Types.ObjectId).toString());
+      expect(result.group?.memberIds).toContain(userId);
     });
 
     test('should add user to group using idOnTheSource if available', async () => {
-      const result = await methods.addUserToGroup(
-        userWithExternal._id as mongoose.Types.ObjectId,
-        group._id as mongoose.Types.ObjectId,
-      );
+      const result = await methods.addUserToGroup(userWithExternalId, group.id);
 
       expect(result.group?.memberIds).toContain('external-123');
-      expect(result.group?.memberIds).not.toContain(
-        (userWithExternal._id as mongoose.Types.ObjectId).toString(),
-      );
+      expect(result.group?.memberIds).not.toContain(userWithExternalId);
     });
 
     test('should not duplicate user in group', async () => {
-      // Add user first time
-      await methods.addUserToGroup(
-        user._id as mongoose.Types.ObjectId,
-        group._id as mongoose.Types.ObjectId,
-      );
-
-      // Add same user again
-      const result = await methods.addUserToGroup(
-        user._id as mongoose.Types.ObjectId,
-        group._id as mongoose.Types.ObjectId,
-      );
+      await methods.addUserToGroup(userId, group.id);
+      const result = await methods.addUserToGroup(userId, group.id);
 
       expect(result.group?.memberIds).toHaveLength(1);
-      expect(result.group?.memberIds).toContain((user._id as mongoose.Types.ObjectId).toString());
+      expect(result.group?.memberIds).toContain(userId);
     });
 
     test('should remove user from group', async () => {
-      // First add user
-      await methods.addUserToGroup(
-        user._id as mongoose.Types.ObjectId,
-        group._id as mongoose.Types.ObjectId,
-      );
+      await methods.addUserToGroup(userId, group.id);
 
-      // Then remove
-      const result = await methods.removeUserFromGroup(
-        user._id as mongoose.Types.ObjectId,
-        group._id as mongoose.Types.ObjectId,
-      );
+      const result = await methods.removeUserFromGroup(userId, group.id);
 
       expect(result.group?.memberIds).toHaveLength(0);
-      expect(result.group?.memberIds).not.toContain(
-        (user._id as mongoose.Types.ObjectId).toString(),
-      );
+      expect(result.group?.memberIds).not.toContain(userId);
     });
 
     test('should handle removing user not in group', async () => {
-      const result = await methods.removeUserFromGroup(
-        user._id as mongoose.Types.ObjectId,
-        group._id as mongoose.Types.ObjectId,
-      );
+      const result = await methods.removeUserFromGroup(userId, group.id);
 
       expect(result.group?.memberIds).toHaveLength(0);
     });
   });
 
   describe('getUserGroups', () => {
-    let user: mongoose.HydratedDocument<t.IUser>;
+    let userId: string;
 
     beforeEach(async () => {
-      user = await User.create({
+      userId = await seedUser(t.db, {
         name: 'Test User',
         email: 'user@test.com',
         provider: 'local',
@@ -453,64 +387,49 @@ describe('UserGroup Methods - Detailed Tests', () => {
     });
 
     test('should get all groups for a user', async () => {
-      // Create groups with user as member
-      await Group.create([
-        {
-          name: 'Group 1',
-          source: 'local',
-          memberIds: [(user._id as mongoose.Types.ObjectId).toString()],
-        },
-        {
-          name: 'Group 2',
-          source: 'local',
-          memberIds: [(user._id as mongoose.Types.ObjectId).toString(), 'other-user'],
-        },
-        {
-          name: 'Group 3',
-          source: 'local',
-          memberIds: ['other-user'],
-        },
-      ]);
+      await seedGroup({ name: 'Group 1', source: 'local', memberIds: [userId] });
+      await seedGroup({ name: 'Group 2', source: 'local', memberIds: [userId, 'other-user'] });
+      await seedGroup({ name: 'Group 3', source: 'local', memberIds: ['other-user'] });
 
-      const groups = await methods.getUserGroups(user._id as mongoose.Types.ObjectId);
+      const results = await methods.getUserGroups(userId);
 
-      expect(groups).toHaveLength(2);
-      expect(groups.map((g) => g.name).sort()).toEqual(['Group 1', 'Group 2']);
+      expect(results).toHaveLength(2);
+      expect(results.map((g) => g.name).sort()).toEqual(['Group 1', 'Group 2']);
     });
 
     test('should return empty array for user with no groups', async () => {
-      const groups = await methods.getUserGroups(user._id as mongoose.Types.ObjectId);
+      const results = await methods.getUserGroups(userId);
 
-      expect(groups).toEqual([]);
+      expect(results).toEqual([]);
     });
 
     test('should handle user with idOnTheSource', async () => {
-      const externalUser = await User.create({
+      const externalUserId = await seedUser(t.db, {
         name: 'External User',
         email: 'external@test.com',
         provider: 'entra',
         idOnTheSource: 'external-456',
       });
 
-      await Group.create({
+      await seedGroup({
         name: 'External Group',
         source: 'entra',
         idOnTheSource: 'entra-external-group',
-        memberIds: ['external-456'], // Using idOnTheSource
+        memberIds: ['external-456'],
       });
 
-      const groups = await methods.getUserGroups(externalUser._id as mongoose.Types.ObjectId);
+      const results = await methods.getUserGroups(externalUserId);
 
-      expect(groups).toHaveLength(1);
-      expect(groups[0].name).toBe('External Group');
+      expect(results).toHaveLength(1);
+      expect(results[0].name).toBe('External Group');
     });
   });
 
   describe('syncUserEntraGroups', () => {
-    let user: mongoose.HydratedDocument<t.IUser>;
+    let userId: string;
 
     beforeEach(async () => {
-      user = await User.create({
+      userId = await seedUser(t.db, {
         name: 'Entra User',
         email: 'entra@test.com',
         provider: 'entra',
@@ -524,149 +443,127 @@ describe('UserGroup Methods - Detailed Tests', () => {
         { id: 'group-2', name: 'Entra Group 2' },
       ];
 
-      const result = await methods.syncUserEntraGroups(
-        user._id as mongoose.Types.ObjectId,
-        entraGroups,
-      );
+      const result = await methods.syncUserEntraGroups(userId, entraGroups);
 
       expect(result.user).toBeDefined();
       expect(result.addedGroups).toHaveLength(2);
       expect(result.removedGroups).toHaveLength(0);
 
-      // Verify groups were created
-      const groups = await Group.find({ source: 'entra' });
-      expect(groups).toHaveLength(2);
-
-      // Verify user is member of both
-      for (const group of groups) {
-        expect(group.memberIds).toContain('entra-user-123');
-      }
+      const g1 = await methods.findGroupByExternalId('group-1', 'entra');
+      const g2 = await methods.findGroupByExternalId('group-2', 'entra');
+      expect(g1?.memberIds).toContain('entra-user-123');
+      expect(g2?.memberIds).toContain('entra-user-123');
     });
 
     test('should remove user from groups not in sync list', async () => {
-      // Create existing groups
-      const group1 = await Group.create({
+      await seedGroup({
         name: 'Keep Group',
         source: 'entra',
         idOnTheSource: 'keep-group',
         memberIds: ['entra-user-123'],
       });
-
-      const group2 = await Group.create({
+      await seedGroup({
         name: 'Remove Group',
         source: 'entra',
         idOnTheSource: 'remove-group',
         memberIds: ['entra-user-123'],
       });
 
-      // Sync with only one group
-      const result = await methods.syncUserEntraGroups(user._id as mongoose.Types.ObjectId, [
+      const result = await methods.syncUserEntraGroups(userId, [
         { id: 'keep-group', name: 'Keep Group' },
       ]);
 
       expect(result.addedGroups).toHaveLength(0);
       expect(result.removedGroups).toHaveLength(1);
 
-      // Verify membership
-      const keepGroup = await Group.findById(group1._id);
-      const removeGroup = await Group.findById(group2._id);
-
+      const keepGroup = await methods.findGroupByExternalId('keep-group', 'entra');
+      const removeGroup = await methods.findGroupByExternalId('remove-group', 'entra');
       expect(keepGroup?.memberIds).toContain('entra-user-123');
-      expect(removeGroup?.memberIds).not.toContain('entra-user-123');
+      expect(removeGroup?.memberIds ?? []).not.toContain('entra-user-123');
     });
 
     test('should not affect local groups', async () => {
-      // Create local group
-      const localGroup = await Group.create({
-        name: 'Local Group',
-        source: 'local',
-        memberIds: ['entra-user-123'],
-      });
+      await seedGroup({ name: 'Local Group', source: 'local', memberIds: ['entra-user-123'] });
 
-      // Sync entra groups
-      await methods.syncUserEntraGroups(user._id as mongoose.Types.ObjectId, [
-        { id: 'entra-group', name: 'Entra Group' },
-      ]);
+      await methods.syncUserEntraGroups(userId, [{ id: 'entra-group', name: 'Entra Group' }]);
 
-      // Verify local group unchanged
-      const savedLocalGroup = await Group.findById(localGroup._id);
-      expect(savedLocalGroup?.memberIds).toContain('entra-user-123');
+      const localGroups = await methods.listGroups({ source: 'local' });
+      expect(localGroups[0]?.memberIds).toContain('entra-user-123');
     });
 
     test('should throw error for non-existent user', async () => {
-      const fakeId = new mongoose.Types.ObjectId();
-
-      await expect(methods.syncUserEntraGroups(fakeId, [])).rejects.toThrow('User not found');
+      await expect(methods.syncUserEntraGroups(newId(), [])).rejects.toThrow('User not found');
     });
   });
 
   describe('listGroups', () => {
     beforeEach(async () => {
-      await Group.create([
-        { name: 'Beta', source: 'local', memberIds: [], email: 'beta@test.com' },
-        { name: 'Alpha', source: 'local', memberIds: [], description: 'first group' },
-        { name: 'Gamma', source: 'entra', idOnTheSource: 'ext-g', memberIds: [] },
-      ]);
+      await seedGroup({ name: 'Beta', source: 'local', memberIds: [], email: 'beta@test.com' });
+      await seedGroup({
+        name: 'Alpha',
+        source: 'local',
+        memberIds: [],
+        description: 'first group',
+      });
+      await seedGroup({ name: 'Gamma', source: 'entra', idOnTheSource: 'ext-g', memberIds: [] });
     });
 
     test('returns groups sorted by name', async () => {
-      const groups = await methods.listGroups();
+      const results = await methods.listGroups();
 
-      expect(groups).toHaveLength(3);
-      expect(groups[0].name).toBe('Alpha');
-      expect(groups[1].name).toBe('Beta');
-      expect(groups[2].name).toBe('Gamma');
+      expect(results).toHaveLength(3);
+      expect(results[0].name).toBe('Alpha');
+      expect(results[1].name).toBe('Beta');
+      expect(results[2].name).toBe('Gamma');
     });
 
     test('filters by source', async () => {
-      const groups = await methods.listGroups({ source: 'entra' });
+      const results = await methods.listGroups({ source: 'entra' });
 
-      expect(groups).toHaveLength(1);
-      expect(groups[0].name).toBe('Gamma');
+      expect(results).toHaveLength(1);
+      expect(results[0].name).toBe('Gamma');
     });
 
     test('filters by search (name)', async () => {
-      const groups = await methods.listGroups({ search: 'alpha' });
+      const results = await methods.listGroups({ search: 'alpha' });
 
-      expect(groups).toHaveLength(1);
-      expect(groups[0].name).toBe('Alpha');
+      expect(results).toHaveLength(1);
+      expect(results[0].name).toBe('Alpha');
     });
 
     test('filters by search (email)', async () => {
-      const groups = await methods.listGroups({ search: 'beta@test' });
+      const results = await methods.listGroups({ search: 'beta@test' });
 
-      expect(groups).toHaveLength(1);
-      expect(groups[0].name).toBe('Beta');
+      expect(results).toHaveLength(1);
+      expect(results[0].name).toBe('Beta');
     });
 
     test('filters by search (description)', async () => {
-      const groups = await methods.listGroups({ search: 'first group' });
+      const results = await methods.listGroups({ search: 'first group' });
 
-      expect(groups).toHaveLength(1);
-      expect(groups[0].name).toBe('Alpha');
+      expect(results).toHaveLength(1);
+      expect(results[0].name).toBe('Alpha');
     });
 
     test('respects limit and offset', async () => {
-      const groups = await methods.listGroups({ limit: 1, offset: 1 });
+      const results = await methods.listGroups({ limit: 1, offset: 1 });
 
-      expect(groups).toHaveLength(1);
-      expect(groups[0].name).toBe('Beta');
+      expect(results).toHaveLength(1);
+      expect(results[0].name).toBe('Beta');
     });
 
     test('returns empty for no matches', async () => {
-      const groups = await methods.listGroups({ search: 'nonexistent' });
+      const results = await methods.listGroups({ search: 'nonexistent' });
 
-      expect(groups).toHaveLength(0);
+      expect(results).toHaveLength(0);
     });
   });
 
   describe('countGroups', () => {
     beforeEach(async () => {
-      await Group.create([
-        { name: 'A', source: 'local', memberIds: [] },
-        { name: 'B', source: 'local', memberIds: [] },
-        { name: 'C', source: 'entra', idOnTheSource: 'ext-c', memberIds: [] },
-      ]);
+      await seedGroup({ name: 'A', source: 'local', memberIds: [] });
+      await seedGroup({ name: 'B', source: 'local', memberIds: [] });
+      await seedGroup({ name: 'C', source: 'entra', idOnTheSource: 'ext-c', memberIds: [] });
     });
 
     test('returns total count', async () => {
@@ -690,19 +587,18 @@ describe('UserGroup Methods - Detailed Tests', () => {
 
   describe('deleteGroup', () => {
     test('returns deleted group', async () => {
-      const group = await Group.create({ name: 'ToDelete', source: 'local', memberIds: [] });
+      const group = await seedGroup({ name: 'ToDelete', source: 'local', memberIds: [] });
 
-      const deleted = await methods.deleteGroup(group._id as mongoose.Types.ObjectId);
+      const deleted = await methods.deleteGroup(group.id);
 
       expect(deleted).toBeDefined();
       expect(deleted?.name).toBe('ToDelete');
-      const remaining = await Group.findById(group._id);
+      const remaining = await methods.findGroupById(group.id);
       expect(remaining).toBeNull();
     });
 
     test('returns null for non-existent ID', async () => {
-      const fakeId = new mongoose.Types.ObjectId();
-      const result = await methods.deleteGroup(fakeId);
+      const result = await methods.deleteGroup(newId());
 
       expect(result).toBeNull();
     });
@@ -710,37 +606,29 @@ describe('UserGroup Methods - Detailed Tests', () => {
 
   describe('removeMemberById', () => {
     test('removes member from memberIds array', async () => {
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Test',
         source: 'local',
         memberIds: ['m1', 'm2', 'm3'],
       });
 
-      const updated = await methods.removeMemberById(group._id as mongoose.Types.ObjectId, 'm2');
+      const updated = await methods.removeMemberById(group.id, 'm2');
 
       expect(updated).toBeDefined();
       expect(updated?.memberIds).toEqual(['m1', 'm3']);
     });
 
     test('is idempotent when memberId not present', async () => {
-      const group = await Group.create({
-        name: 'Test',
-        source: 'local',
-        memberIds: ['m1'],
-      });
+      const group = await seedGroup({ name: 'Test', source: 'local', memberIds: ['m1'] });
 
-      const updated = await methods.removeMemberById(
-        group._id as mongoose.Types.ObjectId,
-        'nonexistent',
-      );
+      const updated = await methods.removeMemberById(group.id, 'nonexistent');
 
       expect(updated).toBeDefined();
       expect(updated?.memberIds).toEqual(['m1']);
     });
 
     test('returns null for non-existent group', async () => {
-      const fakeId = new mongoose.Types.ObjectId();
-      const result = await methods.removeMemberById(fakeId, 'any-id');
+      const result = await methods.removeMemberById(newId(), 'any-id');
 
       expect(result).toBeNull();
     });
@@ -754,11 +642,8 @@ describe('UserGroup Methods - Detailed Tests', () => {
         { id: '3', name: 'Test Group', type: 'group' as const, source: 'local' as const },
       ];
 
-      // Store original query in closure or pass it through
       const sorted = methods.sortPrincipalsByRelevance(principals);
 
-      // Since we can't pass the query directly, the method should maintain
-      // the original order or have been called in a context where it knows the query
       expect(sorted).toBeDefined();
       expect(sorted).toHaveLength(3);
     });

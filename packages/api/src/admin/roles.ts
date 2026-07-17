@@ -1,5 +1,5 @@
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
-import { logger, isValidObjectIdString, RoleConflictError } from '@librechat/data-schemas';
+import { logger, isUuidString, RoleConflictError } from '@librechat/data-schemas';
 import type {
   IRole,
   IUser,
@@ -515,7 +515,7 @@ export function createAdminRolesHandlers(deps: AdminRolesDeps): {
       if (!userId || typeof userId !== 'string') {
         return res.status(400).json({ error: 'userId is required' });
       }
-      if (!isValidObjectIdString(userId)) {
+      if (!isUuidString(userId)) {
         return res.status(400).json({ error: 'Invalid user ID format' });
       }
 
@@ -578,7 +578,7 @@ export function createAdminRolesHandlers(deps: AdminRolesDeps): {
       if (paramError) {
         return res.status(400).json({ error: paramError });
       }
-      if (!isValidObjectIdString(userId)) {
+      if (!isUuidString(userId)) {
         return res.status(400).json({ error: 'Invalid user ID format' });
       }
 

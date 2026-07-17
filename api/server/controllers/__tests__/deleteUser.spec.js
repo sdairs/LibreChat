@@ -70,6 +70,7 @@ jest.mock('~/models', () => ({
   deleteTokens: jest.fn(),
   removeUserFromAllGroups: jest.fn(),
   deleteAclEntries: jest.fn(),
+  findEntriesByResources: jest.fn().mockResolvedValue([]),
   getSoleOwnedResourceIds: jest.fn().mockResolvedValue([]),
 }));
 

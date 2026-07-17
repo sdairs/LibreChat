@@ -1,6 +1,5 @@
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
 
 const mockGetSharedLinkExpiration = jest.fn();
 const mockGrantCreationPermissions = jest.fn();
@@ -60,20 +59,10 @@ jest.mock('librechat-data-provider', () => ({
   },
 }));
 
-jest.mock('mongoose', () => ({
-  models: {
-    Conversation: {
-      findOne: jest.fn(),
-    },
-    SharedLink: {
-      findOne: jest.fn(),
-    },
-  },
-}));
-
 jest.mock('~/models', () => ({
   getFiles: jest.fn(),
   updateFile: jest.fn(),
+  getConvo: jest.fn(),
   getSharedMessages: jest.fn(),
   createSharedLink: jest.fn(),
   updateSharedLink: jest.fn(),
@@ -82,6 +71,7 @@ jest.mock('~/models', () => ({
   getSharedLink: jest.fn(),
   getSharedLinkFile: jest.fn(),
   backfillSharedLinkFiles: jest.fn(),
+  getSharedLinkConversationId: jest.fn(),
   getRoleByName: jest.fn(),
 }));
 
@@ -130,11 +120,13 @@ const {
 const {
   getFiles,
   updateFile,
+  getConvo,
   getSharedMessages,
   createSharedLink,
   updateSharedLink,
   getSharedLinkFile,
   backfillSharedLinkFiles,
+  getSharedLinkConversationId,
   getRoleByName,
 } = require('~/models');
 const { forkSharedConversation } = require('~/server/utils/import/fork');
@@ -142,10 +134,6 @@ const shareRouter = require('../share');
 
 const activeExpiration = new Date('2030-01-01T00:00:00.000Z');
 const expiredExpiration = new Date('2020-01-01T00:00:00.000Z');
-
-const lean = (value) => ({
-  lean: jest.fn().mockResolvedValue(value),
-});
 
 const buildApp = ({ retentionMode = RetentionMode.TEMPORARY, user = { id: 'user-123' } } = {}) => {
   const app = express();
@@ -254,12 +242,9 @@ describe('share routes', () => {
       }),
     );
     const [, dependencies] = mockGetSharedLinkExpiration.mock.calls[0];
-    mongoose.models.Conversation.findOne.mockReturnValue(lean({ expiredAt: activeExpiration }));
+    getConvo.mockResolvedValue({ expiredAt: activeExpiration });
     await dependencies.getConvo('user-123', 'convo-123');
-    expect(mongoose.models.Conversation.findOne).toHaveBeenCalledWith(
-      { conversationId: 'convo-123', user: 'user-123' },
-      'isTemporary expiredAt',
-    );
+    expect(getConvo).toHaveBeenCalledWith('user-123', 'convo-123');
     expect(createSharedLink).toHaveBeenCalledWith(
       'user-123',
       'convo-123',
@@ -327,7 +312,7 @@ describe('share routes', () => {
   });
 
   it('passes the snapshotFiles opt-out through on update', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(lean({ conversationId: 'convo-123' }));
+    getSharedLinkConversationId.mockResolvedValue('convo-123');
     mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
     updateSharedLink.mockResolvedValue({ _id: 'link-456', shareId: 'share-456' });
 
@@ -367,17 +352,14 @@ describe('share routes', () => {
   });
 
   it('expires updated shares for retained non-temporary conversations', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(lean({ conversationId: 'convo-123' }));
+    getSharedLinkConversationId.mockResolvedValue('convo-123');
     mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
     updateSharedLink.mockResolvedValue({ _id: 'link-456', shareId: 'share-456' });
 
     const response = await request(buildApp()).patch('/api/share/share-123');
 
     expect(response.status).toBe(200);
-    expect(mongoose.models.SharedLink.findOne).toHaveBeenCalledWith(
-      { shareId: 'share-123', user: 'user-123' },
-      'conversationId',
-    );
+    expect(getSharedLinkConversationId).toHaveBeenCalledWith('user-123', 'share-123');
     expect(mockGetSharedLinkExpiration).toHaveBeenCalledTimes(1);
     expect(mockGetSharedLinkExpiration).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -404,7 +386,7 @@ describe('share routes', () => {
   });
 
   it('rejects updated shares when the retained conversation expired', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(lean({ conversationId: 'convo-123' }));
+    getSharedLinkConversationId.mockResolvedValue('convo-123');
     mockGetSharedLinkExpiration.mockResolvedValue(expiredExpiration);
     updateSharedLink.mockResolvedValue({ shareId: 'share-456' });
 
@@ -415,7 +397,7 @@ describe('share routes', () => {
   });
 
   it('rejects updated shares for expired conversations in all retention mode', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(lean({ conversationId: 'convo-123' }));
+    getSharedLinkConversationId.mockResolvedValue('convo-123');
     mockGetSharedLinkExpiration.mockResolvedValue(expiredExpiration);
     updateSharedLink.mockResolvedValue({ shareId: 'share-456' });
 
@@ -424,15 +406,12 @@ describe('share routes', () => {
     );
 
     expect(response.status).toBe(404);
-    expect(mongoose.models.SharedLink.findOne).toHaveBeenCalledWith(
-      { shareId: 'share-123', user: 'user-123' },
-      'conversationId',
-    );
+    expect(getSharedLinkConversationId).toHaveBeenCalledWith('user-123', 'share-123');
     expect(updateSharedLink).not.toHaveBeenCalled();
   });
 
   it('clears updated share expiration when the conversation is no longer retained', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(lean({ conversationId: 'convo-123' }));
+    getSharedLinkConversationId.mockResolvedValue('convo-123');
     mockGetSharedLinkExpiration.mockResolvedValue(null);
     updateSharedLink.mockResolvedValue({ _id: 'link-456', shareId: 'share-456' });
 
@@ -445,7 +424,7 @@ describe('share routes', () => {
   });
 
   it('preserves updated share expiration when the conversation cannot be found', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(lean({ conversationId: 'convo-123' }));
+    getSharedLinkConversationId.mockResolvedValue('convo-123');
     mockGetSharedLinkExpiration.mockResolvedValue(undefined);
     updateSharedLink.mockResolvedValue({ shareId: 'share-456' });
 
@@ -464,7 +443,7 @@ describe('share routes', () => {
 
   it('clears updated share expiration when creating a new expiration throws', async () => {
     const error = new Error('bad config');
-    mongoose.models.SharedLink.findOne.mockReturnValue(lean({ conversationId: 'convo-123' }));
+    getSharedLinkConversationId.mockResolvedValue('convo-123');
     mockGetSharedLinkExpiration.mockImplementationOnce(async (_input, dependencies) => {
       dependencies.logger.error('[getSharedLinkExpiration] Error creating expiration date:', error);
       return null;
@@ -483,7 +462,7 @@ describe('share routes', () => {
   });
 
   it('updates share target message while applying retention expiration', async () => {
-    mongoose.models.SharedLink.findOne.mockReturnValue(lean({ conversationId: 'convo-123' }));
+    getSharedLinkConversationId.mockResolvedValue('convo-123');
     mockGetSharedLinkExpiration.mockResolvedValue(activeExpiration);
     updateSharedLink.mockResolvedValue({ shareId: 'share-456', targetMessageId: 'msg-456' });
 
