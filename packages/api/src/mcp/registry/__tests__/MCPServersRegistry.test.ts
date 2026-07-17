@@ -25,9 +25,6 @@ const FIXED_TIME = 1699564800000;
 const originalDateNow = Date.now;
 Date.now = jest.fn(() => FIXED_TIME);
 
-// Mock mongoose for registry initialization
-const mockMongoose = {} as typeof import('mongoose');
-
 /**
  * Unit tests for MCPServersRegistry using in-memory cache.
  * For integration tests using Redis-backed cache, see MCPServersRegistry.cache_integration.spec.ts
@@ -67,7 +64,7 @@ describe('MCPServersRegistry', () => {
     (MCPServersRegistry as unknown as { instance: undefined }).instance = undefined;
 
     // Create a new instance for testing
-    MCPServersRegistry.createInstance(mockMongoose);
+    MCPServersRegistry.createInstance();
     registry = MCPServersRegistry.getInstance();
 
     // Mock MCPServerInspector.inspect to return the config that's passed in
@@ -230,7 +227,7 @@ describe('MCPServersRegistry', () => {
       }>,
     ): MCPServersRegistry => {
       (MCPServersRegistry as unknown as { instance: undefined }).instance = undefined;
-      MCPServersRegistry.createInstance(mockMongoose, allowedDomains, allowedAddresses, resolver);
+      MCPServersRegistry.createInstance(allowedDomains, allowedAddresses, resolver);
       return MCPServersRegistry.getInstance();
     };
 

@@ -2,8 +2,7 @@ import { and, asc, eq, inArray, or, sql } from 'drizzle-orm';
 import { PrincipalType, PrincipalModel, PermissionBits } from 'librechat-data-provider';
 
 import type { SQL } from 'drizzle-orm';
-import type { AnyBulkWriteOperation, ClientSession, DeleteResult, Types } from 'mongoose';
-import type { AclEntry, BulkWriteSummary, IAclEntry } from '~/types';
+import type { AclEntry, BulkWriteSummary, DeleteResultSummary, IAclEntry } from '~/types';
 import type { DbClient } from '~/db';
 
 import { getDb, getInsertTenantId, inTransaction, newId, stripNulls } from '~/db';
@@ -120,21 +119,17 @@ export interface AclFirstOwner {
 type AclEntryRow = typeof aclEntries.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row (or id list) is mapped to the lean-doc
- * shape here and presented as the P0 client-contract type (a mongoose `Document`/`ObjectId` at the
- * type level; plain objects with string ids at runtime, which is exactly what the frozen surface
- * consumers read via `.toString()`/`.map(String)`).
+ * Boundary cast: a PG row (or id list) is mapped to the lean-doc shape here and
+ * presented as the P0 client-contract type (plain objects with string ids at
+ * runtime, which is exactly what the frozen surface consumers read).
  */
 function toLean<T>(value: object): T {
   return value as T;
 }
 
-/** Coerces an id (mongoose ObjectId or string) to its string form; passes `null`/`undefined` through. */
-function idToString(value: string | Types.ObjectId | null | undefined): string | null {
-  if (value == null) {
-    return null;
-  }
-  return typeof value === 'string' ? value : String(value);
+/** Normalizes an id to its string form; passes `null`/`undefined` through as `null`. */
+function idToString(value: string | null | undefined): string | null {
+  return value == null ? null : value;
 }
 
 /** Maps an `acl_entries` row to the lean `IAclEntry` read contract (`_id` string, `null`s dropped). */
@@ -160,9 +155,9 @@ function toAclEntryDoc(row: AclEntryRow): IAclEntry {
   );
 }
 
-/** Presents a list of uuid strings as the frozen `Types.ObjectId[]` surface (runtime strings). */
-function toIds(ids: string[]): Types.ObjectId[] {
-  return toLean<Types.ObjectId[]>(ids);
+/** Presents a list of uuid strings as the frozen `string[]` surface (runtime strings). */
+function toIds(ids: string[]): string[] {
+  return toLean<string[]>(ids);
 }
 
 /** Builds the `permBits IN (...)` predicate for a required bit mask (empty ⇒ matches nothing). */
@@ -170,7 +165,7 @@ function permBitsIn(requiredBits: number): SQL {
   return inArray(aclEntries.permBits, [...permissionBitSupersets(requiredBits)]);
 }
 
-type PrincipalRef = { principalType: string; principalId?: string | Types.ObjectId };
+type PrincipalRef = { principalType: string; principalId?: string };
 
 /**
  * Builds the `$or`-of-principals predicate: PUBLIC matches on type alone; user/group/role match on
@@ -210,7 +205,7 @@ const ACL_FILTER_COLUMNS = {
   tenantId: aclEntries.tenantId,
 } as const;
 
-/** True for a mongoose-style `{ $in: [...] }` value. */
+/** True for a `{ $in: [...] }` filter value. */
 function isInFilter(value: object): value is { $in: unknown[] } {
   return Array.isArray((value as { $in?: unknown }).$in);
 }
@@ -231,7 +226,7 @@ function aclFieldCondition(field: string, value: unknown): SQL {
         value.$in.map((v) => (typeof v === 'number' ? v : String(v))),
       );
     }
-    /** A bare object here is an id-like scalar (e.g. a mongoose ObjectId). */
+    /** A bare object here is an id-like scalar. */
     return eq(column, String(value));
   }
   return eq(column, typeof value === 'number' ? value : String(value));
@@ -313,103 +308,108 @@ interface AclUpdateSpec {
   $setOnInsert?: Partial<AclEntry>;
 }
 
+/** The subset of bulk-write ops the ACL path emits (insert + upsert-style update). */
+type AclBulkOp =
+  | { insertOne: { document: Partial<AclEntry> } }
+  | {
+      updateOne: {
+        filter: Record<string, unknown>;
+        update: AclUpdateSpec;
+        upsert?: boolean;
+      };
+    };
+
 export function createAclEntryMethods(): {
   findEntriesByPrincipal: (
     principalType: string,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     resourceType?: string,
   ) => Promise<IAclEntry[]>;
-  findEntriesByResource: (
-    resourceType: string,
-    resourceId: string | Types.ObjectId,
-  ) => Promise<IAclEntry[]>;
+  findEntriesByResource: (resourceType: string, resourceId: string) => Promise<IAclEntry[]>;
   findEntriesByResources: (
     resourceType: string,
-    resourceIds: Array<string | Types.ObjectId>,
+    resourceIds: Array<string>,
   ) => Promise<IAclEntry[]>;
   findEntriesByPrincipalsAndResource: (
     principalsList: PrincipalRef[],
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
   ) => Promise<IAclEntry[]>;
   hasPermission: (
     principalsList: PrincipalRef[],
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
     permissionBit: number,
   ) => Promise<boolean>;
   getEffectivePermissions: (
     principalsList: PrincipalRef[],
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
   ) => Promise<number>;
   getEffectivePermissionsForResources: (
     principalsList: PrincipalRef[],
     resourceType: string,
-    resourceIds: Array<string | Types.ObjectId>,
+    resourceIds: Array<string>,
   ) => Promise<Map<string, number>>;
   grantPermission: (
     principalType: string,
-    principalId: string | Types.ObjectId | null,
+    principalId: string | null,
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
     permBits: number,
-    grantedBy?: string | Types.ObjectId,
-    session?: ClientSession,
-    roleId?: string | Types.ObjectId,
+    grantedBy?: string,
+    session?: unknown,
+    roleId?: string,
     expiredAt?: Date,
   ) => Promise<IAclEntry | null>;
   revokePermission: (
     principalType: string,
-    principalId: string | Types.ObjectId | null,
+    principalId: string | null,
     resourceType: string,
-    resourceId: string | Types.ObjectId,
-    session?: ClientSession,
-  ) => Promise<DeleteResult>;
+    resourceId: string,
+    session?: unknown,
+  ) => Promise<DeleteResultSummary>;
   modifyPermissionBits: (
     principalType: string,
-    principalId: string | Types.ObjectId | null,
+    principalId: string | null,
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
     addBits?: number | null,
     removeBits?: number | null,
-    session?: ClientSession,
+    session?: unknown,
   ) => Promise<IAclEntry | null>;
   findAccessibleResources: (
     principalsList: PrincipalRef[],
     resourceType: string,
     requiredPermBit: number,
-  ) => Promise<Types.ObjectId[]>;
+  ) => Promise<string[]>;
   deleteAclEntries: (
     filter: Record<string, unknown>,
-    options?: { session?: ClientSession },
+    options?: { session?: unknown },
     db?: DbClient,
-  ) => Promise<DeleteResult>;
+  ) => Promise<DeleteResultSummary>;
   bulkWriteAclEntries: (
-    ops: AnyBulkWriteOperation<AclEntry>[],
-    options?: { session?: ClientSession },
+    ops: AclBulkOp[],
+    options?: { session?: unknown },
     db?: DbClient,
   ) => Promise<BulkWriteSummary>;
-  findPublicResourceIds: (
-    resourceType: string,
-    requiredPermissions: number,
-  ) => Promise<Types.ObjectId[]>;
+  findPublicResourceIds: (resourceType: string, requiredPermissions: number) => Promise<string[]>;
   getSoleOwnedResourceIds: (
-    userObjectId: string | Types.ObjectId,
+    userObjectId: string,
     resourceTypes: string | string[],
-  ) => Promise<Types.ObjectId[]>;
+  ) => Promise<string[]>;
   getResourcePermissionsPrincipals: (
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
   ) => Promise<AclResourcePrincipal[]>;
   findResourceOwnersWithUser: (
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
     requiredPermBit: number,
   ) => Promise<AclResourceOwner[]>;
   getFirstResourceOwners: (
     resourceType: string,
-    resourceIds: Array<string | Types.ObjectId>,
+    resourceIds: Array<string>,
     permBits: number,
   ) => Promise<AclFirstOwner[]>;
 } {
@@ -422,7 +422,7 @@ export function createAclEntryMethods(): {
    */
   async function findEntriesByPrincipal(
     principalType: string,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     resourceType?: string,
   ): Promise<IAclEntry[]> {
     const conds: SQL[] = [
@@ -447,7 +447,7 @@ export function createAclEntryMethods(): {
    */
   async function findEntriesByResource(
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
   ): Promise<IAclEntry[]> {
     const rows = await getDb()
       .select()
@@ -469,7 +469,7 @@ export function createAclEntryMethods(): {
    */
   async function findEntriesByResources(
     resourceType: string,
-    resourceIds: Array<string | Types.ObjectId>,
+    resourceIds: Array<string>,
   ): Promise<IAclEntry[]> {
     if (resourceIds.length === 0) {
       return [];
@@ -499,7 +499,7 @@ export function createAclEntryMethods(): {
   async function findEntriesByPrincipalsAndResource(
     principalsList: PrincipalRef[],
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
   ): Promise<IAclEntry[]> {
     const rows = await getDb()
       .select()
@@ -526,7 +526,7 @@ export function createAclEntryMethods(): {
   async function hasPermission(
     principalsList: PrincipalRef[],
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
     permissionBit: number,
   ): Promise<boolean> {
     const rows = await getDb()
@@ -554,7 +554,7 @@ export function createAclEntryMethods(): {
   async function getEffectivePermissions(
     principalsList: PrincipalRef[],
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
   ): Promise<number> {
     const aclEntriesList = await findEntriesByPrincipalsAndResource(
       principalsList,
@@ -581,7 +581,7 @@ export function createAclEntryMethods(): {
   async function getEffectivePermissionsForResources(
     principalsList: PrincipalRef[],
     resourceType: string,
-    resourceIds: Array<string | Types.ObjectId>,
+    resourceIds: Array<string>,
   ): Promise<Map<string, number>> {
     if (!Array.isArray(resourceIds) || resourceIds.length === 0) {
       return new Map();
@@ -619,13 +619,13 @@ export function createAclEntryMethods(): {
    */
   async function grantPermission(
     principalType: string,
-    principalId: string | Types.ObjectId | null,
+    principalId: string | null,
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
     permBits: number,
-    grantedBy?: string | Types.ObjectId,
-    session?: ClientSession,
-    roleId?: string | Types.ObjectId,
+    grantedBy?: string,
+    session?: unknown,
+    roleId?: string,
     expiredAt?: Date,
   ): Promise<IAclEntry | null> {
     void session;
@@ -699,11 +699,11 @@ export function createAclEntryMethods(): {
    */
   async function revokePermission(
     principalType: string,
-    principalId: string | Types.ObjectId | null,
+    principalId: string | null,
     resourceType: string,
-    resourceId: string | Types.ObjectId,
-    session?: ClientSession,
-  ): Promise<DeleteResult> {
+    resourceId: string,
+    session?: unknown,
+  ): Promise<DeleteResultSummary> {
     void session;
     const conds: SQL[] = [
       eq(aclEntries.principalType, principalType),
@@ -726,12 +726,12 @@ export function createAclEntryMethods(): {
    */
   async function modifyPermissionBits(
     principalType: string,
-    principalId: string | Types.ObjectId | null,
+    principalId: string | null,
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
     addBits?: number | null,
     removeBits?: number | null,
-    session?: ClientSession,
+    session?: unknown,
   ): Promise<IAclEntry | null> {
     void session;
     const conds: SQL[] = [
@@ -774,7 +774,7 @@ export function createAclEntryMethods(): {
     principalsList: PrincipalRef[],
     resourceType: string,
     requiredPermBit: number,
-  ): Promise<Types.ObjectId[]> {
+  ): Promise<string[]> {
     const rows = await getDb()
       .selectDistinct({ resourceId: aclEntries.resourceId })
       .from(aclEntries)
@@ -796,9 +796,9 @@ export function createAclEntryMethods(): {
    */
   async function deleteAclEntries(
     filter: Record<string, unknown>,
-    options?: { session?: ClientSession },
+    options?: { session?: unknown },
     db: DbClient = getDb(),
-  ): Promise<DeleteResult> {
+  ): Promise<DeleteResultSummary> {
     void options;
     const result = await db.delete(aclEntries).where(aclFilterCondition(filter));
     return { acknowledged: true, deletedCount: result.rowCount ?? 0 };
@@ -811,7 +811,7 @@ export function createAclEntryMethods(): {
    */
   async function applyBulkOp(
     db: DbClient,
-    op: AnyBulkWriteOperation<AclEntry>,
+    op: AclBulkOp,
     summary: BulkWriteSummary,
   ): Promise<void> {
     if ('insertOne' in op) {
@@ -872,8 +872,8 @@ export function createAclEntryMethods(): {
    *   the whole bulk write joins the outer transaction instead of opening a nested one.
    */
   async function bulkWriteAclEntries(
-    ops: AnyBulkWriteOperation<AclEntry>[],
-    options?: { session?: ClientSession },
+    ops: AclBulkOp[],
+    options?: { session?: unknown },
     db: DbClient = getDb(),
   ): Promise<BulkWriteSummary> {
     void options;
@@ -902,7 +902,7 @@ export function createAclEntryMethods(): {
   async function findPublicResourceIds(
     resourceType: string,
     requiredPermissions: number,
-  ): Promise<Types.ObjectId[]> {
+  ): Promise<string[]> {
     const rows = await getDb()
       .selectDistinct({ resourceId: aclEntries.resourceId })
       .from(aclEntries)
@@ -922,9 +922,9 @@ export function createAclEntryMethods(): {
    * that another principal also holds DELETE on (p2-schema §3, aclEntry.ts:590 op-map).
    */
   async function getSoleOwnedResourceIds(
-    userObjectId: string | Types.ObjectId,
+    userObjectId: string,
     resourceTypes: string | string[],
-  ): Promise<Types.ObjectId[]> {
+  ): Promise<string[]> {
     const types = Array.isArray(resourceTypes) ? resourceTypes : [resourceTypes];
     const userStr = String(userObjectId);
     const deleteSupersets = [...permissionBitSupersets(PermissionBits.DELETE)];
@@ -966,7 +966,7 @@ export function createAclEntryMethods(): {
    */
   async function getResourcePermissionsPrincipals(
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
   ): Promise<AclResourcePrincipal[]> {
     const rows = await getDb()
       .select({
@@ -1045,7 +1045,7 @@ export function createAclEntryMethods(): {
    */
   async function findResourceOwnersWithUser(
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
     requiredPermBit: number,
   ): Promise<AclResourceOwner[]> {
     const rows = await getDb()
@@ -1095,7 +1095,7 @@ export function createAclEntryMethods(): {
    */
   async function getFirstResourceOwners(
     resourceType: string,
-    resourceIds: Array<string | Types.ObjectId>,
+    resourceIds: Array<string>,
     permBits: number,
   ): Promise<AclFirstOwner[]> {
     if (resourceIds.length === 0) {

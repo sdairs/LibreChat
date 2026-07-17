@@ -4,8 +4,6 @@ import { resourceFromAttributes } from '@opentelemetry/resources';
 import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
 import { UndiciInstrumentation } from '@opentelemetry/instrumentation-undici';
 import { ExpressInstrumentation } from '@opentelemetry/instrumentation-express';
-import { MongoDBInstrumentation } from '@opentelemetry/instrumentation-mongodb';
-import { MongooseInstrumentation } from '@opentelemetry/instrumentation-mongoose';
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions';
 import type { NodeSDKConfiguration } from '@opentelemetry/sdk-node';
 import type { Span, Attributes } from '@opentelemetry/api';
@@ -315,8 +313,6 @@ function createSdk(config: TelemetryConfig): NodeSDK {
         shouldIgnoreIncomingRequest(request, config.healthPath),
     }),
     new ExpressInstrumentation(),
-    new MongoDBInstrumentation(),
-    new MongooseInstrumentation(),
     new UndiciInstrumentation({
       startSpanHook: (request: UndiciRequestInfo) => getSanitizedUndiciUrlAttributes(request),
     }),

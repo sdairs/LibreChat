@@ -3,7 +3,6 @@ import { and, asc, eq, gt, ne, or, sql } from 'drizzle-orm';
 
 import type { SQL } from 'drizzle-orm';
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
-import type { Types } from 'mongoose';
 import type { ISkillSyncStatus, SkillSyncProvider, SkillSyncRunStatus } from '~/types/skillSync';
 
 import { skillSyncCredentials, skillSyncStatuses } from '~/db/schema';
@@ -25,7 +24,7 @@ export type UpsertSkillSyncCredentialInput = {
   provider: SkillSyncProvider;
   credentialKey: string;
   token: string;
-  userId?: Types.ObjectId;
+  userId?: string;
 };
 
 export type SkillSyncStatusInput = {
@@ -98,7 +97,7 @@ function hashToken(token: string): string {
 }
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape here and
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
  * presented as the P0 client-contract type (a plain object with string ids at runtime).
  */
 function toLean<T>(value: object): T {

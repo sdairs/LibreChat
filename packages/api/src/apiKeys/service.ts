@@ -6,7 +6,6 @@ import type {
   AllMethods,
   IUser,
 } from '@librechat/data-schemas';
-import type { Types } from 'mongoose';
 
 export interface ApiKeyServiceDependencies {
   validateAgentApiKey: AllMethods['validateAgentApiKey'];
@@ -14,13 +13,13 @@ export interface ApiKeyServiceDependencies {
   listAgentApiKeys: AllMethods['listAgentApiKeys'];
   deleteAgentApiKey: AllMethods['deleteAgentApiKey'];
   getAgentApiKeyById: AllMethods['getAgentApiKeyById'];
-  findUser: (query: { _id: string | Types.ObjectId }) => Promise<IUser | null>;
+  findUser: (query: { _id: string }) => Promise<IUser | null>;
 }
 
 export interface RemoteAgentAccessResult {
   hasAccess: boolean;
   permissions: number;
-  agent: { _id: Types.ObjectId; [key: string]: unknown } | null;
+  agent: { _id: string; [key: string]: unknown } | null;
 }
 
 export class AgentApiKeyService {
@@ -38,28 +37,22 @@ export class AgentApiKeyService {
   }
 
   async createApiKey(params: {
-    userId: string | Types.ObjectId;
+    userId: string;
     name: string;
     expiresAt?: Date | null;
   }): Promise<AgentApiKeyCreateResult> {
     return this.deps.createAgentApiKey(params);
   }
 
-  async listApiKeys(userId: string | Types.ObjectId): Promise<AgentApiKeyListItem[]> {
+  async listApiKeys(userId: string): Promise<AgentApiKeyListItem[]> {
     return this.deps.listAgentApiKeys(userId);
   }
 
-  async deleteApiKey(
-    keyId: string | Types.ObjectId,
-    userId: string | Types.ObjectId,
-  ): Promise<boolean> {
+  async deleteApiKey(keyId: string, userId: string): Promise<boolean> {
     return this.deps.deleteAgentApiKey(keyId, userId);
   }
 
-  async getApiKeyById(
-    keyId: string | Types.ObjectId,
-    userId: string | Types.ObjectId,
-  ): Promise<AgentApiKeyListItem | null> {
+  async getApiKeyById(keyId: string, userId: string): Promise<AgentApiKeyListItem | null> {
     return this.deps.getAgentApiKeyById(keyId, userId);
   }
 
@@ -73,9 +66,7 @@ export class AgentApiKeyService {
   }
 }
 
-export function createApiKeyServiceDependencies(
-  _mongoose?: typeof import('mongoose'),
-): ApiKeyServiceDependencies {
+export function createApiKeyServiceDependencies(): ApiKeyServiceDependencies {
   const methods = createMethods();
   return {
     validateAgentApiKey: methods.validateAgentApiKey,
@@ -92,7 +83,7 @@ export interface GetRemoteAgentPermissionsDeps {
     userId: string;
     role?: string;
     resourceType: ResourceType;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
   }) => Promise<number>;
 }
 
@@ -101,7 +92,7 @@ export async function getRemoteAgentPermissions(
   deps: GetRemoteAgentPermissionsDeps,
   userId: string,
   role: string | undefined,
-  resourceId: string | Types.ObjectId,
+  resourceId: string,
 ): Promise<number> {
   const agentPerms = await deps.getEffectivePermissions({
     userId,
@@ -126,14 +117,12 @@ export async function checkRemoteAgentAccess(params: {
   userId: string;
   role?: string;
   agentId: string;
-  getAgent: (query: {
-    id: string;
-  }) => Promise<{ _id: Types.ObjectId; [key: string]: unknown } | null>;
+  getAgent: (query: { id: string }) => Promise<{ _id: string; [key: string]: unknown } | null>;
   getEffectivePermissions: (params: {
     userId: string;
     role?: string;
     resourceType: ResourceType;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
   }) => Promise<number>;
 }): Promise<RemoteAgentAccessResult> {
   const { userId, role, agentId, getAgent, getEffectivePermissions } = params;

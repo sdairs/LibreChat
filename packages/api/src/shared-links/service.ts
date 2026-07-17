@@ -1,14 +1,12 @@
-import mongoose from 'mongoose';
 import { createMethods, logger } from '@librechat/data-schemas';
 import { PrincipalType, ResourceType, AccessRoleIds } from 'librechat-data-provider';
-import type { Types, DeleteResult } from 'mongoose';
-import type { AllMethods } from '@librechat/data-schemas';
+import type { AllMethods, DeleteResultSummary } from '@librechat/data-schemas';
 import { AccessControlService } from '~/acl/accessControlService';
 
 let _aclService: AccessControlService | null = null;
 function getAclService(): AccessControlService {
   if (!_aclService) {
-    _aclService = new AccessControlService(mongoose);
+    _aclService = new AccessControlService();
   }
   return _aclService;
 }
@@ -22,7 +20,7 @@ function getMethods(): AllMethods {
 }
 
 export async function grantCreationPermissions(
-  sharedLinkId: string | Types.ObjectId,
+  sharedLinkId: string,
   userId: string,
   grantPublic: boolean = true,
   expiredAt?: Date | null,
@@ -76,10 +74,7 @@ export async function grantCreationPermissions(
   }
 }
 
-export async function ensureLinkPermissions(
-  sharedLinkId: string | Types.ObjectId,
-  userId: string,
-): Promise<void> {
+export async function ensureLinkPermissions(sharedLinkId: string, userId: string): Promise<void> {
   const resourceId = sharedLinkId.toString();
   const share = await getMethods().getSharedLinkById(resourceId);
 
@@ -106,8 +101,8 @@ export async function ensureLinkPermissions(
 }
 
 export async function cleanupSharedLinkPermissions(
-  resourceId: string | Types.ObjectId,
-): Promise<DeleteResult> {
+  resourceId: string,
+): Promise<DeleteResultSummary> {
   return getAclService().removeAllPermissions({
     resourceType: ResourceType.SHARED_LINK,
     resourceId,
@@ -115,8 +110,8 @@ export async function cleanupSharedLinkPermissions(
 }
 
 export async function cleanupBulkSharedLinkPermissions(
-  resourceIds: (string | Types.ObjectId)[],
-): Promise<DeleteResult> {
+  resourceIds: string[],
+): Promise<DeleteResultSummary> {
   return getMethods().deleteAclEntries({
     resourceType: ResourceType.SHARED_LINK,
     resourceId: { $in: resourceIds.map((id) => id.toString()) },
@@ -124,7 +119,7 @@ export async function cleanupBulkSharedLinkPermissions(
 }
 
 export async function updateSharedLinkPermissionsExpiration(
-  resourceId: string | Types.ObjectId,
+  resourceId: string,
   expiredAt: Date | null,
 ): Promise<void> {
   await getMethods().setSharedLinkAclExpiration(resourceId.toString(), expiredAt);

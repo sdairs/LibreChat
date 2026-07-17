@@ -34,6 +34,8 @@ import {
   MAX_AUDIT_EXPORT_ROWS,
   MAX_AUDIT_LOG_LIMIT,
   MAX_AUDIT_VERIFY_ROWS,
+  GENESIS_HASH,
+  PLATFORM_CHAIN_KEY,
   type AuditLogMethods,
 } from './auditLog';
 import { createShareMethods, type ShareMethods } from './share';
@@ -128,6 +130,7 @@ export {
   inferSkillFileCategory,
 };
 export { AUDIT_SCHEMA_VERSION, MAX_AUDIT_EXPORT_ROWS, MAX_AUDIT_LOG_LIMIT, MAX_AUDIT_VERIFY_ROWS };
+export { GENESIS_HASH, PLATFORM_CHAIN_KEY };
 export { MAX_TOOL_FAVORITES };
 
 export type AllMethods = UserMethods &

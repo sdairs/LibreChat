@@ -25,8 +25,6 @@ const mockHttpInstrumentation = jest.fn((options?: HttpInstrumentationOptions) =
   name: 'http',
   options,
 }));
-const mockMongoDBInstrumentation = jest.fn(() => ({ name: 'mongodb' }));
-const mockMongooseInstrumentation = jest.fn(() => ({ name: 'mongoose' }));
 const mockUndiciInstrumentation = jest.fn((options?: UndiciInstrumentationOptions) => ({
   name: 'undici',
   options,
@@ -53,22 +51,6 @@ jest.mock(
   '@opentelemetry/instrumentation-http',
   () => ({
     HttpInstrumentation: mockHttpInstrumentation,
-  }),
-  { virtual: true },
-);
-
-jest.mock(
-  '@opentelemetry/instrumentation-mongodb',
-  () => ({
-    MongoDBInstrumentation: mockMongoDBInstrumentation,
-  }),
-  { virtual: true },
-);
-
-jest.mock(
-  '@opentelemetry/instrumentation-mongoose',
-  () => ({
-    MongooseInstrumentation: mockMongooseInstrumentation,
   }),
   { virtual: true },
 );
@@ -180,8 +162,6 @@ describe('telemetry SDK lifecycle', () => {
       }),
     );
     expect(mockExpressInstrumentation).toHaveBeenCalledTimes(1);
-    expect(mockMongoDBInstrumentation).toHaveBeenCalledTimes(1);
-    expect(mockMongooseInstrumentation).toHaveBeenCalledTimes(1);
     expect(mockUndiciInstrumentation).toHaveBeenCalledTimes(1);
   });
 

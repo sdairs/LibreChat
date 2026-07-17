@@ -1,6 +1,5 @@
 import { and, asc, eq, isNull } from 'drizzle-orm';
 
-import type { Types } from 'mongoose';
 import type * as t from '~/types';
 
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
@@ -15,7 +14,7 @@ const formatDate = (date: Date): string => {
 };
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape here and
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
  * presented as the P0 client-contract type (string ids at runtime, which is what consumers read).
  */
 function toLean<T>(doc: object): T {
@@ -62,13 +61,13 @@ export function createMemoryMethods(): {
     agentId,
   }: t.SetMemoryParams) => Promise<t.MemoryResult>;
   deleteMemory: ({ userId, key, agentId }: t.DeleteMemoryParams) => Promise<t.MemoryResult>;
-  getAllUserMemories: (userId: string | Types.ObjectId) => Promise<t.IMemoryEntryLean[]>;
+  getAllUserMemories: (userId: string) => Promise<t.IMemoryEntryLean[]>;
   getUserMemories: ({ userId, agentId }: t.GetUserMemoriesParams) => Promise<t.IMemoryEntryLean[]>;
   getFormattedMemories: ({
     userId,
     agentId,
   }: t.GetFormattedMemoriesParams) => Promise<t.FormattedMemoriesResult>;
-  deleteAllUserMemories: (userId: string | Types.ObjectId) => Promise<number>;
+  deleteAllUserMemories: (userId: string) => Promise<number>;
 } {
   /**
    * Creates a new memory entry for a user.
@@ -186,9 +185,7 @@ export function createMemoryMethods(): {
   /**
    * Gets all memory entries for a user across every partition
    */
-  async function getAllUserMemories(
-    userId: string | Types.ObjectId,
-  ): Promise<t.IMemoryEntryLean[]> {
+  async function getAllUserMemories(userId: string): Promise<t.IMemoryEntryLean[]> {
     try {
       const rows = await getDb()
         .select()
@@ -272,7 +269,7 @@ export function createMemoryMethods(): {
   /**
    * Deletes all memory entries for a user
    */
-  async function deleteAllUserMemories(userId: string | Types.ObjectId): Promise<number> {
+  async function deleteAllUserMemories(userId: string): Promise<number> {
     try {
       const deleted = await getDb()
         .delete(memories)

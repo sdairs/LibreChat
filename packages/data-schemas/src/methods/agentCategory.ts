@@ -1,6 +1,5 @@
 import { and, asc, eq, isNotNull, sql } from 'drizzle-orm';
 
-import type { Types } from 'mongoose';
 import type { BulkWriteSummary, IAgentCategory } from '~/types';
 
 import { agentCategories, agents } from '~/db/schema';
@@ -8,7 +7,7 @@ import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
 
 type AgentCategoryRow = typeof agentCategories.$inferSelect;
 
-/** Boundary cast mirroring mongoose `.lean<T>()`. */
+/** Boundary cast to the lean read contract. */
 function toLean(doc: object): IAgentCategory {
   return doc as IAgentCategory;
 }
@@ -51,7 +50,7 @@ export function createAgentCategoryMethods(): {
     updateData: Partial<IAgentCategory>,
   ) => Promise<IAgentCategory | null>;
   deleteCategory: (value: string) => Promise<boolean>;
-  findCategoryById: (id: string | Types.ObjectId) => Promise<IAgentCategory | null>;
+  findCategoryById: (id: string) => Promise<IAgentCategory | null>;
   getAllCategories: () => Promise<IAgentCategory[]>;
   ensureDefaultCategories: () => Promise<boolean>;
 } {
@@ -226,7 +225,7 @@ export function createAgentCategoryMethods(): {
   /**
    * Find a category by primary-key uuid.
    */
-  async function findCategoryById(id: string | Types.ObjectId): Promise<IAgentCategory | null> {
+  async function findCategoryById(id: string): Promise<IAgentCategory | null> {
     const rows = await getDb()
       .select()
       .from(agentCategories)

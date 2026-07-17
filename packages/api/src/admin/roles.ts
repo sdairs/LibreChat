@@ -5,11 +5,11 @@ import type {
   IUser,
   IConfig,
   AdminMember,
+  QueryFilter,
   ISystemGrant,
   RecordAuditEntryInput,
   RecordAuditEntryOptions,
 } from '@librechat/data-schemas';
-import type { FilterQuery, Types } from 'mongoose';
 import type { Response } from 'express';
 import type { ServerRequest } from '~/types/http';
 import { parsePagination } from './pagination';
@@ -87,7 +87,7 @@ interface RoleMemberParams extends RoleNameParams {
   userId: string;
 }
 
-export type RoleListItem = { _id: Types.ObjectId | string; name: string; description?: string };
+export type RoleListItem = { _id: string; name: string; description?: string };
 
 export interface AdminRolesDeps {
   listRoles: (options?: { limit?: number; offset?: number }) => Promise<RoleListItem[]>;
@@ -102,7 +102,7 @@ export interface AdminRolesDeps {
   ) => Promise<void>;
   deleteRoleByName: (name: string) => Promise<IRole | null>;
   findUser: (
-    criteria: FilterQuery<IUser>,
+    criteria: QueryFilter<IUser>,
     fields?: string | string[] | null,
   ) => Promise<IUser | null>;
   updateUser: (userId: string, data: Partial<IUser>) => Promise<IUser | null>;
@@ -115,20 +115,17 @@ export interface AdminRolesDeps {
   ) => Promise<IUser[]>;
   countUsersByRole: (roleName: string) => Promise<number>;
   /** Removes the per-principal config override (keyed by type + name, not ObjectId). */
-  deleteConfig: (
-    principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
-  ) => Promise<IConfig | null>;
+  deleteConfig: (principalType: PrincipalType, principalId: string) => Promise<IConfig | null>;
   /** Removes all ACL entries scoped to this principal. */
   deleteAclEntries: (filter: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
+    principalId: string;
   }) => Promise<void>;
   /** Removes all system capability grants held by this principal and returns
    * the removed grants so each can be audited. */
   deleteGrantsForPrincipal: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     options?: { tenantId?: string },
   ) => Promise<ISystemGrant[]>;
   /** Optional audit emission for grants removed by the role-deletion cascade.

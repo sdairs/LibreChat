@@ -2,9 +2,7 @@ export * from './app';
 export * from './admin';
 export * from './common';
 export * from './crypto';
-export * from './schema';
 export * from './utils';
-export { createModels } from './models';
 export {
   createMethods,
   getExpressSession,
@@ -40,6 +38,8 @@ export {
   MAX_AUDIT_LOG_LIMIT,
   MAX_AUDIT_VERIFY_ROWS,
   MAX_TOOL_FAVORITES,
+  GENESIS_HASH,
+  PLATFORM_CHAIN_KEY,
 } from './methods';
 export { FAVORITE_ITEM_TYPES } from './types/favorite';
 export type * from './types';
@@ -52,7 +52,6 @@ export {
   AUDIT_ACTOR_TYPES,
   AUDIT_ACTION_CATEGORY,
 } from './types/admin';
-export { GENESIS_HASH, PLATFORM_CHAIN_KEY } from './schema/auditLog';
 export { default as logger } from './config/winston';
 export { redactMessage } from './config/parsers';
 export {
@@ -74,6 +73,7 @@ export {
   getInsertTenantId,
 } from './db/public';
 export type { DbClient } from './db/public';
+export { migrateDatabase, pingDb } from './db/migrate';
 export { deleteExpired, startExpiredSweeper } from './db/sweeper';
 export type {
   DeleteExpiredOptions,

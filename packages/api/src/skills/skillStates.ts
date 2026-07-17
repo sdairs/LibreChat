@@ -1,5 +1,4 @@
 import { isUuidString, isValidObjectIdString } from '@librechat/data-schemas';
-import type { Types } from 'mongoose';
 
 /**
  * A skill-state key is a valid skill id: a PG uuid (real DB skills) or a 24-hex ObjectId
@@ -134,7 +133,7 @@ export interface PruneOrphansDeps {
   /** Returns the subset of the given IDs that exist as Skill documents. */
   findExistingSkillIds: (validIds: string[]) => Promise<string[]>;
   /** Returns IDs the current user has VIEW access to via ACL. */
-  findAccessibleSkillIds: () => Promise<Array<Types.ObjectId | string>>;
+  findAccessibleSkillIds: () => Promise<Array<string>>;
 }
 
 /**

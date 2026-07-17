@@ -38,7 +38,7 @@ export interface SearchRemovalKey {
 
 /**
  * Store-agnostic document the DAL search-sync helpers consume, built from a persisted PG
- * `RETURNING` row (never a hydrated mongoose `Document`). `text` is the search body
+ * `RETURNING` row (never a hydrated ORM document). `text` is the search body
  * (`search_text`, already content-flattened at write); `content` is the raw parts, flattened into
  * `text` on the spot when present. `updatedAt` seeds the ReplacingMergeTree version and `tenantId`
  * the tenant-scoped ORDER BY key.

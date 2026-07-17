@@ -6,7 +6,6 @@ import {
   BASE_CONFIG_PRINCIPAL_ID,
 } from '@librechat/data-schemas';
 import type { AppConfig, IConfig } from '@librechat/data-schemas';
-import type { Types } from 'mongoose';
 
 const BASE_CONFIG_KEY = '_BASE_';
 
@@ -37,14 +36,14 @@ export interface AppConfigServiceDeps {
   cacheKeys: { APP_CONFIG: string };
   /** Fetch applicable DB config overrides for a set of principals. */
   getApplicableConfigs: (
-    principals?: Array<{ principalType: string; principalId?: string | Types.ObjectId }>,
+    principals?: Array<{ principalType: string; principalId?: string }>,
   ) => Promise<IConfig[]>;
   /** Resolve full principal list (user + role + groups) from userId/role. */
   getUserPrincipals: (params: {
-    userId: string | Types.ObjectId;
+    userId: string;
     role?: string | null;
     idOnTheSource?: string | null;
-  }) => Promise<Array<{ principalType: string; principalId?: string | Types.ObjectId }>>;
+  }) => Promise<Array<{ principalType: string; principalId?: string }>>;
   /** TTL in ms for per-user/role merged config caches. Defaults to 60 000. */
   overrideCacheTtl?: number;
 }
@@ -137,7 +136,7 @@ export function createAppConfigService(deps: AppConfigServiceDeps): {
     role?: string,
     userId?: string,
     idOnTheSource?: string | null,
-  ): Promise<Array<{ principalType: string; principalId?: string | Types.ObjectId }>> {
+  ): Promise<Array<{ principalType: string; principalId?: string }>> {
     if (userId) {
       const params: { userId: string; role?: string | null; idOnTheSource?: string | null } = {
         userId,
@@ -148,7 +147,7 @@ export function createAppConfigService(deps: AppConfigServiceDeps): {
       }
       return getUserPrincipals(params);
     }
-    const principals: Array<{ principalType: string; principalId?: string | Types.ObjectId }> = [];
+    const principals: Array<{ principalType: string; principalId?: string }> = [];
     if (role) {
       principals.push({ principalType: PrincipalType.ROLE, principalId: role });
     }

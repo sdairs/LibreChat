@@ -8,12 +8,15 @@ const express = require('express');
 const passport = require('passport');
 const compression = require('compression');
 const cookieParser = require('cookie-parser');
-const mongoSanitize = require('express-mongo-sanitize');
 const {
   logger,
+  pingDb,
+  closeDb,
   runAsSystem,
   tenantStorage,
   searchEnabled,
+  closeClickHouse,
+  migrateDatabase,
   ensureSearchSchema,
   reconcileSearchIndexes,
   startExpiredSweeper,
@@ -37,9 +40,9 @@ const {
   maybeInjectQueryDevtoolsBootstrap,
   preAuthTenantMiddleware,
   setupGracefulShutdown,
+  registerShutdownTask,
   updateInterfacePermissions,
 } = require('@librechat/api');
-const { connectDb } = require('~/db');
 const {
   updateAccessPermissions,
   sweepOrphanedPreviews,
@@ -117,9 +120,11 @@ const startServer = async () => {
   if (typeof Bun !== 'undefined') {
     axios.defaults.headers.common['Accept-Encoding'] = 'gzip';
   }
-  await connectDb();
-
-  logger.info('Connected to MongoDB');
+  // Fresh deployments boot against empty Postgres: apply pending drizzle migrations with the
+  // owner role, then fail fast on an unset/unreachable DATABASE_URL before the first request
+  // (getDb() is lazy). Both throw on failure → startServer().catch → process.exit(1).
+  await migrateDatabase();
+  await pingDb();
   // ClickHouse search index (P5): ensure the derived search schema exists, run a startup
   // reconciliation pass (empty CH ⇒ full backfill), then reconcile on an interval to self-heal
   // any dual-write gaps that accrue over a long-lived process. Single instance, so a plain
@@ -163,11 +168,8 @@ const startServer = async () => {
   // App-level TTL sweeper (P4): one batched deleteExpired() pass across the Postgres tables that
   // used to carry Mongo TTL indexes, on a jittered ~60s interval. Single instance, so an in-proc
   // timer needs no distributed lock. The onSearchExpired seam (P5) purges the ClickHouse search
-  // index for expired conversations/messages; it no-ops when search is disabled. Only runs when
-  // Postgres is configured.
-  if (process.env.DATABASE_URL) {
-    startExpiredSweeper({ onSearchExpired });
-  }
+  // index for expired conversations/messages; it no-ops when search is disabled.
+  startExpiredSweeper({ onSearchExpired });
   // Register any programmatic tool-approval policy hooks declared in
   // `endpoints.agents.toolApproval.hooks`. Honor the `enabled` kill switch: when tool
   // approval is off we pass no hooks, so a disabled endpoint imports/runs nothing (and any
@@ -232,20 +234,6 @@ const startServer = async () => {
   app.use(express.urlencoded({ extended: true, limit: '3mb' }));
   app.use(handleJsonParseError);
 
-  /**
-   * Express 5 Compatibility: Make req.query writable for mongoSanitize
-   * In Express 5, req.query is read-only by default, but express-mongo-sanitize needs to modify it
-   */
-  app.use((req, _res, next) => {
-    Object.defineProperty(req, 'query', {
-      ...Object.getOwnPropertyDescriptor(req, 'query'),
-      value: req.query,
-      writable: true,
-    });
-    next();
-  });
-
-  app.use(mongoSanitize());
   app.use(cors());
   app.use(cookieParser());
 
@@ -387,16 +375,17 @@ const startServer = async () => {
     }
   });
 
+  registerShutdownTask('closeDb', closeDb);
+  registerShutdownTask('closeClickHouse', closeClickHouse);
   setupGracefulShutdown(server);
 };
 
 /**
- * Boot rejections (e.g. `connectDb`, `getAppConfig`, `performStartupChecks`)
- * must remain fail-fast: a half-initialized process with no listening HTTP
- * server should die immediately so the orchestrator restarts it, instead of
- * being kept alive by the `unhandledRejection` handler below until the
- * liveness probe eventually times out. Mirrors the pattern in
- * `experimental.js`.
+ * Boot rejections (e.g. `migrateDatabase`, `pingDb`, `getAppConfig`,
+ * `performStartupChecks`) must remain fail-fast: a half-initialized process
+ * with no listening HTTP server should die immediately so the orchestrator
+ * restarts it, instead of being kept alive by the `unhandledRejection` handler
+ * below until the liveness probe eventually times out.
  */
 startServer().catch((err) => {
   logger.error('Failed to start server:', err);

@@ -1,13 +1,14 @@
 import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
 
-import type { QueryOptions } from 'mongoose';
 import type { SQL } from 'drizzle-orm';
 import type {
   IToken,
-  TokenCreateData,
-  TokenDeleteResult,
+  SortSpec,
   TokenQuery,
+  TokenCreateData,
   TokenUpdateData,
+  TokenDeleteResult,
+  TokenQueryOptions,
 } from '~/types';
 
 import { getDb, getInsertTenantId, stripNulls } from '~/db';
@@ -17,8 +18,8 @@ import logger from '~/config/winston';
 type TokenRow = typeof tokens.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape here and
- * presented as the P0 client-contract type (a mongoose `Document` subtype at the type level; a
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
+ * presented as the P0 client-contract type (a
  * plain object with string ids at runtime, which is exactly what the frozen surface consumers read).
  */
 function toLean<T>(doc: object): T {
@@ -44,7 +45,7 @@ function toTokenDoc(row: TokenRow): IToken {
   );
 }
 
-/** Sortable columns for `findToken`'s `options.sort` (mongoose sort object → drizzle `orderBy`). */
+/** Sortable columns for `findToken`'s `options.sort` (sort object → drizzle `orderBy`). */
 const TOKEN_SORT_COLUMNS = {
   createdAt: tokens.createdAt,
   updatedAt: tokens.updatedAt,
@@ -55,7 +56,7 @@ const TOKEN_SORT_COLUMNS = {
   token: tokens.token,
 } as const;
 
-function buildTokenOrderBy(sort: QueryOptions['sort']): SQL[] {
+function buildTokenOrderBy(sort: SortSpec | undefined): SQL[] {
   if (sort == null || typeof sort !== 'object' || Array.isArray(sort)) {
     return [];
   }
@@ -88,7 +89,7 @@ function identifierCondition(value: string | RegExp | null): SQL {
 
 /** Factory function that returns the Postgres-backed token methods. */
 export function createTokenMethods(): {
-  findToken: (query: TokenQuery, options?: QueryOptions) => Promise<IToken | null>;
+  findToken: (query: TokenQuery, options?: TokenQueryOptions) => Promise<IToken | null>;
   createToken: (tokenData: TokenCreateData) => Promise<IToken>;
   updateToken: (query: TokenQuery, updateData: TokenUpdateData) => Promise<IToken | null>;
   deleteTokens: (query: TokenQuery) => Promise<TokenDeleteResult>;
@@ -241,7 +242,7 @@ export function createTokenMethods(): {
    * Finds a Token document that matches the provided query. Email is normalized to lowercase for
    * case-insensitive matching (asymmetric with `createToken`, which stores it verbatim).
    */
-  async function findToken(query: TokenQuery, options?: QueryOptions): Promise<IToken | null> {
+  async function findToken(query: TokenQuery, options?: TokenQueryOptions): Promise<IToken | null> {
     try {
       const conditions: SQL[] = [];
       if (query.userId) {

@@ -17,7 +17,7 @@ export const TEMPLATE_DB = 'template';
 
 /**
  * A single isolated Postgres database cloned from the migrated template, with the pools a
- * test file needs. Mirrors the per-file mongodb-memory-server lifecycle: one DB per test file,
+ * test file needs. Mirrors the per-file test-DB lifecycle: one DB per test file,
  * torn down in `afterAll` via {@link drop}.
  */
 export interface TestDb {

@@ -1,3 +1,4 @@
+import { v7 as uuidv7 } from 'uuid';
 /**
  * Stub `buildBashExecutionToolDescription` since the installed SDK version
  * may pre-date the export. Kept as a partial mock so `Providers` and the
@@ -536,11 +537,10 @@ describe('initializeAgent — provider web_search precedence', () => {
       model: 'gemini-3.5-flash',
       providerTools: [nativeGoogleSearchTool],
     });
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
     const author = {
       toString: () => req.user?.id,
-    } as unknown as import('mongoose').Types.ObjectId;
+    } as unknown as string;
 
     const result = await initializeAgent(
       {
@@ -1103,8 +1103,7 @@ describe('initializeAgent — manual skill priming (Phase 3)', () => {
 
   it('attaches resolved manual skill primes to the initialized agent', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
     /**
      * Ownership-based active-state default only kicks in when
      * `skill.author.toString() === userId`. The default mock user id is a
@@ -1113,7 +1112,7 @@ describe('initializeAgent — manual skill priming (Phase 3)', () => {
      */
     const ownerAuthor = {
       toString: () => req.user?.id,
-    } as unknown as import('mongoose').Types.ObjectId;
+    } as unknown as string;
 
     const getSkillByName: InitializeAgentDbMethods['getSkillByName'] = jest.fn().mockResolvedValue({
       _id: skillId,
@@ -1150,8 +1149,7 @@ describe('initializeAgent — manual skill priming (Phase 3)', () => {
 
   it('leaves manualSkillPrimes undefined when no manualSkills are provided', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     const result = await initializeAgent(
       {
@@ -1172,8 +1170,7 @@ describe('initializeAgent — manual skill priming (Phase 3)', () => {
 
   it('returns empty array when every manual skill is unresolvable (no primes, no throw)', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     const getSkillByName: InitializeAgentDbMethods['getSkillByName'] = jest
       .fn()
@@ -1222,8 +1219,7 @@ describe('initializeAgent — manual skill priming (Phase 3)', () => {
 
   it('silently no-ops when getSkillByName is not provided in db methods', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     const result = await initializeAgent(
       {
@@ -1264,22 +1260,21 @@ describe('initializeAgent — skill `allowed-tools` union (Phase 6)', () => {
   const buildGetSkillByName = (
     name: string,
     allowedTools: string[] | undefined,
-    skillId: import('mongoose').Types.ObjectId,
+    skillId: string,
     userId: string,
   ): InitializeAgentDbMethods['getSkillByName'] =>
     jest.fn().mockResolvedValue({
       _id: skillId,
       name,
       body: `body of ${name}`,
-      author: { toString: () => userId } as unknown as import('mongoose').Types.ObjectId,
+      author: { toString: () => userId } as unknown as string,
       ...(allowedTools !== undefined ? { allowedTools } : {}),
     });
 
   it('passes the union of agent.tools + allowed-tools to loadTools and merges resulting toolDefinitions', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = ['web_search'];
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     /* Mock loadTools to echo back what was requested as toolDefinitions —
        lets the test assert both the input list and the output merge. */
@@ -1331,8 +1326,7 @@ describe('initializeAgent — skill `allowed-tools` union (Phase 6)', () => {
   it('does not call loadTools twice when the skill declares no allowed-tools', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = ['web_search'];
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     const getSkillByName = buildGetSkillByName('plain', undefined, skillId, req.user!.id);
 
@@ -1358,8 +1352,7 @@ describe('initializeAgent — skill `allowed-tools` union (Phase 6)', () => {
   it('skips extras already on the agent (agent baseline wins; no double-loading)', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = ['web_search', 'execute_code'];
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     const getSkillByName = buildGetSkillByName(
       'overlap',
@@ -1395,8 +1388,7 @@ describe('initializeAgent — skill `allowed-tools` union (Phase 6)', () => {
        baseline tools. This test pins the retry-on-undefined behavior. */
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = ['web_search'];
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     let call = 0;
     loadTools.mockImplementation(async ({ tools }: { tools: string[] }) => {
@@ -1451,8 +1443,7 @@ describe('initializeAgent — skill `allowed-tools` union (Phase 6)', () => {
   it('retries loadTools without extras when the union call throws (agent tools must still load)', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = ['web_search'];
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     /* First call (with extras) fails; second call (without extras) succeeds. */
     let call = 0;
@@ -1512,8 +1503,7 @@ describe('initializeAgent — skill `allowed-tools` union (Phase 6)', () => {
        but host-provided file authoring remains available for skill access. */
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = ['web_search'];
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     /* Both calls (with extras + without extras) silently return undefined. */
     loadTools.mockResolvedValue(undefined);
@@ -1577,8 +1567,7 @@ describe('initializeAgent — skill `allowed-tools` union (Phase 6)', () => {
   it('does not invoke loadTools twice when the agent has no tools and the skill adds none', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = [];
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
+    const skillId = uuidv7();
 
     const getSkillByName = buildGetSkillByName('plain', [], skillId, req.user!.id);
 
@@ -1649,9 +1638,8 @@ describe('initializeAgent — execute_code capability expansion', () => {
   it('upgrades read_file to the skill-aware description when active skills are in scope', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = ['execute_code'];
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
-    const author = { toString: () => req.user?.id } as unknown as import('mongoose').Types.ObjectId;
+    const skillId = uuidv7();
+    const author = { toString: () => req.user?.id } as unknown as string;
 
     const result = await initializeAgent(
       {
@@ -1695,9 +1683,8 @@ describe('initializeAgent — execute_code capability expansion', () => {
   it('keeps skill authoring tools hidden for read-only skill access', async () => {
     const { agent, req, res, loadTools, db } = createMocks();
     agent.tools = [];
-    const { Types } = await import('mongoose');
-    const skillId = new Types.ObjectId();
-    const author = { toString: () => req.user?.id } as unknown as import('mongoose').Types.ObjectId;
+    const skillId = uuidv7();
+    const author = { toString: () => req.user?.id } as unknown as string;
 
     const result = await initializeAgent(
       {

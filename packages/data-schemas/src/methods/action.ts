@@ -2,8 +2,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
-import type { FilterQuery } from 'mongoose';
-import type { IAction } from '~/types';
+import type { IAction, QueryFilter } from '~/types';
 
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
 import { actions } from '~/db/schema';
@@ -22,7 +21,7 @@ const ACTION_FILTER_COLUMNS: Record<string, AnyPgColumn> = {
   type: actions.type,
 };
 
-/** Boundary cast mirroring mongoose `.lean<T>()`. */
+/** Boundary cast to the lean read contract. */
 function toLean(doc: object): IAction {
   return doc as IAction;
 }
@@ -47,7 +46,7 @@ function toActionDoc(row: ActionRow): IAction {
 }
 
 /** Builds a WHERE predicate from a Mongo-style filter (supports scalar equality and `$in`). */
-function buildActionWhere(searchParams: FilterQuery<IAction>): SQL | undefined {
+function buildActionWhere(searchParams: QueryFilter<IAction>): SQL | undefined {
   const conds: SQL[] = [];
   for (const [key, value] of Object.entries(searchParams)) {
     const column = ACTION_FILTER_COLUMNS[key];
@@ -111,7 +110,7 @@ function toActionColumns(data: Partial<IAction>): Partial<typeof actions.$inferI
 
 /** Extracts scalar-equality filter fields (skipping `$in`/operator objects) as a column payload. */
 function searchEqualityColumns(
-  searchParams: FilterQuery<IAction>,
+  searchParams: QueryFilter<IAction>,
 ): Partial<typeof actions.$inferInsert> {
   const values: Partial<typeof actions.$inferInsert> = {};
   for (const [key, value] of Object.entries(searchParams)) {
@@ -138,15 +137,15 @@ function stripSensitive(doc: IAction): void {
 
 export function createActionMethods(): {
   getActions: (
-    searchParams: FilterQuery<IAction>,
+    searchParams: QueryFilter<IAction>,
     includeSensitive?: boolean,
   ) => Promise<IAction[]>;
   updateAction: (
-    searchParams: FilterQuery<IAction>,
+    searchParams: QueryFilter<IAction>,
     updateData: Partial<IAction>,
   ) => Promise<IAction | null>;
-  deleteAction: (searchParams: FilterQuery<IAction>) => Promise<IAction | null>;
-  deleteActions: (searchParams: FilterQuery<IAction>) => Promise<number>;
+  deleteAction: (searchParams: QueryFilter<IAction>) => Promise<IAction | null>;
+  deleteActions: (searchParams: QueryFilter<IAction>) => Promise<number>;
 } {
   /**
    * Update an action with new data without overwriting existing properties, or create a new action
@@ -155,7 +154,7 @@ export function createActionMethods(): {
    * merged values are inserted with `ON CONFLICT` on that key to close the create race.
    */
   async function updateAction(
-    searchParams: FilterQuery<IAction>,
+    searchParams: QueryFilter<IAction>,
     updateData: Partial<IAction>,
   ): Promise<IAction | null> {
     const db = getDb();
@@ -195,7 +194,7 @@ export function createActionMethods(): {
    * Retrieves all actions that match the given search parameters.
    */
   async function getActions(
-    searchParams: FilterQuery<IAction>,
+    searchParams: QueryFilter<IAction>,
     includeSensitive = false,
   ): Promise<IAction[]> {
     const where = buildActionWhere(searchParams);
@@ -212,7 +211,7 @@ export function createActionMethods(): {
   /**
    * Deletes a single action by params (Mongo `findOneAndDelete`).
    */
-  async function deleteAction(searchParams: FilterQuery<IAction>): Promise<IAction | null> {
+  async function deleteAction(searchParams: QueryFilter<IAction>): Promise<IAction | null> {
     const db = getDb();
     const where = buildActionWhere(searchParams);
     const found = where
@@ -228,7 +227,7 @@ export function createActionMethods(): {
   /**
    * Deletes all actions matching the given params. Returns the number of rows removed.
    */
-  async function deleteActions(searchParams: FilterQuery<IAction>): Promise<number> {
+  async function deleteActions(searchParams: QueryFilter<IAction>): Promise<number> {
     const rows = await getDb()
       .delete(actions)
       .where(buildActionWhere(searchParams))

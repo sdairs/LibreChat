@@ -6,7 +6,14 @@ import {
 } from 'librechat-data-provider';
 import { SYSTEM_TENANT_ID, getTenantId } from '@librechat/data-schemas';
 
-import type { AnyBulkWriteOperation, Types } from 'mongoose';
+/** Bulk ACL write op shape accepted by the DAL `bulkWriteAclEntries` method. */
+interface AclBulkWriteOp {
+  updateOne: {
+    filter: Record<string, unknown>;
+    update: Record<string, unknown>;
+    upsert?: boolean;
+  };
+}
 
 export interface Principal {
   type: string;
@@ -40,16 +47,14 @@ export interface ResourceOwner {
 export interface EnricherDependencies {
   findResourceOwnersWithUser: (
     resourceType: string,
-    resourceId: string | Types.ObjectId,
+    resourceId: string,
     requiredPermBit: number,
   ) => Promise<ResourceOwner[]>;
   bulkWriteAclEntries: (
-    ops: AnyBulkWriteOperation[],
+    ops: AclBulkWriteOp[],
     options?: Record<string, unknown>,
   ) => Promise<unknown>;
-  findRoleByIdentifier: (
-    accessRoleId: string,
-  ) => Promise<{ _id: Types.ObjectId | string; permBits: number } | null>;
+  findRoleByIdentifier: (accessRoleId: string) => Promise<{ _id: string; permBits: number } | null>;
   logger: { error: (msg: string, ...args: unknown[]) => void };
 }
 
@@ -68,7 +73,7 @@ function matchesCurrentTenant(principal: { tenantId?: string }, tenantId?: strin
 /** Enriches REMOTE_AGENT principals with implicit AGENT owners (SHARE-bit holders). */
 export async function enrichRemoteAgentPrincipals(
   deps: EnricherDependencies,
-  resourceId: string | Types.ObjectId,
+  resourceId: string,
   principals: Principal[],
 ): Promise<EnrichResult> {
   const tenantId = getTenantId();
@@ -123,7 +128,7 @@ export async function enrichRemoteAgentPrincipals(
 /** Backfills REMOTE_AGENT ACL entries for AGENT owners (fire-and-forget) */
 export function backfillRemoteAgentPermissions(
   deps: EnricherDependencies,
-  resourceId: string | Types.ObjectId,
+  resourceId: string,
   entriesToBackfill: string[],
 ): void {
   if (entriesToBackfill.length === 0) {
@@ -165,7 +170,7 @@ export function backfillRemoteAgentPermissions(
         },
       }));
 
-      return deps.bulkWriteAclEntries(bulkOps as AnyBulkWriteOperation[], { ordered: false });
+      return deps.bulkWriteAclEntries(bulkOps as AclBulkWriteOp[], { ordered: false });
     })
     .catch((err: unknown) => {
       logger.error('[backfillRemoteAgentPermissions] Failed to backfill:', err);

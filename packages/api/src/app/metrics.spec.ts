@@ -5,7 +5,6 @@ import { EventEmitter } from 'events';
 import type { Request, Response } from 'express';
 import {
   createMetrics,
-  instrumentMongooseQueryMetrics,
   normalizePath,
   recordGenerationJob,
   recordGenerationStreamResumePendingEvents,
@@ -299,85 +298,6 @@ describe('createMetrics', () => {
     );
     expect(response.text).toMatch(
       /rum_proxy_requests_total\{endpoint="logs",result="collector_5xx"\} 1/,
-    );
-  });
-
-  it('tracks mongoose query counts and latency by model and operation', async () => {
-    class FakeQuery {
-      model = { modelName: 'User' };
-      op = 'findOne';
-
-      exec() {
-        return Promise.resolve({ _id: 'user-1' });
-      }
-    }
-
-    const app = express();
-    process.env.METRICS_SECRET = 'test-secret';
-    const { metricsRouter } = createMetrics();
-    app.use('/metrics', metricsRouter);
-
-    instrumentMongooseQueryMetrics({ Query: FakeQuery } as never);
-    await new FakeQuery().exec();
-
-    const response = await request(app)
-      .get('/metrics')
-      .set('Authorization', 'Bearer test-secret')
-      .expect(200);
-
-    expect(response.text).toMatch(
-      /mongoose_queries_total\{model="User",operation="findOne",status="success"\} 1/,
-    );
-    expect(response.text).toMatch(
-      /mongoose_query_duration_seconds_count\{model="User",operation="findOne",status="success"\} 1/,
-    );
-  });
-
-  it('does not instrument mongoose queries when metrics are not configured', async () => {
-    class FakeQuery {
-      model = { modelName: 'User' };
-      op = 'findOne';
-
-      exec() {
-        return Promise.resolve({ _id: 'user-1' });
-      }
-    }
-
-    const originalExec = FakeQuery.prototype.exec;
-
-    instrumentMongooseQueryMetrics({ Query: FakeQuery } as never);
-
-    expect(FakeQuery.prototype.exec).toBe(originalExec);
-  });
-
-  it('tracks mongoose query errors thrown before a promise is returned', async () => {
-    class ThrowingQuery {
-      model = { modelName: 'User' };
-      op = 'findOne';
-
-      exec() {
-        throw new Error('sync database error');
-      }
-    }
-
-    const app = express();
-    process.env.METRICS_SECRET = 'test-secret';
-    const { metricsRouter } = createMetrics();
-    app.use('/metrics', metricsRouter);
-
-    instrumentMongooseQueryMetrics({ Query: ThrowingQuery } as never);
-    expect(() => new ThrowingQuery().exec()).toThrow('sync database error');
-
-    const response = await request(app)
-      .get('/metrics')
-      .set('Authorization', 'Bearer test-secret')
-      .expect(200);
-
-    expect(response.text).toMatch(
-      /mongoose_queries_total\{model="User",operation="findOne",status="error"\} 1/,
-    );
-    expect(response.text).toMatch(
-      /mongoose_query_duration_seconds_count\{model="User",operation="findOne",status="error"\} 1/,
     );
   });
 

@@ -8,13 +8,12 @@ import {
 } from '@librechat/data-schemas';
 import type { SystemCapability, ConfigSection } from '@librechat/data-schemas';
 import type { NextFunction, Response } from 'express';
-import type { Types } from 'mongoose';
 import type { ResolvedPrincipal } from '~/types/principal';
 import type { ServerRequest } from '~/types/http';
 
 interface CapabilityDeps {
   getUserPrincipals: (params: {
-    userId: string | Types.ObjectId;
+    userId: string;
     role?: string | null;
     idOnTheSource?: string | null;
   }) => Promise<ResolvedPrincipal[]>;

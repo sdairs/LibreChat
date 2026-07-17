@@ -2,9 +2,8 @@ import { nanoid } from 'nanoid';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 
 import type { SQL } from 'drizzle-orm';
-import type { RootFilterQuery, Types } from 'mongoose';
 import type { MCPOptions } from 'librechat-data-provider';
-import type { MCPServerDocument } from '../types';
+import type { QueryFilter, MCPServerDocument } from '../types';
 
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
 import { mcpServers } from '~/db/schema';
@@ -18,8 +17,8 @@ const RETRY_MAX_DELAY_MS = 200;
 type MCPServerRow = typeof mcpServers.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a mapped PG row (plain object with string ids) is
- * presented as the frozen `MCPServerDocument` contract (a mongoose `Document` subtype at the type level).
+ * Boundary cast: a mapped PG row (plain object with string ids) is
+ * presented as the frozen `MCPServerDocument` contract.
  */
 function toLean(doc: object): MCPServerDocument {
   return doc as MCPServerDocument;
@@ -135,20 +134,20 @@ function cursorCondition(cursor: MCPCursor): SQL {
 export function createMCPServerMethods(): {
   createMCPServer: (data: {
     config: MCPOptions;
-    author: string | Types.ObjectId;
+    author: string;
     reservedServerNames?: Iterable<string>;
   }) => Promise<MCPServerDocument>;
   findMCPServerByServerName: (serverName: string) => Promise<MCPServerDocument | null>;
-  findMCPServerByObjectId: (_id: string | Types.ObjectId) => Promise<MCPServerDocument | null>;
-  findMCPServersByAuthor: (authorId: string | Types.ObjectId) => Promise<MCPServerDocument[]>;
+  findMCPServerByObjectId: (_id: string) => Promise<MCPServerDocument | null>;
+  findMCPServersByAuthor: (authorId: string) => Promise<MCPServerDocument[]>;
   getListMCPServersByIds: ({
     ids,
     otherParams,
     limit,
     after,
   }: {
-    ids?: Types.ObjectId[];
-    otherParams?: RootFilterQuery<MCPServerDocument>;
+    ids?: string[];
+    otherParams?: QueryFilter<MCPServerDocument>;
     limit?: number | null;
     after?: string | null;
   }) => Promise<{
@@ -164,7 +163,7 @@ export function createMCPServerMethods(): {
     updateData: { config?: MCPOptions },
   ) => Promise<MCPServerDocument | null>;
   deleteMCPServer: (serverName: string) => Promise<MCPServerDocument | null>;
-  deleteMCPServersByIds: (ids: Array<string | Types.ObjectId>) => Promise<number>;
+  deleteMCPServersByIds: (ids: string[]) => Promise<number>;
 } {
   /**
    * Create a new MCP server, resolving serverName collisions via a retry loop. The Mongo dup-key
@@ -174,7 +173,7 @@ export function createMCPServerMethods(): {
    */
   async function createMCPServer(data: {
     config: MCPOptions;
-    author: string | Types.ObjectId;
+    author: string;
     reservedServerNames?: Iterable<string>;
   }): Promise<MCPServerDocument> {
     const reservedServerNames = new Set(data.reservedServerNames ?? []);
@@ -230,9 +229,7 @@ export function createMCPServerMethods(): {
   /**
    * Find an MCP server by its primary-key uuid (formerly the Mongo ObjectId).
    */
-  async function findMCPServerByObjectId(
-    _id: string | Types.ObjectId,
-  ): Promise<MCPServerDocument | null> {
+  async function findMCPServerByObjectId(_id: string): Promise<MCPServerDocument | null> {
     const rows = await getDb()
       .select()
       .from(mcpServers)
@@ -244,9 +241,7 @@ export function createMCPServerMethods(): {
   /**
    * Find MCP servers by author, sorted by most-recently updated.
    */
-  async function findMCPServersByAuthor(
-    authorId: string | Types.ObjectId,
-  ): Promise<MCPServerDocument[]> {
+  async function findMCPServersByAuthor(authorId: string): Promise<MCPServerDocument[]> {
     const rows = await getDb()
       .select()
       .from(mcpServers)
@@ -264,8 +259,8 @@ export function createMCPServerMethods(): {
     limit = null,
     after = null,
   }: {
-    ids?: Types.ObjectId[];
-    otherParams?: RootFilterQuery<MCPServerDocument>;
+    ids?: string[];
+    otherParams?: QueryFilter<MCPServerDocument>;
     limit?: number | null;
     after?: string | null;
   }): Promise<{
@@ -364,7 +359,7 @@ export function createMCPServerMethods(): {
    * Delete MCP servers by their primary-key uuids. Returns the number of rows removed. Ports the
    * `UserController` sole-owner cleanup `deleteMany({ _id: { $in } })`.
    */
-  async function deleteMCPServersByIds(ids: Array<string | Types.ObjectId>): Promise<number> {
+  async function deleteMCPServersByIds(ids: string[]): Promise<number> {
     const idStrings = ids.map(String);
     if (idStrings.length === 0) {
       return 0;

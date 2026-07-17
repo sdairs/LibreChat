@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { and, eq } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
 import {
@@ -1094,7 +1093,7 @@ describe('Agent Methods', () => {
       });
     });
 
-    test('should handle MongoDB operators and field updates correctly', async () => {
+    test('should handle query operators and field updates correctly', async () => {
       const agentId = `agent_${uuidv4()}`;
       const authorId = await seedAuthor();
       await createAgent({
@@ -2159,13 +2158,11 @@ describe('getAgents and MCP helpers', () => {
 
     expect(
       await hasAgentWithMCPServerName({
-        agentIds: [agent._id] as unknown as mongoose.Types.ObjectId[],
+        agentIds: [agent._id],
         serverName: 'authorizedServer',
       }),
     ).toBe(true);
-    expect(
-      await getMCPServerNamesByAgentIds([agent._id] as unknown as mongoose.Types.ObjectId[]),
-    ).toEqual(['authorizedServer']);
+    expect(await getMCPServerNamesByAgentIds([agent._id])).toEqual(['authorizedServer']);
   });
 
   it('removeAgentFromUserFavorites removes only from the given users', async () => {
@@ -2217,8 +2214,7 @@ describe('getListAgentsByAccess - Security Tests', () => {
     });
   });
 
-  const asIds = (docs: IAgent[]): mongoose.Types.ObjectId[] =>
-    docs.map((d) => d._id) as unknown as mongoose.Types.ObjectId[];
+  const asIds = (docs: IAgent[]): string[] => docs.map((d) => d._id);
 
   test('returns empty list for empty accessibleIds', async () => {
     const result = await getListAgentsByAccess({ accessibleIds: [], otherParams: {} });
@@ -2355,7 +2351,7 @@ describe('getListAgentsByAccess - Security Tests', () => {
   });
 
   test('returns empty list when accessibleIds contains non-existent IDs', async () => {
-    const fakeIds = [newId(), newId()] as unknown as mongoose.Types.ObjectId[];
+    const fakeIds = [newId(), newId()];
     const result = await getListAgentsByAccess({ accessibleIds: fakeIds, otherParams: {} });
     expect(result.data).toHaveLength(0);
     expect(result.has_more).toBe(false);

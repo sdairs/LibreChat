@@ -10,9 +10,8 @@ import {
 
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
-import type { FilterQuery, Types } from 'mongoose';
 import type { AgentToolResources } from 'librechat-data-provider';
-import type { IAgent } from '~/types';
+import type { IAgent, QueryFilter } from '~/types';
 
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
 import { agents, aclEntries, users } from '~/db/schema';
@@ -25,8 +24,8 @@ type AgentRow = typeof agents.$inferSelect;
 type AgentInsert = typeof agents.$inferInsert;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a mapped PG row (plain object with string ids) is
- * presented as the frozen client-contract type (a mongoose `Document` subtype at the type level).
+ * Boundary cast: a mapped PG row (plain object with string ids) is
+ * presented as the frozen client-contract type.
  */
 function toLean<T>(doc: object): T {
   return doc as T;
@@ -448,7 +447,7 @@ function agentCondition(key: string, value: unknown): SQL | null {
   if (key === '$or' && Array.isArray(value)) {
     const clauses = value
       .map((sub) => {
-        const subConds = agentConditions(sub as FilterQuery<IAgent>);
+        const subConds = agentConditions(sub as QueryFilter<IAgent>);
         return subConds.length > 0 ? (and(...subConds) as SQL) : null;
       })
       .filter((c): c is SQL => c != null);
@@ -521,7 +520,7 @@ function agentCondition(key: string, value: unknown): SQL | null {
 }
 
 /** Builds the full WHERE condition list for an `agents` filter (empty when filter is absent). */
-function agentConditions(filter: FilterQuery<IAgent> | undefined | null): SQL[] {
+function agentConditions(filter: QueryFilter<IAgent> | undefined | null): SQL[] {
   if (!filter) {
     return [];
   }
@@ -585,34 +584,34 @@ export interface AgentDeps {
   removeAllPermissions: (params: { resourceType: string; resourceId: unknown }) => Promise<void>;
   /** Gets actions. Created by createActionMethods. */
   getActions: (
-    searchParams: FilterQuery<unknown>,
+    searchParams: QueryFilter<unknown>,
     includeSensitive?: boolean,
   ) => Promise<unknown[]>;
   /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
   getSoleOwnedResourceIds: (
-    userObjectId: string | Types.ObjectId,
+    userObjectId: string,
     resourceTypes: string | string[],
-  ) => Promise<Types.ObjectId[]>;
+  ) => Promise<string[]>;
 }
 
 export function createAgentMethods(deps: AgentDeps): {
-  getAgent: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent | null>;
-  getAgentVersions: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent['versions'] | null>;
+  getAgent: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent | null>;
+  getAgentVersions: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent['versions'] | null>;
   getAgentWithVersionCount: (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
   ) => Promise<(IAgent & { version: number }) | null>;
-  getAgents: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent[]>;
+  getAgents: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent[]>;
   createAgent: (agentData: Record<string, unknown>) => Promise<IAgent>;
   hasAgentWithMCPServerName: ({
     agentIds,
     serverName,
   }: {
-    agentIds: Types.ObjectId[];
+    agentIds: string[];
     serverName: string;
   }) => Promise<boolean>;
-  getMCPServerNamesByAgentIds: (agentIds: Types.ObjectId[]) => Promise<string[]>;
+  getMCPServerNamesByAgentIds: (agentIds: string[]) => Promise<string[]>;
   updateAgent: (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     updateData: Record<string, unknown>,
     options?: {
       updatingUserId?: string | null;
@@ -620,10 +619,10 @@ export function createAgentMethods(deps: AgentDeps): {
       skipVersioning?: boolean;
     },
   ) => Promise<IAgent | null>;
-  deleteAgent: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent | null>;
+  deleteAgent: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent | null>;
   deleteUserAgents: (userId: string) => Promise<void>;
   revertAgentVersion: (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     versionIndex: number,
   ) => Promise<IAgent>;
   countPromotedAgents: () => Promise<number>;
@@ -645,7 +644,7 @@ export function createAgentMethods(deps: AgentDeps): {
     after,
     includeSkillConfig,
   }: {
-    accessibleIds?: Types.ObjectId[];
+    accessibleIds?: string[];
     otherParams?: Record<string, unknown>;
     limit?: number | null;
     after?: string | null;
@@ -713,7 +712,7 @@ export function createAgentMethods(deps: AgentDeps): {
   /**
    * Get an agent document based on the provided search parameter.
    */
-  async function getAgent(searchParameter: FilterQuery<IAgent>): Promise<IAgent | null> {
+  async function getAgent(searchParameter: QueryFilter<IAgent>): Promise<IAgent | null> {
     const rows = await getDb()
       .select()
       .from(agents)
@@ -728,7 +727,7 @@ export function createAgentMethods(deps: AgentDeps): {
    * when no agent matches the search parameter.
    */
   async function getAgentVersions(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
   ): Promise<IAgent['versions'] | null> {
     const rows = await getDb()
       .select({ versions: agents.versions })
@@ -746,7 +745,7 @@ export function createAgentMethods(deps: AgentDeps): {
    * Used when loading the editor so large version histories aren't transferred eagerly.
    */
   async function getAgentWithVersionCount(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
   ): Promise<(IAgent & { version: number }) | null> {
     const rows = await getDb()
       .select()
@@ -766,7 +765,7 @@ export function createAgentMethods(deps: AgentDeps): {
   /**
    * Get multiple agent documents based on the provided search parameters.
    */
-  async function getAgents(searchParameter: FilterQuery<IAgent>): Promise<IAgent[]> {
+  async function getAgents(searchParameter: QueryFilter<IAgent>): Promise<IAgent[]> {
     const rows = await getDb()
       .select()
       .from(agents)
@@ -778,7 +777,7 @@ export function createAgentMethods(deps: AgentDeps): {
     agentIds,
     serverName,
   }: {
-    agentIds: Types.ObjectId[];
+    agentIds: string[];
     serverName: string;
   }): Promise<boolean> {
     if (agentIds.length === 0) {
@@ -796,7 +795,7 @@ export function createAgentMethods(deps: AgentDeps): {
     return rows.length > 0;
   }
 
-  async function getMCPServerNamesByAgentIds(agentIds: Types.ObjectId[]): Promise<string[]> {
+  async function getMCPServerNamesByAgentIds(agentIds: string[]): Promise<string[]> {
     if (agentIds.length === 0) {
       return [];
     }
@@ -828,7 +827,7 @@ export function createAgentMethods(deps: AgentDeps): {
    * When an agent is updated, a copy of the current state is saved to the versions array.
    */
   async function updateAgent(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     updateData: Record<string, unknown>,
     options: {
       updatingUserId?: string | null;
@@ -1079,7 +1078,7 @@ export function createAgentMethods(deps: AgentDeps): {
   /**
    * Deletes an agent based on the provided search parameter.
    */
-  async function deleteAgent(searchParameter: FilterQuery<IAgent>): Promise<IAgent | null> {
+  async function deleteAgent(searchParameter: QueryFilter<IAgent>): Promise<IAgent | null> {
     const deleted = await getDb()
       .delete(agents)
       .where(and(...agentConditions(searchParameter)))
@@ -1225,7 +1224,7 @@ export function createAgentMethods(deps: AgentDeps): {
     after = null,
     includeSkillConfig = false,
   }: {
-    accessibleIds?: Types.ObjectId[];
+    accessibleIds?: string[];
     otherParams?: Record<string, unknown>;
     limit?: number | null;
     after?: string | null;
@@ -1335,7 +1334,7 @@ export function createAgentMethods(deps: AgentDeps): {
    * Reverts an agent to a specific version in its version history.
    */
   async function revertAgentVersion(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     versionIndex: number,
   ): Promise<IAgent> {
     const conds = agentConditions(searchParameter);

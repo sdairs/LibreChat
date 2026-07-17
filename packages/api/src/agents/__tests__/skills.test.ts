@@ -32,7 +32,7 @@ jest.mock('@librechat/agents', () => ({
     enableToolOutputReferences === true ? 'bash {{tool<idx>turn<turn>}}' : 'bash',
 }));
 
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import { HumanMessage, AIMessage } from '@librechat/agents/langchain/messages';
 import {
   scopeSkillIds,
@@ -57,10 +57,10 @@ import {
 import { extractInvokedSkillsFromPayload } from '../run';
 
 type PageSkill = {
-  _id: Types.ObjectId;
+  _id: string;
   name: string;
   description: string;
-  author: Types.ObjectId;
+  author: string;
   disableModelInvocation?: boolean;
   userInvocable?: boolean;
 };
@@ -238,7 +238,7 @@ describe('extractInvokedSkillsFromPayload', () => {
 });
 
 describe('scopeSkillIds', () => {
-  const makeId = () => new Types.ObjectId();
+  const makeId = () => uuidv7();
 
   it('returns the full set when agentSkills is undefined (not configured)', () => {
     const a = makeId();
@@ -298,12 +298,12 @@ describe('scopeSkillIds', () => {
   it('returns [] when accessibleSkillIds is empty regardless of agentSkills', () => {
     expect(scopeSkillIds([], undefined)).toEqual([]);
     expect(scopeSkillIds([], [])).toEqual([]);
-    expect(scopeSkillIds([], [new Types.ObjectId().toString()])).toEqual([]);
+    expect(scopeSkillIds([], [uuidv7().toString()])).toEqual([]);
   });
 });
 
 describe('resolveAgentScopedSkillIds', () => {
-  const makeId = () => new Types.ObjectId();
+  const makeId = () => uuidv7();
   const persistedAgent = (
     skills?: string[],
     skills_enabled?: boolean,
@@ -511,10 +511,10 @@ describe('resolveAgentScopedSkillIds', () => {
 });
 
 describe('resolveModelSpecSkillIds', () => {
-  const userObjectId = new Types.ObjectId();
+  const userObjectId = uuidv7();
 
   it('resolves configured names against accessible skills and skips misses without failing', async () => {
-    const knownId = new Types.ObjectId();
+    const knownId = uuidv7();
     const getSkillByName = jest.fn(async (name: string) => {
       if (name === 'known-skill') {
         return {
@@ -544,8 +544,8 @@ describe('resolveModelSpecSkillIds', () => {
   });
 
   it('resolves configured names sequentially to avoid query bursts', async () => {
-    const firstId = new Types.ObjectId();
-    const secondId = new Types.ObjectId();
+    const firstId = uuidv7();
+    const secondId = uuidv7();
     const order: string[] = [];
     let releaseFirst!: () => void;
     const firstLookup = new Promise<void>((resolve) => {
@@ -591,7 +591,7 @@ describe('resolveModelSpecSkillIds', () => {
   it('returns [] when no skill lookup is available', async () => {
     const result = await resolveModelSpecSkillIds({
       names: ['known-skill'],
-      accessibleSkillIds: [new Types.ObjectId()],
+      accessibleSkillIds: [uuidv7()],
       getSkillByName: undefined,
     });
 
@@ -600,10 +600,10 @@ describe('resolveModelSpecSkillIds', () => {
 });
 
 describe('resolveSkillActive', () => {
-  const makeSkill = (author: Types.ObjectId) => ({ _id: new Types.ObjectId(), author });
+  const makeSkill = (author: string) => ({ _id: uuidv7(), author });
 
   it('fails closed when userId is undefined and no override is set', () => {
-    const skill = makeSkill(new Types.ObjectId());
+    const skill = makeSkill(uuidv7());
     expect(
       resolveSkillActive({
         skill,
@@ -615,7 +615,7 @@ describe('resolveSkillActive', () => {
   });
 
   it('fails closed when userId is undefined even if defaultActiveOnShare is true', () => {
-    const skill = makeSkill(new Types.ObjectId());
+    const skill = makeSkill(uuidv7());
     expect(
       resolveSkillActive({
         skill,
@@ -626,8 +626,8 @@ describe('resolveSkillActive', () => {
   });
 
   it('respects explicit override = true regardless of ownership or config', () => {
-    const userId = new Types.ObjectId().toString();
-    const sharedSkill = makeSkill(new Types.ObjectId());
+    const userId = uuidv7().toString();
+    const sharedSkill = makeSkill(uuidv7());
     expect(
       resolveSkillActive({
         skill: sharedSkill,
@@ -639,7 +639,7 @@ describe('resolveSkillActive', () => {
   });
 
   it('respects explicit override = false even for owned skills', () => {
-    const userObjectId = new Types.ObjectId();
+    const userObjectId = uuidv7();
     const userId = userObjectId.toString();
     const ownedSkill = makeSkill(userObjectId);
     expect(
@@ -653,7 +653,7 @@ describe('resolveSkillActive', () => {
   });
 
   it('respects explicit override = false even for deployment skills', () => {
-    const deploymentSkill = { ...makeSkill(new Types.ObjectId()), deployment: true };
+    const deploymentSkill = { ...makeSkill(uuidv7()), deployment: true };
     expect(
       resolveSkillActive({
         skill: deploymentSkill,
@@ -665,7 +665,7 @@ describe('resolveSkillActive', () => {
   });
 
   it('defaults deployment skills to active without ownership or shared defaults', () => {
-    const deploymentSkill = { ...makeSkill(new Types.ObjectId()), deployment: true };
+    const deploymentSkill = { ...makeSkill(uuidv7()), deployment: true };
     expect(
       resolveSkillActive({
         skill: deploymentSkill,
@@ -677,7 +677,7 @@ describe('resolveSkillActive', () => {
   });
 
   it('owned skills default to active when no override is present', () => {
-    const userObjectId = new Types.ObjectId();
+    const userObjectId = uuidv7();
     const userId = userObjectId.toString();
     const ownedSkill = makeSkill(userObjectId);
     expect(
@@ -691,8 +691,8 @@ describe('resolveSkillActive', () => {
   });
 
   it('shared skills default to inactive when defaultActiveOnShare is false', () => {
-    const userId = new Types.ObjectId().toString();
-    const sharedSkill = makeSkill(new Types.ObjectId());
+    const userId = uuidv7().toString();
+    const sharedSkill = makeSkill(uuidv7());
     expect(
       resolveSkillActive({
         skill: sharedSkill,
@@ -704,8 +704,8 @@ describe('resolveSkillActive', () => {
   });
 
   it('shared skills default to active when defaultActiveOnShare is true', () => {
-    const userId = new Types.ObjectId().toString();
-    const sharedSkill = makeSkill(new Types.ObjectId());
+    const userId = uuidv7().toString();
+    const sharedSkill = makeSkill(uuidv7());
     expect(
       resolveSkillActive({
         skill: sharedSkill,
@@ -717,10 +717,10 @@ describe('resolveSkillActive', () => {
   });
 
   it('treats skillStates = undefined identically to an empty object', () => {
-    const userObjectId = new Types.ObjectId();
+    const userObjectId = uuidv7();
     const userId = userObjectId.toString();
     const ownedSkill = makeSkill(userObjectId);
-    const sharedSkill = makeSkill(new Types.ObjectId());
+    const sharedSkill = makeSkill(uuidv7());
 
     expect(resolveSkillActive({ skill: ownedSkill, userId, defaultActiveOnShare: false })).toBe(
       resolveSkillActive({
@@ -741,13 +741,13 @@ describe('resolveSkillActive', () => {
   });
 
   it('defaults defaultActiveOnShare to false when the param is omitted', () => {
-    const userId = new Types.ObjectId().toString();
-    const sharedSkill = makeSkill(new Types.ObjectId());
+    const userId = uuidv7().toString();
+    const sharedSkill = makeSkill(uuidv7());
     expect(resolveSkillActive({ skill: sharedSkill, skillStates: {}, userId })).toBe(false);
   });
 
   it('ignores defaultActiveOnShare for owned skills', () => {
-    const userObjectId = new Types.ObjectId();
+    const userObjectId = uuidv7();
     const userId = userObjectId.toString();
     const ownedSkill = makeSkill(userObjectId);
     expect(
@@ -762,8 +762,8 @@ describe('resolveSkillActive', () => {
 });
 
 describe('injectSkillCatalog', () => {
-  const userId = new Types.ObjectId().toString();
-  const userObjectId = new Types.ObjectId(userId);
+  const userId = uuidv7().toString();
+  const userObjectId = userId;
 
   /** Minimal `Agent` shape `injectSkillCatalog` actually reads/writes. */
   type MockAgent = Parameters<typeof injectSkillCatalog>[0]['agent'];
@@ -772,9 +772,9 @@ describe('injectSkillCatalog', () => {
     return { additional_instructions: undefined } as MockAgent;
   }
 
-  function makeSkill(name: string, author: Types.ObjectId = userObjectId): PageSkill {
+  function makeSkill(name: string, author: string = userObjectId): PageSkill {
     return {
-      _id: new Types.ObjectId(),
+      _id: uuidv7(),
       name,
       description: `desc-${name}`,
       author,
@@ -799,7 +799,7 @@ describe('injectSkillCatalog', () => {
       agent: makeAgent(),
       toolDefinitions: undefined,
       toolRegistry: undefined,
-      accessibleSkillIds: [new Types.ObjectId()],
+      accessibleSkillIds: [uuidv7()],
       contextWindowTokens: 200_000,
       listSkillsByAccess: jest.fn(),
       userId,
@@ -825,7 +825,7 @@ describe('injectSkillCatalog', () => {
 
   it('filters out inactive skills on a single page (shared, default inactive)', async () => {
     const owned = makeSkill('my-skill', userObjectId);
-    const sharedInactive = makeSkill('other-skill', new Types.ObjectId());
+    const sharedInactive = makeSkill('other-skill', uuidv7());
     const listSkillsByAccess = buildPager([[owned, sharedInactive]]);
     const result = await injectSkillCatalog(baseParams({ listSkillsByAccess }));
     expect(result.skillCount).toBe(1);
@@ -833,7 +833,7 @@ describe('injectSkillCatalog', () => {
   });
 
   it('includes shared skills when defaultActiveOnShare is true', async () => {
-    const shared = makeSkill('other-skill', new Types.ObjectId());
+    const shared = makeSkill('other-skill', uuidv7());
     const listSkillsByAccess = buildPager([[shared]]);
     const result = await injectSkillCatalog(
       baseParams({ listSkillsByAccess, defaultActiveOnShare: true }),
@@ -856,9 +856,7 @@ describe('injectSkillCatalog', () => {
   });
 
   it('paginates across pages and collects active skills from later pages', async () => {
-    const sharedInactive = Array.from({ length: 3 }, (_, i) =>
-      makeSkill(`shared-${i}`, new Types.ObjectId()),
-    );
+    const sharedInactive = Array.from({ length: 3 }, (_, i) => makeSkill(`shared-${i}`, uuidv7()));
     const owned = makeSkill('my-skill', userObjectId);
     const listSkillsByAccess = buildPager([sharedInactive, [owned]]);
     const result = await injectSkillCatalog(baseParams({ listSkillsByAccess }));
@@ -868,9 +866,7 @@ describe('injectSkillCatalog', () => {
   });
 
   it('stops paginating at MAX_CATALOG_PAGES even if no active skills found', async () => {
-    const inactivePage = Array.from({ length: 10 }, (_, i) =>
-      makeSkill(`shared-${i}`, new Types.ObjectId()),
-    );
+    const inactivePage = Array.from({ length: 10 }, (_, i) => makeSkill(`shared-${i}`, uuidv7()));
     // Build 12 pages, all inactive — scanner should stop at page cap.
     const pages = Array.from({ length: 12 }, () => inactivePage);
     const listSkillsByAccess = buildPager(pages);
@@ -919,7 +915,7 @@ describe('injectSkillCatalog', () => {
 
   it('fails closed when userId is absent (shared skills drop, owned would need override)', async () => {
     const owned = makeSkill('my-skill', userObjectId);
-    const shared = makeSkill('shared-skill', new Types.ObjectId());
+    const shared = makeSkill('shared-skill', uuidv7());
     const listSkillsByAccess = buildPager([[owned, shared]]);
     const result = await injectSkillCatalog(
       baseParams({ listSkillsByAccess, userId: undefined, defaultActiveOnShare: true }),
@@ -1152,27 +1148,26 @@ describe('buildSkillPrimeMessage', () => {
 });
 
 describe('resolveManualSkills', () => {
-  const userId = new Types.ObjectId().toString();
-  const userOid = new Types.ObjectId(userId);
-  const otherAuthor = new Types.ObjectId();
+  const userId = uuidv7().toString();
+  const userOid = userId;
+  const otherAuthor = uuidv7();
 
   type SkillDoc = {
-    _id: Types.ObjectId;
+    _id: string;
     name: string;
     body: string;
-    author: Types.ObjectId;
+    author: string;
     allowedTools?: string[];
     userInvocable?: boolean;
     deployment?: boolean;
   };
 
   const buildGetSkillByName =
-    (skills: Record<string, SkillDoc | null>) =>
-    async (name: string, _accessibleIds: Types.ObjectId[]) =>
+    (skills: Record<string, SkillDoc | null>) => async (name: string, _accessibleIds: string[]) =>
       skills[name] ?? null;
 
-  const mkSkill = (name: string, author: Types.ObjectId, body = `body of ${name}`): SkillDoc => ({
-    _id: new Types.ObjectId(),
+  const mkSkill = (name: string, author: string, body = `body of ${name}`): SkillDoc => ({
+    _id: uuidv7(),
     name,
     body,
     author,
@@ -1182,7 +1177,7 @@ describe('resolveManualSkills', () => {
     const result = await resolveManualSkills({
       names: [],
       getSkillByName: buildGetSkillByName({}),
-      accessibleSkillIds: [new Types.ObjectId()],
+      accessibleSkillIds: [uuidv7()],
       userId,
     });
     expect(result).toEqual([]);
@@ -1297,7 +1292,7 @@ describe('resolveManualSkills', () => {
     const getSkillByName = jest.fn(
       async (
         _name: string,
-        _ids: Types.ObjectId[],
+        _ids: string[],
         options?: { preferUserInvocable?: boolean; preferModelInvocable?: boolean },
       ) => {
         /* Return the invocable doc only when called with preferUserInvocable.
@@ -1812,25 +1807,21 @@ describe('unionPrimeAllowedTools', () => {
 });
 
 describe('resolveAlwaysApplySkills', () => {
-  const userId = new Types.ObjectId().toString();
-  const userOid = new Types.ObjectId(userId);
-  const otherAuthor = new Types.ObjectId();
+  const userId = uuidv7().toString();
+  const userOid = userId;
+  const otherAuthor = uuidv7();
 
   type AlwaysApplyRow = {
-    _id: Types.ObjectId;
+    _id: string;
     name: string;
     body: string;
-    author: Types.ObjectId | string;
+    author: string;
     allowedTools?: string[];
     deployment?: boolean;
   };
 
-  const mkRow = (
-    name: string,
-    author: Types.ObjectId,
-    body = `body of ${name}`,
-  ): AlwaysApplyRow => ({
-    _id: new Types.ObjectId(),
+  const mkRow = (name: string, author: string, body = `body of ${name}`): AlwaysApplyRow => ({
+    _id: uuidv7(),
     name,
     body,
     author,
@@ -1994,7 +1985,7 @@ describe('resolveAlwaysApplySkills', () => {
     const lister = buildLister([mkRow('n1', userOid)]);
     const result = await resolveAlwaysApplySkills({
       listAlwaysApplySkills: lister,
-      accessibleSkillIds: [new Types.ObjectId()],
+      accessibleSkillIds: [uuidv7()],
       userId,
       maxAlwaysApplySkills: 0,
     });
@@ -2080,7 +2071,7 @@ describe('resolveAlwaysApplySkills', () => {
     const lister = jest.fn().mockRejectedValue(new Error('db down'));
     const result = await resolveAlwaysApplySkills({
       listAlwaysApplySkills: lister,
-      accessibleSkillIds: [new Types.ObjectId()],
+      accessibleSkillIds: [uuidv7()],
       userId,
     });
     expect(result).toEqual([]);

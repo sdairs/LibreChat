@@ -144,12 +144,11 @@ export class MCPServersRegistry {
   private yamlServerNamesPromise: Promise<Set<string>> | null = null;
 
   constructor(
-    mongoose: typeof import('mongoose'),
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
     allowlistResolver?: MCPAllowlistResolver,
   ) {
-    this.dbConfigsRepo = new ServerConfigsDB(mongoose);
+    this.dbConfigsRepo = new ServerConfigsDB();
     this.cacheConfigsRepo = ServerConfigsCacheFactory.create(APP_CACHE_NAMESPACE, false);
     this.configCacheRepo = ServerConfigsCacheFactory.create(CONFIG_CACHE_NAMESPACE, false);
     this.allowedDomains = allowedDomains;
@@ -171,24 +170,16 @@ export class MCPServersRegistry {
 
   /** Creates and initializes the singleton MCPServersRegistry instance */
   public static createInstance(
-    mongoose: typeof import('mongoose'),
     allowedDomains?: string[] | null,
     allowedAddresses?: string[] | null,
     allowlistResolver?: MCPAllowlistResolver,
   ): MCPServersRegistry {
-    if (!mongoose) {
-      throw new Error(
-        'MCPServersRegistry creation failed: mongoose instance is required for database operations. ' +
-          'Ensure mongoose is initialized before creating the registry.',
-      );
-    }
     if (MCPServersRegistry.instance) {
       logger.debug('[MCPServersRegistry] Returning existing instance');
       return MCPServersRegistry.instance;
     }
     logger.info('[MCPServersRegistry] Creating new instance');
     MCPServersRegistry.instance = new MCPServersRegistry(
-      mongoose,
       allowedDomains,
       allowedAddresses,
       allowlistResolver,

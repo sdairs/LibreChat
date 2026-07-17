@@ -6,7 +6,6 @@ import { AccessControlService } from '~/acl/accessControlService';
 import { isEnabled } from '~/utils';
 
 export interface SharedLinkAccessDeps {
-  mongoose: typeof import('mongoose');
   aclService?: AccessControlService;
 }
 
@@ -15,9 +14,8 @@ interface ResolvedShare {
   tenantId: string;
 }
 
-export function createSharedLinkAccessMiddleware(deps: SharedLinkAccessDeps) {
-  const { mongoose: mg } = deps;
-  const aclService = deps.aclService ?? new AccessControlService(mg);
+export function createSharedLinkAccessMiddleware(deps: SharedLinkAccessDeps = {}) {
+  const aclService = deps.aclService ?? new AccessControlService();
   const methods = createMethods();
 
   async function hasPublicViewPermission(resourceId: string): Promise<boolean> {

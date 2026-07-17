@@ -3,7 +3,7 @@ import logger from '~/config/winston';
 
 /** Base transaction context passed by callers — does not include fields added internally */
 export interface SpendTxData {
-  user: string | import('mongoose').Types.ObjectId;
+  user: string;
   conversationId?: string;
   model?: string;
   context?: string;

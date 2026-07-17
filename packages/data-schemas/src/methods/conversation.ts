@@ -50,8 +50,8 @@ type ConversationInsertValue = Omit<ConversationInsert, 'settings'> & {
 };
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a mapped PG row (plain object with string ids) is
- * presented as the frozen client-contract type (a mongoose `Document` subtype at the type level).
+ * Boundary cast: a mapped PG row (plain object with string ids) is
+ * presented as the frozen client-contract type.
  */
 function toLean<T>(doc: object): T {
   return doc as T;
@@ -114,7 +114,7 @@ const COLUMN_SETTERS: Record<string, (cols: Partial<ConversationInsert>, value: 
       c.files = v as string[] | null;
     },
     expiredAt: (c, v) => {
-      /** Coerce ISO/epoch imports to `Date` (mongoose-cast parity); keep an explicit null. */
+      /** Coerce ISO/epoch imports to `Date` (date-cast parity); keep an explicit null. */
       c.expiredAt = toTimestamp(v as Date | string | number | null | undefined) ?? null;
     },
   };

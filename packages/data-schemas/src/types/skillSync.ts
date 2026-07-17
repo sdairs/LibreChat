@@ -1,5 +1,3 @@
-import type { Document, Types } from 'mongoose';
-
 export type SkillSyncProvider = 'github';
 export type SkillSyncRunStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'skipped';
 
@@ -8,13 +6,15 @@ export interface ISkillSyncCredential {
   credentialKey: string;
   encryptedToken: string;
   tokenHash: string;
-  createdBy?: Types.ObjectId;
-  updatedBy?: Types.ObjectId;
+  createdBy?: string;
+  updatedBy?: string;
   createdAt?: Date;
   updatedAt?: Date;
 }
 
-export interface ISkillSyncCredentialDocument extends ISkillSyncCredential, Document {}
+export interface ISkillSyncCredentialDocument extends ISkillSyncCredential {
+  _id: string;
+}
 
 export interface ISkillSyncStatus {
   provider: SkillSyncProvider;
@@ -42,4 +42,6 @@ export interface ISkillSyncStatus {
   updatedAt?: Date;
 }
 
-export interface ISkillSyncStatusDocument extends ISkillSyncStatus, Document {}
+export interface ISkillSyncStatusDocument extends ISkillSyncStatus {
+  _id: string;
+}

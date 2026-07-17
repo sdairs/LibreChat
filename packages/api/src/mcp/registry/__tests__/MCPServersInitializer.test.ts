@@ -12,9 +12,6 @@ const FIXED_TIME = 1699564800000;
 const originalDateNow = Date.now;
 Date.now = jest.fn(() => FIXED_TIME);
 
-// Mock mongoose for registry initialization
-const mockMongoose = {} as typeof import('mongoose');
-
 // Mock external dependencies
 jest.mock('../../MCPConnectionFactory');
 jest.mock('../../connection');
@@ -183,7 +180,7 @@ describe('MCPServersInitializer', () => {
     (MCPServersRegistry as unknown as { instance: undefined }).instance = undefined;
 
     // Create a new instance for testing
-    MCPServersRegistry.createInstance(mockMongoose);
+    MCPServersRegistry.createInstance();
     registry = MCPServersRegistry.getInstance();
 
     // Setup MCPConnection mock

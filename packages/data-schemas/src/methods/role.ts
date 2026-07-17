@@ -46,8 +46,8 @@ export interface RoleDeps {
 type RoleRow = typeof roles.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape and
- * presented as the P0 client-contract type (a mongoose `Document` subtype at the type level; a
+ * Boundary cast: a PG row is mapped to the lean-doc shape and
+ * presented as the P0 client-contract type (a
  * plain object with a string `_id` at runtime, which is exactly what the frozen surface reads).
  */
 function toLean<T>(doc: object): T {
@@ -468,7 +468,7 @@ export function createRoleMethods(deps: RoleDeps = {}): {
   }
 
   /**
-   * The pre-PG mongoose layout stored each permission type as a top-level document field; the PG
+   * The pre-PG layout stored each permission type as a top-level document field; the PG
    * `roles` table keeps the whole permission bag in one JSONB column, so that layout cannot occur
    * and no row requires migration. Retained for API-surface parity.
    */

@@ -1,7 +1,6 @@
 import { and, desc, eq } from 'drizzle-orm';
 
 import type { AgentApiKeyCreateResult, AgentApiKeyCreateData, AgentApiKeyListItem } from '~/types';
-import type { Types } from 'mongoose';
 
 import { agentApiKeys, publicAgentApiKeysColumns } from '~/db/schema';
 import { getDb, getInsertTenantId, newId } from '~/db';
@@ -14,16 +13,10 @@ const API_KEY_LENGTH = 32;
 export function createAgentApiKeyMethods(): {
   createAgentApiKey: (data: AgentApiKeyCreateData) => Promise<AgentApiKeyCreateResult>;
   validateAgentApiKey: (apiKey: string) => Promise<{ userId: string; keyId: string } | null>;
-  listAgentApiKeys: (userId: string | Types.ObjectId) => Promise<AgentApiKeyListItem[]>;
-  deleteAgentApiKey: (
-    keyId: string | Types.ObjectId,
-    userId: string | Types.ObjectId,
-  ) => Promise<boolean>;
-  deleteAllAgentApiKeys: (userId: string | Types.ObjectId) => Promise<number>;
-  getAgentApiKeyById: (
-    keyId: string | Types.ObjectId,
-    userId: string | Types.ObjectId,
-  ) => Promise<AgentApiKeyListItem | null>;
+  listAgentApiKeys: (userId: string) => Promise<AgentApiKeyListItem[]>;
+  deleteAgentApiKey: (keyId: string, userId: string) => Promise<boolean>;
+  deleteAllAgentApiKeys: (userId: string) => Promise<number>;
+  getAgentApiKeyById: (keyId: string, userId: string) => Promise<AgentApiKeyListItem | null>;
 } {
   async function generateApiKey(): Promise<{ key: string; keyHash: string; keyPrefix: string }> {
     const randomPart = await getRandomValues(API_KEY_LENGTH);
@@ -120,7 +113,7 @@ export function createAgentApiKeyMethods(): {
     }
   }
 
-  async function listAgentApiKeys(userId: string | Types.ObjectId): Promise<AgentApiKeyListItem[]> {
+  async function listAgentApiKeys(userId: string): Promise<AgentApiKeyListItem[]> {
     try {
       const rows = await getDb()
         .select(publicAgentApiKeysColumns)
@@ -134,10 +127,7 @@ export function createAgentApiKeyMethods(): {
     }
   }
 
-  async function deleteAgentApiKey(
-    keyId: string | Types.ObjectId,
-    userId: string | Types.ObjectId,
-  ): Promise<boolean> {
+  async function deleteAgentApiKey(keyId: string, userId: string): Promise<boolean> {
     try {
       const rows = await getDb()
         .delete(agentApiKeys)
@@ -150,7 +140,7 @@ export function createAgentApiKeyMethods(): {
     }
   }
 
-  async function deleteAllAgentApiKeys(userId: string | Types.ObjectId): Promise<number> {
+  async function deleteAllAgentApiKeys(userId: string): Promise<number> {
     try {
       const rows = await getDb()
         .delete(agentApiKeys)
@@ -164,8 +154,8 @@ export function createAgentApiKeyMethods(): {
   }
 
   async function getAgentApiKeyById(
-    keyId: string | Types.ObjectId,
-    userId: string | Types.ObjectId,
+    keyId: string,
+    userId: string,
   ): Promise<AgentApiKeyListItem | null> {
     try {
       const rows = await getDb()

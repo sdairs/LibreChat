@@ -9,8 +9,8 @@ import { banners } from '../db/schema';
 type BannerRow = typeof banners.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row mapped to the lean-doc shape is presented
- * as the frozen `IBanner` contract (a mongoose `Document` subtype at the type level; a plain object
+ * Boundary cast: a PG row mapped to the lean-doc shape is presented
+ * as the frozen `IBanner` contract(a plain object
  * with a string `_id` at runtime, which is exactly what the frozen surface consumers read).
  */
 function toLean<T>(doc: object): T {

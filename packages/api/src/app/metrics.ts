@@ -3,7 +3,6 @@ import { timingSafeEqual } from 'crypto';
 import { logger } from '@librechat/data-schemas';
 import { Registry, collectDefaultMetrics, Counter, Gauge, Histogram } from 'prom-client';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
-import type { Mongoose } from 'mongoose';
 
 const PATH_NORMALIZATIONS: [RegExp, string][] = [
   [/^\/api\/agents\/chat\/stream\/[^/]+(?=\/|$)/, '/api/agents/chat/stream/#id'],
@@ -164,14 +163,6 @@ export function recordOpenIDUserLookup(
   openIDUserLookupMetrics.recordLookup(result, durationSeconds);
 }
 
-type MongooseQueryMetrics = {
-  recordQuery: (model: string, operation: string, status: string, durationSeconds: number) => void;
-};
-
-let mongooseQueryMetrics: MongooseQueryMetrics = {
-  recordQuery: () => undefined,
-};
-
 type GenerationJobMetrics = {
   recordJob: (store: GenerationJobStore, result: GenerationJobResult) => void;
   setJobsInFlight: (store: GenerationJobStore, count: number) => void;
@@ -201,9 +192,6 @@ let rumProxyMetrics: RumProxyMetrics = {
 const resetMetricRecorders = (): void => {
   openIDUserLookupMetrics = {
     recordLookup: () => undefined,
-  };
-  mongooseQueryMetrics = {
-    recordQuery: () => undefined,
   };
   generationJobMetrics = {
     recordJob: () => undefined,
@@ -256,11 +244,6 @@ const createUnauthorizedMetricsRouter = (): Router => {
   return metricsRouter;
 };
 
-const normalizeMongooseLabel = (value: unknown): string => {
-  if (typeof value !== 'string' || !value) return 'unknown';
-  return value.replace(/[^a-zA-Z0-9_:-]/g, '_').slice(0, 64) || 'unknown';
-};
-
 const getHeader = (headers: Record<string, unknown>, name: string): unknown => {
   const lowerName = name.toLowerCase();
   for (const [key, value] of Object.entries(headers)) {
@@ -294,64 +277,6 @@ const isUploadRequest = (req: Request, normalizedPath: string): boolean => {
   if (isMultipartContentType(req.headers['content-type'])) return true;
   return UPLOAD_PATHS.has(normalizedPath);
 };
-
-export function recordMongooseQuery(
-  model: string,
-  operation: string,
-  status: string,
-  durationSeconds: number,
-): void {
-  mongooseQueryMetrics.recordQuery(
-    normalizeMongooseLabel(model),
-    normalizeMongooseLabel(operation),
-    normalizeMongooseLabel(status),
-    durationSeconds,
-  );
-}
-
-export function instrumentMongooseQueryMetrics(mongoose: Mongoose): void {
-  if (!isMetricsConfigured()) return;
-
-  const instrumented = Symbol.for('librechat.mongooseQueryMetrics.instrumented');
-  const queryPrototype = mongoose.Query?.prototype as
-    | (typeof mongoose.Query.prototype & { [instrumented]?: boolean })
-    | undefined;
-
-  if (!queryPrototype || queryPrototype[instrumented]) return;
-
-  const originalExec = queryPrototype.exec;
-  queryPrototype.exec = function instrumentedExec(
-    this: typeof queryPrototype & {
-      model?: { modelName?: string };
-      op?: string;
-    },
-    ...args: Parameters<typeof originalExec>
-  ) {
-    const startedAt = process.hrtime.bigint();
-    const model = normalizeMongooseLabel(this.model?.modelName);
-    const operation = normalizeMongooseLabel(this.op);
-
-    let result: ReturnType<typeof originalExec>;
-    try {
-      result = originalExec.apply(this, args);
-    } catch (error) {
-      recordMongooseQuery(model, operation, 'error', getElapsedSeconds(startedAt));
-      throw error;
-    }
-
-    return Promise.resolve(result).then(
-      (result) => {
-        recordMongooseQuery(model, operation, 'success', getElapsedSeconds(startedAt));
-        return result;
-      },
-      (error) => {
-        recordMongooseQuery(model, operation, 'error', getElapsedSeconds(startedAt));
-        throw error;
-      },
-    );
-  } as typeof originalExec;
-  queryPrototype[instrumented] = true;
-}
 
 export function createMetrics(): PrometheusMetrics {
   if (!isMetricsConfigured()) {
@@ -465,29 +390,6 @@ export function createMetrics(): PrometheusMetrics {
     recordLookup: (result, durationSeconds) => {
       openIDUserLookupTotal.inc({ result });
       openIDUserLookupDuration.observe({ result }, durationSeconds);
-    },
-  };
-
-  const mongooseQueries = new Counter({
-    name: 'mongoose_queries_total',
-    help: 'Mongoose queries by model, operation, and status',
-    labelNames: ['model', 'operation', 'status'] as const,
-    registers: [registry],
-  });
-
-  const mongooseQueryDuration = new Histogram({
-    name: 'mongoose_query_duration_seconds',
-    help: 'Mongoose query duration in seconds by model, operation, and status',
-    labelNames: ['model', 'operation', 'status'] as const,
-    buckets: [0.001, 0.003, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
-    registers: [registry],
-  });
-
-  mongooseQueryMetrics = {
-    recordQuery: (model, operation, status, durationSeconds) => {
-      const labels = { model, operation, status };
-      mongooseQueries.inc(labels);
-      mongooseQueryDuration.observe(labels, durationSeconds);
     },
   };
 

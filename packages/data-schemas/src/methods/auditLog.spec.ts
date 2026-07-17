@@ -2,7 +2,7 @@ import type { TestSearch } from '~/testing';
 import type { RecordAuditEntryInput } from '~/types';
 
 import { createTestSearch } from '~/testing';
-import { GENESIS_HASH, PLATFORM_CHAIN_KEY } from '~/schema/auditLog';
+import { GENESIS_HASH, PLATFORM_CHAIN_KEY } from '~/methods/auditLog';
 import { auditChainKey, createAuditLogMethods } from './auditLog';
 
 jest.mock('~/config/winston', () => ({

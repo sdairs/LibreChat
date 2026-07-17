@@ -1,6 +1,5 @@
 import { and, asc, desc, eq, gt, inArray, sql } from 'drizzle-orm';
 
-import type { FlattenMaps, Types } from 'mongoose';
 import type { SQL } from 'drizzle-orm';
 
 import { getDb, getInsertTenantId, stripNulls } from '~/db';
@@ -9,8 +8,8 @@ import logger from '~/config/winston';
 
 type ConversationTagRow = typeof conversationTags.$inferSelect;
 
-/** Frozen lean read contract for a conversation tag (`_id` string at runtime, ObjectId at type). */
-type LeanConversationTag = FlattenMaps<{
+/** Frozen lean read contract for a conversation tag (`_id` uuid string at runtime). */
+type LeanConversationTag = {
   [x: string]: unknown;
   user: string;
   tag: string;
@@ -18,8 +17,8 @@ type LeanConversationTag = FlattenMaps<{
   position: number;
   count: number;
   createdAt?: Date | undefined;
-}> & {
-  _id: Types.ObjectId;
+} & {
+  _id: string;
 } & {
   __v: number;
 };
@@ -28,8 +27,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const isUuidString = (value: string): boolean => UUID_RE.test(value);
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row mapped to the lean-doc shape is presented
- * as the frozen client-contract type (`_id` typed as `ObjectId`, a plain string at runtime).
+ * Boundary cast: a PG row mapped to the lean-doc shape is presented as the
+ * frozen client-contract type (`_id` a uuid string).
  */
 function toLean<T>(doc: object): T {
   return doc as T;

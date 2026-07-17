@@ -1,8 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import yaml from 'js-yaml';
-import crypto from 'crypto';
-import { Types } from 'mongoose';
+import { v5 as uuidv5, validate as isUuid } from 'uuid';
 import {
   logger,
   partitionIssues,
@@ -24,14 +23,16 @@ export const DEPLOYMENT_SKILL_SOURCE = 'deployment';
 export const DEPLOYMENT_SKILL_FILE_SOURCE = 'deployment';
 
 const SKILL_MD = 'SKILL.md';
-const DEPLOYMENT_AUTHOR_ID = new Types.ObjectId('de9100000000000000000000');
+/** Fixed namespace for deriving deterministic deployment-skill UUIDs (uuidv5). */
+const DEPLOYMENT_ID_NAMESPACE = 'e3a1c7d5-6b28-5f94-9a0c-2d7e4b8f1c60';
+const DEPLOYMENT_AUTHOR_ID = stableUuid('deployment-author');
 const MAX_CACHED_TEXT_BYTES = 512 * 1024;
 
-type SkillId = Types.ObjectId | string;
+type SkillId = string;
 
 export type DeploymentSkillFile = {
-  _id: Types.ObjectId;
-  skillId: Types.ObjectId;
+  _id: string;
+  skillId: string;
   relativePath: string;
   file_id: string;
   filename: string;
@@ -41,7 +42,7 @@ export type DeploymentSkillFile = {
   bytes: number;
   category: 'script' | 'reference' | 'asset' | 'other';
   isExecutable: boolean;
-  author: Types.ObjectId;
+  author: string;
   content?: string;
   isBinary?: boolean;
   codeEnvRef?: CodeEnvRef;
@@ -50,7 +51,7 @@ export type DeploymentSkillFile = {
 };
 
 export type DeploymentSkill = {
-  _id: Types.ObjectId;
+  _id: string;
   name: string;
   displayTitle?: string;
   description: string;
@@ -60,7 +61,7 @@ export type DeploymentSkill = {
   disableModelInvocation?: boolean;
   userInvocable?: boolean;
   allowedTools?: string[];
-  author: Types.ObjectId;
+  author: string;
   authorName: string;
   version: number;
   source: typeof DEPLOYMENT_SKILL_SOURCE;
@@ -80,7 +81,7 @@ type SkillLookupOptions = {
 };
 
 type SkillSummaryRow = {
-  _id: Types.ObjectId;
+  _id: string;
   name: string;
   displayTitle?: string;
   description: string;
@@ -88,7 +89,7 @@ type SkillSummaryRow = {
   disableModelInvocation?: boolean;
   userInvocable?: boolean;
   allowedTools?: string[];
-  author: Types.ObjectId;
+  author: string;
   authorName?: string;
   version?: number;
   source?: string;
@@ -110,17 +111,17 @@ type SkillDetailRow = SkillSummaryRow & {
 };
 
 type AlwaysApplySkillRow = {
-  _id: Types.ObjectId;
+  _id: string;
   name: string;
   body: string;
-  author: Types.ObjectId | string;
+  author: string;
   allowedTools?: string[];
   deployment?: boolean;
   updatedAt?: Date;
 };
 
 type ListSkillsByAccessParams = {
-  accessibleIds: Types.ObjectId[];
+  accessibleIds: string[];
   category?: string;
   search?: string;
   limit: number;
@@ -134,7 +135,7 @@ type ListSkillsByAccessResult = {
 };
 
 type ListAlwaysApplyParams = {
-  accessibleIds: Types.ObjectId[];
+  accessibleIds: string[];
   limit: number;
   cursor?: string | null;
 };
@@ -161,7 +162,7 @@ export type DeploymentSkillBaseMethods = {
   getSkillById?: (id: SkillId) => Promise<SkillDetailRow | null>;
   getSkillByName?: (
     name: string,
-    accessibleIds: Types.ObjectId[],
+    accessibleIds: string[],
     options?: SkillLookupOptions,
   ) => Promise<SkillDetailRow | null>;
   listSkillsByAccess?: (params: ListSkillsByAccessParams) => Promise<ListSkillsByAccessResult>;
@@ -181,7 +182,7 @@ export type DeploymentSkillBaseMethods = {
   ) => Promise<{ matchedCount: number; modifiedCount: number } | void>;
 };
 
-type Cursor = { updatedAt: Date; _id: Types.ObjectId };
+type Cursor = { updatedAt: Date; _id: string };
 type CollisionFilterResult<T> = {
   rows: T[];
 };
@@ -227,7 +228,7 @@ export class DeploymentSkillRegistry {
     return Array.from(this.skillsById.values());
   }
 
-  ids(): Types.ObjectId[] {
+  ids(): string[] {
     return this.list().map((skill) => skill._id);
   }
 
@@ -241,7 +242,7 @@ export class DeploymentSkillRegistry {
 
   getByName(
     name: string,
-    accessibleIds: Types.ObjectId[],
+    accessibleIds: string[],
     _options?: SkillLookupOptions,
   ): DeploymentSkill | null {
     const skill = this.skillsByName.get(name);
@@ -254,7 +255,7 @@ export class DeploymentSkillRegistry {
     return skill;
   }
 
-  namesByAccess(accessibleIds: Types.ObjectId[]): Set<string> {
+  namesByAccess(accessibleIds: string[]): Set<string> {
     const accessibleSet = new Set(accessibleIds.map((id) => id.toString()));
     const names = new Set<string>();
     for (const skill of this.list()) {
@@ -336,20 +337,20 @@ export function getDeploymentSkillRegistry(): DeploymentSkillRegistry {
   return registry;
 }
 
-export function getDeploymentSkillIds(): Types.ObjectId[] {
+export function getDeploymentSkillIds(): string[] {
   return registry.ids();
 }
 
-export function mergeDeploymentSkillIds(ids: Array<SkillId>): Types.ObjectId[] {
+export function mergeDeploymentSkillIds(ids: Array<SkillId>): string[] {
   const seen = new Set<string>();
-  const merged: Types.ObjectId[] = [];
+  const merged: string[] = [];
   for (const id of [...ids, ...registry.ids()]) {
     const key = id.toString();
     if (seen.has(key)) {
       continue;
     }
     seen.add(key);
-    merged.push(id as Types.ObjectId);
+    merged.push(id as string);
   }
   return merged;
 }
@@ -462,7 +463,7 @@ export function createDeploymentSkillMethods<T extends DeploymentSkillBaseMethod
     },
     getSkillByName: async (
       name: string,
-      accessibleIds: Types.ObjectId[],
+      accessibleIds: string[],
       options?: SkillLookupOptions,
     ): Promise<SkillDetailRow | null> => {
       const deployment = registry.getByName(name, accessibleIds, options);
@@ -664,7 +665,7 @@ async function loadDeploymentSkill(
   }
 
   const derived = deriveStructuredFrontmatterFields(frontmatter);
-  const skillId = stableObjectId(`deployment-skill:${name}`);
+  const skillId = stableUuid(`deployment-skill:${name}`);
   const files = await loadDeploymentSkillFiles({
     skillId,
     skillName: name,
@@ -703,7 +704,7 @@ async function loadDeploymentSkillFiles({
   skillDirectory,
   rootDirectory,
 }: {
-  skillId: Types.ObjectId;
+  skillId: string;
   skillName: string;
   skillDirectory: string;
   rootDirectory: string;
@@ -724,10 +725,10 @@ async function loadDeploymentSkillFiles({
       const mimeType = guessMimeType(relativePath);
       const cache = await readCachedFileContent(filePath, stat.size);
       return {
-        _id: stableObjectId(`deployment-skill-file:${skillName}:${relativePath}`),
+        _id: stableUuid(`deployment-skill-file:${skillName}:${relativePath}`),
         skillId,
         relativePath,
-        file_id: stableObjectId(`deployment-skill-file-id:${skillName}:${relativePath}`).toString(),
+        file_id: stableUuid(`deployment-skill-file-id:${skillName}:${relativePath}`).toString(),
         filename: path.basename(relativePath),
         filepath: filePath,
         source: DEPLOYMENT_SKILL_FILE_SOURCE,
@@ -950,11 +951,11 @@ function toSkillFileContentRow(file: DeploymentSkillFile): SkillFileContentRow {
   };
 }
 
-function stripDeploymentIds(ids: Types.ObjectId[]): Types.ObjectId[] {
+function stripDeploymentIds(ids: string[]): string[] {
   return ids.filter((id) => !registry.hasId(id));
 }
 
-function hasAccessibleId(ids: Types.ObjectId[], skillId: Types.ObjectId): boolean {
+function hasAccessibleId(ids: string[], skillId: string): boolean {
   const key = skillId.toString();
   return ids.some((id) => id.toString() === key);
 }
@@ -1027,14 +1028,14 @@ function decodeCursor(cursor: string | null | undefined): Cursor | null {
       updatedAt?: string;
       _id?: string;
     };
-    if (!decoded.updatedAt || !decoded._id || !Types.ObjectId.isValid(decoded._id)) {
+    if (!decoded.updatedAt || !decoded._id || !isUuid(decoded._id)) {
       return null;
     }
     const updatedAt = new Date(decoded.updatedAt);
     if (Number.isNaN(updatedAt.getTime())) {
       return null;
     }
-    return { updatedAt, _id: new Types.ObjectId(decoded._id) };
+    return { updatedAt, _id: decoded._id };
   } catch {
     return null;
   }
@@ -1049,8 +1050,8 @@ function encodeCursor(row: Pick<SkillSummaryRow, '_id' | 'updatedAt'>): string {
   ).toString('base64');
 }
 
-function stableObjectId(seed: string): Types.ObjectId {
-  return new Types.ObjectId(crypto.createHash('sha1').update(seed).digest('hex').slice(0, 24));
+function stableUuid(seed: string): string {
+  return uuidv5(seed, DEPLOYMENT_ID_NAMESPACE);
 }
 
 async function fileExists(filePath: string): Promise<boolean> {

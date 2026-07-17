@@ -1,14 +1,12 @@
-import { Types } from 'mongoose';
 import { PgTransaction } from 'drizzle-orm/pg-core';
 import { and, eq, inArray, ne, notInArray, or, sql } from 'drizzle-orm';
 import { CacheKeys, PrincipalType } from 'librechat-data-provider';
 
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
-import type { UpdateWriteOpResult } from 'mongoose';
 import type { TUser, TPrincipalSearchResult } from 'librechat-data-provider';
 import type { DbClient, DbTransaction } from '~/db';
-import type { CacheStore, IGroup, IUser } from '~/types';
+import type { CacheStore, IGroup, IUser, UpdateResultSummary } from '~/types';
 
 import { getDb, getInsertTenantId, inTransaction, newId, stripNulls } from '~/db';
 import { groups, roles, users } from '~/db/schema';
@@ -39,8 +37,8 @@ const isCachedGroupId = (value: unknown): value is string =>
 type GroupRow = typeof groups.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to a plain lean object here and
- * presented as the P0 client-contract `IGroup` (a mongoose `Document` subtype at the type level; a
+ * Boundary cast: a PG row is mapped to a plain lean object here and
+ * presented as the P0 client-contract `IGroup` (a
  * plain object with a string `_id` at runtime, which is what the frozen surface consumers read).
  */
 function toLean<T>(doc: object): T {
@@ -143,9 +141,6 @@ function extractMemberValues(operand: unknown): string[] {
   if (typeof operand === 'string') {
     return [operand];
   }
-  if (operand instanceof Types.ObjectId) {
-    return [operand.toString()];
-  }
   if (Array.isArray(operand)) {
     return operand.map((value) => value.toString());
   }
@@ -172,10 +167,6 @@ function collectMemberIdsFromGroupUpdate(update: Record<string, unknown>): {
   const collect = (value: unknown): boolean => {
     if (typeof value === 'string') {
       memberIds.push(value);
-      return true;
-    }
-    if (value instanceof Types.ObjectId) {
-      memberIds.push(value.toString());
       return true;
     }
     if (Array.isArray(value)) {
@@ -254,13 +245,13 @@ function scalarComparison(
 
 /** Translates a Mongo comparison on the `member_ids` array column (membership / `$ne` non-membership). */
 function memberIdsComparison(value: unknown): SQL {
-  if (value !== null && typeof value === 'object' && !(value instanceof Types.ObjectId)) {
+  if (value !== null && typeof value === 'object') {
     const operators = value as { $ne?: unknown };
     if (operators.$ne !== undefined) {
       return sql`NOT (${operators.$ne as string} = ANY(${groups.memberIds}))`;
     }
   }
-  const member = value instanceof Types.ObjectId ? value.toString() : (value as string);
+  const member = value as string;
   return sql`${member} = ANY(${groups.memberIds})`;
 }
 
@@ -356,7 +347,7 @@ function buildGroupUpdate(update: Record<string, unknown>): PgUpdateSetSource<ty
 
 export function createUserGroupMethods(deps: UserGroupDeps = {}): {
   findGroupById: (
-    groupId: string | Types.ObjectId,
+    groupId: string,
     projection?: Record<string, 0 | 1>,
     db?: DbClient,
   ) => Promise<IGroup | null>;
@@ -377,7 +368,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
     limit?: number,
     db?: DbClient,
   ) => Promise<IGroup[]>;
-  findGroupsByMemberId: (userId: string | Types.ObjectId, db?: DbClient) => Promise<IGroup[]>;
+  findGroupsByMemberId: (userId: string, db?: DbClient) => Promise<IGroup[]>;
   createGroup: (groupData: Partial<IGroup>, db?: DbClient) => Promise<IGroup>;
   upsertGroupByExternalId: (
     idOnTheSource: string,
@@ -386,19 +377,19 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
     db?: DbClient,
   ) => Promise<IGroup | null>;
   addUserToGroup: (
-    userId: string | Types.ObjectId,
-    groupId: string | Types.ObjectId,
+    userId: string,
+    groupId: string,
     db?: DbClient,
   ) => Promise<{ user: IUser; group: IGroup | null }>;
   removeUserFromGroup: (
-    userId: string | Types.ObjectId,
-    groupId: string | Types.ObjectId,
+    userId: string,
+    groupId: string,
     db?: DbClient,
   ) => Promise<{ user: IUser; group: IGroup | null }>;
-  removeUserFromAllGroups: (userId: string | Types.ObjectId) => Promise<void>;
+  removeUserFromAllGroups: (userId: string) => Promise<void>;
   findGroupByQuery: (filter: Record<string, unknown>, db?: DbClient) => Promise<IGroup | null>;
   updateGroupById: (
-    groupId: string | Types.ObjectId,
+    groupId: string,
     data: Record<string, unknown>,
     db?: DbClient,
   ) => Promise<IGroup | null>;
@@ -406,18 +397,18 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
     filter: Record<string, unknown>,
     update: Record<string, unknown>,
     options?: { db?: DbClient },
-  ) => Promise<UpdateWriteOpResult>;
-  getUserGroups: (userId: string | Types.ObjectId, db?: DbClient) => Promise<IGroup[]>;
+  ) => Promise<UpdateResultSummary>;
+  getUserGroups: (userId: string, db?: DbClient) => Promise<IGroup[]>;
   getUserPrincipals: (
     params: {
-      userId: string | Types.ObjectId;
+      userId: string;
       role?: string | null;
       idOnTheSource?: string | null;
     },
     db?: DbClient,
-  ) => Promise<Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>>;
+  ) => Promise<Array<{ principalType: PrincipalType; principalId?: string }>>;
   syncUserEntraGroups: (
-    userId: string | Types.ObjectId,
+    userId: string,
     entraGroups: Array<{ id: string; name: string; description?: string; email?: string }>,
     db?: DbClient,
   ) => Promise<{
@@ -450,12 +441,8 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
     filter?: { source?: 'local' | 'entra'; search?: string },
     db?: DbClient,
   ) => Promise<number>;
-  deleteGroup: (groupId: string | Types.ObjectId, db?: DbClient) => Promise<IGroup | null>;
-  removeMemberById: (
-    groupId: string | Types.ObjectId,
-    memberId: string,
-    db?: DbClient,
-  ) => Promise<IGroup | null>;
+  deleteGroup: (groupId: string, db?: DbClient) => Promise<IGroup | null>;
+  removeMemberById: (groupId: string, memberId: string, db?: DbClient) => Promise<IGroup | null>;
 } {
   const getPrincipalsCache = (): CacheStore | undefined =>
     deps.getCache?.(CacheKeys.USER_PRINCIPALS);
@@ -636,7 +623,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * running under a different tenant context than the member's reads).
    */
   async function invalidateMemberGroupsCache(
-    memberIds: Array<string | Types.ObjectId | undefined | null>,
+    memberIds: Array<string | undefined | null>,
   ): Promise<void> {
     const cache = getPrincipalsCache();
     if (!cache?.delete) {
@@ -689,7 +676,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * @param db - Optional executor for transactional reads
    */
   async function findGroupById(
-    groupId: string | Types.ObjectId,
+    groupId: string,
     projection: Record<string, 0 | 1> = {},
     db: DbClient = getDb(),
   ): Promise<IGroup | null> {
@@ -775,10 +762,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * @param userId - The user ID
    * @param db - Optional executor for transactional reads
    */
-  async function findGroupsByMemberId(
-    userId: string | Types.ObjectId,
-    db: DbClient = getDb(),
-  ): Promise<IGroup[]> {
+  async function findGroupsByMemberId(userId: string, db: DbClient = getDb()): Promise<IGroup[]> {
     const userRows = await db
       .select({ idOnTheSource: users.idOnTheSource })
       .from(users)
@@ -872,7 +856,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
 
   /** Loads a user's `idOnTheSource`, throwing when the user does not exist. */
   async function resolveMemberIdOnTheSource(
-    userId: string | Types.ObjectId,
+    userId: string,
     db: DbClient,
   ): Promise<{ user: IUser; memberId: string }> {
     const rows = await db
@@ -897,8 +881,8 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * @param db - Optional executor for transactional writes
    */
   async function addUserToGroup(
-    userId: string | Types.ObjectId,
-    groupId: string | Types.ObjectId,
+    userId: string,
+    groupId: string,
     db: DbClient = getDb(),
   ): Promise<{ user: IUser; group: IGroup | null }> {
     const { user, memberId } = await resolveMemberIdOnTheSource(userId, db);
@@ -918,8 +902,8 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * @param db - Optional executor for transactional writes
    */
   async function removeUserFromGroup(
-    userId: string | Types.ObjectId,
-    groupId: string | Types.ObjectId,
+    userId: string,
+    groupId: string,
     db: DbClient = getDb(),
   ): Promise<{ user: IUser; group: IGroup | null }> {
     const { user, memberId } = await resolveMemberIdOnTheSource(userId, db);
@@ -937,10 +921,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * @param userId - The user ID
    * @param db - Optional executor for transactional reads
    */
-  async function getUserGroups(
-    userId: string | Types.ObjectId,
-    db: DbClient = getDb(),
-  ): Promise<IGroup[]> {
+  async function getUserGroups(userId: string, db: DbClient = getDb()): Promise<IGroup[]> {
     return findGroupsByMemberId(userId, db);
   }
 
@@ -963,17 +944,17 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    */
   async function getUserPrincipals(
     params: {
-      userId: string | Types.ObjectId;
+      userId: string;
       role?: string | null;
       idOnTheSource?: string | null;
     },
     db: DbClient = getDb(),
-  ): Promise<Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>> {
+  ): Promise<Array<{ principalType: PrincipalType; principalId?: string }>> {
     const { userId, role, idOnTheSource } = params;
     /** ACL entries store the user's uuid string as `principal_id`. */
     const principals: Array<{
       principalType: PrincipalType;
-      principalId?: string | Types.ObjectId;
+      principalId?: string;
     }> = [{ principalType: PrincipalType.USER, principalId: userId.toString() }];
 
     let userRole = role;
@@ -1018,7 +999,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * @param db - Optional executor for transactional writes
    */
   async function syncUserEntraGroups(
-    userId: string | Types.ObjectId,
+    userId: string,
     entraGroups: Array<{ id: string; name: string; description?: string; email?: string }>,
     db: DbClient = getDb(),
   ): Promise<{
@@ -1297,7 +1278,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * Removes a user from all groups they belong to.
    * @param userId - The raw member id (or ObjectId) of the member to remove
    */
-  async function removeUserFromAllGroups(userId: string | Types.ObjectId): Promise<void> {
+  async function removeUserFromAllGroups(userId: string): Promise<void> {
     const member = userId.toString();
     await getDb()
       .update(groups)
@@ -1329,7 +1310,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * @param db - Optional executor for transactional writes
    */
   async function updateGroupById(
-    groupId: string | Types.ObjectId,
+    groupId: string,
     data: Record<string, unknown>,
     db: DbClient = getDb(),
   ): Promise<IGroup | null> {
@@ -1377,7 +1358,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
     filter: Record<string, unknown>,
     update: Record<string, unknown>,
     options?: { db?: DbClient },
-  ): Promise<UpdateWriteOpResult> {
+  ): Promise<UpdateResultSummary> {
     const db = options?.db ?? getDb();
     const set = buildGroupUpdate(update);
     const rows = await db
@@ -1386,7 +1367,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
       .where(buildGroupFilter(filter))
       .returning({ id: groups.id });
     const modifiedCount = rows.length;
-    const result: UpdateWriteOpResult = {
+    const result: UpdateResultSummary = {
       acknowledged: true,
       matchedCount: modifiedCount,
       modifiedCount,
@@ -1478,10 +1459,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * @param groupId - The group's uuid
    * @param db - Optional executor for transactional writes
    */
-  async function deleteGroup(
-    groupId: string | Types.ObjectId,
-    db: DbClient = getDb(),
-  ): Promise<IGroup | null> {
+  async function deleteGroup(groupId: string, db: DbClient = getDb()): Promise<IGroup | null> {
     const [row] = await db.delete(groups).where(eq(groups.id, groupId.toString())).returning();
     await invalidateMemberGroupsCache(row?.memberIds ?? []);
     return row ? toGroupDoc(row) : null;
@@ -1495,7 +1473,7 @@ export function createUserGroupMethods(deps: UserGroupDeps = {}): {
    * @param db - Optional executor for transactional writes
    */
   async function removeMemberById(
-    groupId: string | Types.ObjectId,
+    groupId: string,
     memberId: string,
     db: DbClient = getDb(),
   ): Promise<IGroup | null> {

@@ -8,7 +8,6 @@ import {
 } from 'librechat-data-provider';
 import type { AppConfig, ConfigSection, IConfig, SystemCapability } from '@librechat/data-schemas';
 import type { TCustomConfig } from 'librechat-data-provider';
-import type { Types, ClientSession } from 'mongoose';
 import type { Response } from 'express';
 import type { CapabilityUser } from '~/middleware/capabilities';
 import type { ServerRequest } from '~/types/http';
@@ -75,55 +74,55 @@ function isInterfacePermissionPath(fieldPath: string): boolean {
 }
 
 export interface AdminConfigDeps {
-  listAllConfigs: (filter?: { isActive?: boolean }, session?: ClientSession) => Promise<IConfig[]>;
+  listAllConfigs: (filter?: { isActive?: boolean }, session?: unknown) => Promise<IConfig[]>;
   findConfigByPrincipal: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     options?: { includeInactive?: boolean },
-    session?: ClientSession,
+    session?: unknown,
   ) => Promise<IConfig | null>;
   upsertConfig: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     principalModel: PrincipalModel,
     overrides: Partial<TCustomConfig>,
     priority: number,
-    session?: ClientSession,
+    session?: unknown,
     options?: { expectEmpty?: boolean; preservePriority?: boolean },
   ) => Promise<IConfig | null>;
   patchConfigFields: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     principalModel: PrincipalModel,
     fields: Record<string, unknown>,
     priority: number,
-    session?: ClientSession,
+    session?: unknown,
   ) => Promise<IConfig | null>;
   tombstoneConfigField: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     principalModel: PrincipalModel,
     fieldPath: string,
     priority: number,
-    session?: ClientSession,
+    session?: unknown,
   ) => Promise<IConfig | null>;
   unsetConfigField: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     fieldPath: string,
-    session?: ClientSession,
+    session?: unknown,
   ) => Promise<IConfig | null>;
   deleteConfig: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
-    session?: ClientSession,
+    principalId: string,
+    session?: unknown,
     options?: { expectEmpty?: boolean },
   ) => Promise<IConfig | null>;
   toggleConfigActive: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     isActive: boolean,
-    session?: ClientSession,
+    session?: unknown,
     options?: { expectEmpty?: boolean },
   ) => Promise<IConfig | null>;
   hasConfigCapability: (

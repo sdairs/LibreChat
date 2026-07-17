@@ -21,10 +21,15 @@ import type {
   RecordAuditEntryOptions,
   VerifyAuditChainOptions,
 } from '~/types';
-import { GENESIS_HASH, PLATFORM_CHAIN_KEY } from '~/schema/auditLog';
 import { AUDIT_ACTION_CATEGORY } from '~/types/admin';
 import { getClickHouse } from '~/clickhouse';
 import logger from '~/config/winston';
+
+/** Sentinel `chainKey` for platform-level (non-tenant) audit entries. */
+export const PLATFORM_CHAIN_KEY = '__platform__';
+
+/** Genesis link: the `prevHash` of the first entry in any chain. */
+export const GENESIS_HASH: string = '0'.repeat(64);
 
 const AUDIT_TABLE = 'audit_log';
 const DEFAULT_LIMIT = 100;

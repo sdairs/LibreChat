@@ -1,12 +1,12 @@
 import { and, eq, inArray } from 'drizzle-orm';
 
-import type { DeleteResult } from 'mongoose';
 import type {
-  FindPluginAuthsByKeysParams,
+  IPluginAuth,
+  DeleteResultSummary,
+  FindPluginAuthParams,
   UpdatePluginAuthParams,
   DeletePluginAuthParams,
-  FindPluginAuthParams,
-  IPluginAuth,
+  FindPluginAuthsByKeysParams,
 } from '~/types';
 
 import { getDb, getInsertTenantId, inTransaction, stripNulls } from '../db';
@@ -15,8 +15,8 @@ import { pluginAuths } from '../db/schema';
 type PluginAuthRow = typeof pluginAuths.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row mapped to the lean-doc shape is presented
- * as the frozen `IPluginAuth` contract (a mongoose `Document` subtype at the type level; a plain
+ * Boundary cast: a PG row mapped to the lean-doc shape is presented
+ * as the frozen `IPluginAuth` contract(a plain
  * object with a string `_id` at runtime, which is exactly what the frozen surface consumers read).
  */
 function toLean<T>(doc: object): T {
@@ -61,8 +61,8 @@ export function createPluginAuthMethods(): {
     authField,
     pluginKey,
     all,
-  }: DeletePluginAuthParams) => Promise<DeleteResult>;
-  deleteAllUserPluginAuths: (userId: string) => Promise<DeleteResult>;
+  }: DeletePluginAuthParams) => Promise<DeleteResultSummary>;
+  deleteAllUserPluginAuths: (userId: string) => Promise<DeleteResultSummary>;
 } {
   /**
    * Finds a single plugin auth entry by userId and authField (and optionally pluginKey)
@@ -172,7 +172,7 @@ export function createPluginAuthMethods(): {
     authField,
     pluginKey,
     all = false,
-  }: DeletePluginAuthParams): Promise<DeleteResult> {
+  }: DeletePluginAuthParams): Promise<DeleteResultSummary> {
     try {
       const db = getDb();
       if (all) {
@@ -211,7 +211,7 @@ export function createPluginAuthMethods(): {
   /**
    * Deletes all plugin auth entries for a user
    */
-  async function deleteAllUserPluginAuths(userId: string): Promise<DeleteResult> {
+  async function deleteAllUserPluginAuths(userId: string): Promise<DeleteResultSummary> {
     try {
       const deleted = await getDb()
         .delete(pluginAuths)

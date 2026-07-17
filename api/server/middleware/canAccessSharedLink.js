@@ -1,6 +1,5 @@
-const mongoose = require('mongoose');
 const { createSharedLinkAccessMiddleware } = require('@librechat/api');
 
-const canAccessSharedLink = createSharedLinkAccessMiddleware({ mongoose });
+const canAccessSharedLink = createSharedLinkAccessMiddleware();
 
 module.exports = canAccessSharedLink;

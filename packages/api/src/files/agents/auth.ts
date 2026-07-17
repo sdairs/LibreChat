@@ -1,6 +1,5 @@
 import type { IUser } from '@librechat/data-schemas';
 import type { Response } from 'express';
-import type { Types } from 'mongoose';
 import { logger } from '@librechat/data-schemas';
 import { SystemRoles, ResourceType, PermissionBits } from 'librechat-data-provider';
 import type { ServerRequest } from '~/types';
@@ -19,14 +18,14 @@ export interface AgentUploadAuthParams {
 
 export interface AgentUploadAuthDeps {
   getAgent: (params: { id: string }) => Promise<{
-    _id: string | Types.ObjectId;
-    author?: string | Types.ObjectId | null;
+    _id: string;
+    author?: string | null;
   } | null>;
   checkPermission: (params: {
     userId: string;
     role: string;
     resourceType: ResourceType;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
     requiredPermission: number;
   }) => Promise<boolean>;
 }

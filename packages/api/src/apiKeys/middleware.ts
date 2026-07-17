@@ -2,7 +2,6 @@ import { logger } from '@librechat/data-schemas';
 import { ResourceType, PermissionBits, hasPermissions } from 'librechat-data-provider';
 import type { Request, Response, NextFunction } from 'express';
 import type { IUser } from '@librechat/data-schemas';
-import type { Types } from 'mongoose';
 import { getRemoteAgentPermissions } from './service';
 
 export interface ApiKeyAuthDependencies {
@@ -10,18 +9,16 @@ export interface ApiKeyAuthDependencies {
     userId: string;
     keyId: string;
   } | null>;
-  findUser: (query: { _id: string | Types.ObjectId }) => Promise<IUser | null>;
+  findUser: (query: { _id: string }) => Promise<IUser | null>;
 }
 
 export interface RemoteAgentAccessDependencies {
-  getAgent: (query: {
-    id: string;
-  }) => Promise<{ _id: Types.ObjectId; [key: string]: unknown } | null>;
+  getAgent: (query: { id: string }) => Promise<{ _id: string; [key: string]: unknown } | null>;
   getEffectivePermissions: (params: {
     userId: string;
     role?: string;
     resourceType: ResourceType;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
   }) => Promise<number>;
 }
 
@@ -31,7 +28,7 @@ export interface ApiKeyAuthRequest extends Request {
 }
 
 export interface RemoteAgentAccessRequest extends ApiKeyAuthRequest {
-  agent?: { _id: Types.ObjectId; [key: string]: unknown };
+  agent?: { _id: string; [key: string]: unknown };
   agentPermissions?: number;
 }
 
@@ -90,7 +87,7 @@ export function createRequireApiKeyAuth(deps: ApiKeyAuthDependencies) {
         });
       }
 
-      user.id = (user._id as Types.ObjectId).toString();
+      user.id = (user._id as string).toString();
       req.user = user as IUser & { id: string };
       req.apiKeyId = keyValidation.keyId;
 

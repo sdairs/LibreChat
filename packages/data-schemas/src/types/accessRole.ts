@@ -1,5 +1,3 @@
-import type { Document, Types } from 'mongoose';
-
 export type AccessRole = {
   /** e.g., "agent_viewer", "agent_editor" */
   accessRoleId: string;
@@ -13,7 +11,6 @@ export type AccessRole = {
   tenantId?: string;
 };
 
-export type IAccessRole = AccessRole &
-  Document & {
-    _id: Types.ObjectId;
-  };
+export type IAccessRole = AccessRole & {
+  _id: string;
+};

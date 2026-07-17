@@ -43,7 +43,7 @@ function isUuid(value: string): boolean {
 }
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a mapped PG row (plain object with string ids) is
+ * Boundary cast: a mapped PG row (plain object with string ids) is
  * presented as the frozen client-contract type.
  */
 function toLean<T>(doc: object): T {

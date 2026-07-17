@@ -1,3 +1,4 @@
+import { v7 as uuidv7 } from 'uuid';
 import { Constants } from '@librechat/agents';
 import { logger } from '@librechat/data-schemas';
 import type {
@@ -77,8 +78,7 @@ function invokeHandlerWithConfig(
  * `getSkillByName` directly need this so they reach the lookup.
  */
 function skillsInScope(): unknown[] {
-  const { Types } = jest.requireActual('mongoose') as typeof import('mongoose');
-  return [new Types.ObjectId()];
+  return [uuidv7()];
 }
 
 describe('createToolExecuteHandler', () => {
@@ -693,10 +693,9 @@ describe('createToolExecuteHandler', () => {
          shadow the resolver's pick and the model would read files from
          the WRONG skill. The handler now constrains accessibleIds to
          the primed `_id`, so the lookup returns the EXACT same doc. */
-      const { Types } = jest.requireActual('mongoose') as typeof import('mongoose');
       const primedHex = '507f1f77bcf86cd799439011';
       const getSkillByName = jest.fn(async () => ({
-        _id: new Types.ObjectId(primedHex) as unknown as never,
+        _id: primedHex as unknown as never,
         name: 'manually-primed',
         body: '# Body',
         fileCount: 0,
@@ -923,10 +922,9 @@ describe('createToolExecuteHandler', () => {
       /* Same-name collision: two skills share a name, one got primed via
          always-apply. read_file must resolve to the exact primed doc so
          the body and file lookup stay consistent within a turn. */
-      const { Types } = jest.requireActual('mongoose') as typeof import('mongoose');
       const primedHex = '507f1f77bcf86cd799439050';
       const getSkillByName = jest.fn(async () => ({
-        _id: new Types.ObjectId(primedHex) as unknown as never,
+        _id: primedHex as unknown as never,
         name: 'collides',
         body: '# primed body',
         fileCount: 0,
@@ -967,8 +965,7 @@ describe('createToolExecuteHandler', () => {
   });
 
   describe('skill tool codeEnvAvailable gate (sandbox file priming)', () => {
-    const { Types } = jest.requireActual('mongoose') as typeof import('mongoose');
-    const SKILL_ID = new Types.ObjectId();
+    const SKILL_ID = uuidv7();
 
     function makeSkillHandlerWithFiles(params: {
       codeEnvAvailable: boolean;
@@ -1036,12 +1033,11 @@ describe('createToolExecuteHandler', () => {
   });
 
   describe('file authoring tools for skills', () => {
-    const { Types } = jest.requireActual('mongoose') as typeof import('mongoose');
-    const SKILL_ID = new Types.ObjectId();
+    const SKILL_ID = uuidv7();
     const req = {
       user: {
         id: 'user-1',
-        _id: new Types.ObjectId(),
+        _id: uuidv7(),
         role: 'USER',
         name: 'Test User',
       },
@@ -1330,7 +1326,7 @@ describe('createToolExecuteHandler', () => {
       expect(readResult.status).toBe('success');
       expect(readResult.content).toContain('Round skill');
       const lookupCalls = getSkillByName.mock.calls as unknown as Array<
-        [string, import('mongoose').Types.ObjectId[], Record<string, unknown>]
+        [string, string[], Record<string, unknown>]
       >;
       const lastLookup = lookupCalls[lookupCalls.length - 1];
       const lookupIds = lastLookup?.[1];
@@ -2527,12 +2523,11 @@ describe('createToolExecuteHandler', () => {
     });
 
     it('rehydrates same-author skills when activeSkillNames is stale', async () => {
-      const { Types } = jest.requireActual('mongoose') as typeof import('mongoose');
-      const skillId = new Types.ObjectId();
+      const skillId = uuidv7();
       const req = {
         user: {
           id: 'user-1',
-          _id: new Types.ObjectId(),
+          _id: uuidv7(),
           role: 'USER',
         },
       } as never;

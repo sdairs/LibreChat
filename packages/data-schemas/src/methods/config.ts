@@ -3,7 +3,6 @@ import { PrincipalType, PrincipalModel } from 'librechat-data-provider';
 
 import type { TCustomConfig } from 'librechat-data-provider';
 import type { SQL } from 'drizzle-orm';
-import type { Types } from 'mongoose';
 import type { IConfig } from '~/types';
 import type { DbClient } from '~/db';
 
@@ -15,7 +14,7 @@ import { configs } from '~/db/schema';
 type ConfigRow = typeof configs.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape here and
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
  * presented as the P0 client-contract type (a plain object with string ids at runtime).
  */
 function toLean<T>(doc: object): T {
@@ -101,17 +100,17 @@ export function createConfigMethods(): {
   listAllConfigs: (filter?: { isActive?: boolean }, db?: DbClient) => Promise<IConfig[]>;
   findConfigByPrincipal: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     options?: { includeInactive?: boolean },
     db?: DbClient,
   ) => Promise<IConfig | null>;
   getApplicableConfigs: (
-    principals?: Array<{ principalType: string; principalId?: string | Types.ObjectId }>,
+    principals?: Array<{ principalType: string; principalId?: string }>,
     db?: DbClient,
   ) => Promise<IConfig[]>;
   upsertConfig: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     principalModel: PrincipalModel,
     overrides: Partial<TCustomConfig>,
     priority: number,
@@ -120,7 +119,7 @@ export function createConfigMethods(): {
   ) => Promise<IConfig | null>;
   patchConfigFields: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     principalModel: PrincipalModel,
     fields: Record<string, unknown>,
     priority: number,
@@ -128,7 +127,7 @@ export function createConfigMethods(): {
   ) => Promise<IConfig | null>;
   tombstoneConfigField: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     principalModel: PrincipalModel,
     fieldPath: string,
     priority: number,
@@ -136,19 +135,19 @@ export function createConfigMethods(): {
   ) => Promise<IConfig | null>;
   unsetConfigField: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     fieldPath: string,
     db?: DbClient,
   ) => Promise<IConfig | null>;
   deleteConfig: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     db?: DbClient,
     options?: { expectEmpty?: boolean },
   ) => Promise<IConfig | null>;
   toggleConfigActive: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     isActive: boolean,
     db?: DbClient,
     options?: { expectEmpty?: boolean },
@@ -156,7 +155,7 @@ export function createConfigMethods(): {
 } {
   async function findConfigByPrincipal(
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     options?: { includeInactive?: boolean },
     db: DbClient = getDb(),
   ): Promise<IConfig | null> {
@@ -185,7 +184,7 @@ export function createConfigMethods(): {
   }
 
   async function getApplicableConfigs(
-    principals?: Array<{ principalType: string; principalId?: string | Types.ObjectId }>,
+    principals?: Array<{ principalType: string; principalId?: string }>,
     db: DbClient = getDb(),
   ): Promise<IConfig[]> {
     const principalConds: SQL[] = [
@@ -229,7 +228,7 @@ export function createConfigMethods(): {
    */
   async function upsertConfig(
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     principalModel: PrincipalModel,
     overrides: Partial<TCustomConfig>,
     priority: number,
@@ -269,7 +268,7 @@ export function createConfigMethods(): {
    */
   async function patchConfigFields(
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     principalModel: PrincipalModel,
     fields: Record<string, unknown>,
     priority: number,
@@ -312,7 +311,7 @@ export function createConfigMethods(): {
    */
   async function tombstoneConfigField(
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     principalModel: PrincipalModel,
     fieldPath: string,
     priority: number,
@@ -350,7 +349,7 @@ export function createConfigMethods(): {
    */
   async function unsetConfigField(
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     fieldPath: string,
     db: DbClient = getDb(),
   ): Promise<IConfig | null> {
@@ -368,7 +367,7 @@ export function createConfigMethods(): {
 
   async function deleteConfig(
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     db: DbClient = getDb(),
     options?: { expectEmpty?: boolean },
   ): Promise<IConfig | null> {
@@ -385,7 +384,7 @@ export function createConfigMethods(): {
 
   async function toggleConfigActive(
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     isActive: boolean,
     db: DbClient = getDb(),
     options?: { expectEmpty?: boolean },

@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { v7 as uuidv7 } from 'uuid';
 import { sql } from 'drizzle-orm';
 import {
@@ -42,14 +41,14 @@ beforeAll(async () => {
   injectTestDb(t.app);
   dbMethods = createMethods();
 
-  aclService = new AccessControlService(mongoose);
+  aclService = new AccessControlService();
   const originalMethods = aclService['_dbMethods'];
   aclService['_dbMethods'] = {
     ...originalMethods,
     getUserPrincipals: mockGetUserPrincipals,
   };
 
-  canAccessSharedLink = createSharedLinkAccessMiddleware({ mongoose, aclService });
+  canAccessSharedLink = createSharedLinkAccessMiddleware({ aclService });
 });
 
 afterAll(async () => {

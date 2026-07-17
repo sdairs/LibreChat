@@ -2,8 +2,8 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, lte, or, sql } from
 import { EToolResources, FileContext } from 'librechat-data-provider';
 
 import type { AnyPgColumn, PgUpdateSetSource } from 'drizzle-orm/pg-core';
-import type { FilterQuery, SortOrder } from 'mongoose';
 import type { SQL } from 'drizzle-orm';
+import type { QueryFilter, SortSpec } from '~/types';
 import type { IMongoFile } from '~/types/file';
 
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
@@ -22,8 +22,8 @@ type FileInsert = typeof files.$inferInsert;
 type SelectProjection = Record<string, 0 | 1>;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a mapped PG row (plain object with string ids) is
- * presented as the frozen client-contract type (a mongoose `Document` subtype at the type level).
+ * Boundary cast: a mapped PG row (plain object with string ids) is presented as
+ * the frozen client-contract type.
  */
 function toLean<T>(doc: object): T {
   return doc as T;
@@ -195,7 +195,7 @@ function columnCondition(col: AnyPgColumn, value: unknown): SQL | undefined {
 }
 
 /** Builds a WHERE condition from a Mongo-shaped `files` filter (equality, `$in`, `$ne`, `$exists`, `$or`). */
-function buildFileConditions(filter?: FilterQuery<IMongoFile> | null): SQL | undefined {
+function buildFileConditions(filter?: QueryFilter<IMongoFile> | null): SQL | undefined {
   if (!filter) {
     return undefined;
   }
@@ -203,7 +203,7 @@ function buildFileConditions(filter?: FilterQuery<IMongoFile> | null): SQL | und
   for (const [key, value] of Object.entries(filter)) {
     if (key === '$or' && Array.isArray(value)) {
       const sub = value
-        .map((f) => buildFileConditions(f as FilterQuery<IMongoFile>))
+        .map((f) => buildFileConditions(f as QueryFilter<IMongoFile>))
         .filter((c): c is SQL => c != null);
       if (sub.length > 0) {
         conds.push(or(...sub) as SQL);
@@ -226,7 +226,7 @@ function buildFileConditions(filter?: FilterQuery<IMongoFile> | null): SQL | und
 }
 
 /** Builds the ORDER BY list from Mongo sort options (defaults to `updated_at DESC`). */
-function orderFromSort(sort?: Record<string, SortOrder> | null): SQL[] {
+function orderFromSort(sort?: SortSpec | null): SQL[] {
   const order: SQL[] = [];
   for (const [key, dir] of Object.entries(sort ?? {})) {
     const col = FILE_SORT_COLUMNS[key];
@@ -337,10 +337,10 @@ function applyOwnerScope(conds: SQL[], ownerScope?: FileOwnerScope): void {
 
 /** Factory function that returns the Postgres-backed file methods. */
 export function createFileMethods(): {
-  findFileById: (file_id: string, options?: FilterQuery<IMongoFile>) => Promise<IMongoFile | null>;
+  findFileById: (file_id: string, options?: QueryFilter<IMongoFile>) => Promise<IMongoFile | null>;
   getFiles: (
-    filter: FilterQuery<IMongoFile>,
-    _sortOptions?: Record<string, SortOrder> | null,
+    filter: QueryFilter<IMongoFile>,
+    _sortOptions?: SortSpec | null,
     selectFields?: Record<string, 0 | 1> | string | null,
   ) => Promise<IMongoFile[] | null>;
   getExpiredFiles: (limit?: number, now?: Date) => Promise<IMongoFile[]>;
@@ -365,7 +365,7 @@ export function createFileMethods(): {
   createFile: (data: Partial<IMongoFile>, disableTTL?: boolean) => Promise<IMongoFile | null>;
   updateFile: (
     data: Partial<IMongoFile> & { file_id: string },
-    extraFilter?: FilterQuery<IMongoFile>,
+    extraFilter?: QueryFilter<IMongoFile>,
   ) => Promise<IMongoFile | null>;
   updateFileUsage: (data: {
     file_id: string;
@@ -375,7 +375,7 @@ export function createFileMethods(): {
   }) => Promise<IMongoFile | null>;
   deleteFile: (file_id: string) => Promise<IMongoFile | null>;
   deleteFiles: (file_ids: string[], user?: string) => Promise<{ deletedCount?: number }>;
-  deleteFileByFilter: (filter: FilterQuery<IMongoFile>) => Promise<IMongoFile | null>;
+  deleteFileByFilter: (filter: QueryFilter<IMongoFile>) => Promise<IMongoFile | null>;
   batchUpdateFiles: (
     updates: Array<{
       file_id: string;
@@ -399,7 +399,7 @@ export function createFileMethods(): {
    */
   async function findFileById(
     file_id: string,
-    options: FilterQuery<IMongoFile> = {},
+    options: QueryFilter<IMongoFile> = {},
   ): Promise<IMongoFile | null> {
     const extra = buildFileConditions(options);
     const where = extra ? and(eq(files.fileId, file_id), extra) : eq(files.fileId, file_id);
@@ -415,8 +415,8 @@ export function createFileMethods(): {
    * @returns A promise that resolves to an array of file documents
    */
   async function getFiles(
-    filter: FilterQuery<IMongoFile>,
-    _sortOptions?: Record<string, SortOrder> | null,
+    filter: QueryFilter<IMongoFile>,
+    _sortOptions?: SortSpec | null,
     selectFields?: string | Record<string, 0 | 1> | null | undefined,
   ): Promise<IMongoFile[] | null> {
     const where = buildFileConditions(filter);
@@ -666,7 +666,7 @@ export function createFileMethods(): {
    */
   async function updateFile(
     data: Partial<IMongoFile> & { file_id: string },
-    extraFilter?: FilterQuery<IMongoFile>,
+    extraFilter?: QueryFilter<IMongoFile>,
   ): Promise<IMongoFile | null> {
     const { file_id, ...update } = data;
     const setValues: PgUpdateSetSource<typeof files> = {
@@ -733,7 +733,7 @@ export function createFileMethods(): {
    * @param filter - The filter criteria to apply
    * @returns The deleted file document or null
    */
-  async function deleteFileByFilter(filter: FilterQuery<IMongoFile>): Promise<IMongoFile | null> {
+  async function deleteFileByFilter(filter: QueryFilter<IMongoFile>): Promise<IMongoFile | null> {
     const where = buildFileConditions(filter);
     if (!where) {
       return null;

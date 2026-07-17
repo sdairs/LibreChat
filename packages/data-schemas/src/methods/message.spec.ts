@@ -1006,8 +1006,8 @@ describe('Message Operations', () => {
 });
 
 /**
- * Regression for the P2 import bug: LibreChat exports carry ISO-string timestamps. Mongoose used to
- * cast them; the drizzle `timestamp` binding throws `value.toISOString is not a function` on a raw
+ * Regression for the P2 import bug: LibreChat exports carry ISO-string timestamps. The old ORM used
+ * to cast them; the drizzle `timestamp` binding throws `value.toISOString is not a function` on a raw
  * string. `bulkSaveMessages` must coerce string/epoch dates to `Date` at the DAL boundary.
  */
 describe('bulkSaveMessages timestamp coercion', () => {

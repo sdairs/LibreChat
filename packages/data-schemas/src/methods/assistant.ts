@@ -2,8 +2,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
-import type { FilterQuery } from 'mongoose';
-import type { IAssistant } from '~/types';
+import type { IAssistant, QueryFilter } from '~/types';
 
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
 import { assistants } from '~/db/schema';
@@ -17,7 +16,7 @@ const ASSISTANT_FILTER_COLUMNS: Record<string, AnyPgColumn> = {
   assistant_id: assistants.assistantId,
 };
 
-/** Boundary cast mirroring mongoose `.lean<T>()`. */
+/** Boundary cast to the lean read contract. */
 function toLean(doc: object): IAssistant {
   return doc as IAssistant;
 }
@@ -46,7 +45,7 @@ function toAssistantDoc(row: AssistantRow): IAssistant {
 }
 
 /** Builds a WHERE predicate from a Mongo-style filter (supports scalar equality and `$in`). */
-function buildAssistantWhere(searchParams: FilterQuery<IAssistant>): SQL | undefined {
+function buildAssistantWhere(searchParams: QueryFilter<IAssistant>): SQL | undefined {
   const conds: SQL[] = [];
   for (const [key, value] of Object.entries(searchParams)) {
     const column = ASSISTANT_FILTER_COLUMNS[key];
@@ -113,7 +112,7 @@ function toAssistantColumns(data: Partial<IAssistant>): Partial<typeof assistant
 
 /** Extracts scalar-equality filter fields (skipping `$in`/operator objects) as a column payload. */
 function searchEqualityColumns(
-  searchParams: FilterQuery<IAssistant>,
+  searchParams: QueryFilter<IAssistant>,
 ): Partial<typeof assistants.$inferInsert> {
   const values: Partial<typeof assistants.$inferInsert> = {};
   for (const [key, value] of Object.entries(searchParams)) {
@@ -167,16 +166,16 @@ function applyProjection(record: Record<string, unknown>, select: AssistantSelec
 
 export function createAssistantMethods(): {
   updateAssistantDoc: (
-    searchParams: FilterQuery<IAssistant>,
+    searchParams: QueryFilter<IAssistant>,
     updateData: Partial<IAssistant>,
   ) => Promise<IAssistant | null>;
-  deleteAssistant: (searchParams: FilterQuery<IAssistant>) => Promise<IAssistant | null>;
-  deleteAssistants: (searchParams: FilterQuery<IAssistant>) => Promise<number>;
+  deleteAssistant: (searchParams: QueryFilter<IAssistant>) => Promise<IAssistant | null>;
+  deleteAssistants: (searchParams: QueryFilter<IAssistant>) => Promise<number>;
   getAssistants: (
-    searchParams: FilterQuery<IAssistant>,
+    searchParams: QueryFilter<IAssistant>,
     select?: AssistantSelect,
   ) => Promise<IAssistant[]>;
-  getAssistant: (searchParams: FilterQuery<IAssistant>) => Promise<IAssistant | null>;
+  getAssistant: (searchParams: QueryFilter<IAssistant>) => Promise<IAssistant | null>;
 } {
   /**
    * Update an assistant with new data without overwriting existing properties, or create one if
@@ -184,7 +183,7 @@ export function createAssistantMethods(): {
    * updated in place, else the merged values are inserted with `ON CONFLICT` on that key.
    */
   async function updateAssistantDoc(
-    searchParams: FilterQuery<IAssistant>,
+    searchParams: QueryFilter<IAssistant>,
     updateData: Partial<IAssistant>,
   ): Promise<IAssistant | null> {
     const db = getDb();
@@ -223,7 +222,7 @@ export function createAssistantMethods(): {
   /**
    * Retrieves an assistant document based on the provided search params.
    */
-  async function getAssistant(searchParams: FilterQuery<IAssistant>): Promise<IAssistant | null> {
+  async function getAssistant(searchParams: QueryFilter<IAssistant>): Promise<IAssistant | null> {
     const rows = await getDb()
       .select()
       .from(assistants)
@@ -236,7 +235,7 @@ export function createAssistantMethods(): {
    * Retrieves all assistants that match the given search parameters, with an optional projection.
    */
   async function getAssistants(
-    searchParams: FilterQuery<IAssistant>,
+    searchParams: QueryFilter<IAssistant>,
     select: AssistantSelect = null,
   ): Promise<IAssistant[]> {
     const rows = await getDb().select().from(assistants).where(buildAssistantWhere(searchParams));
@@ -251,7 +250,7 @@ export function createAssistantMethods(): {
    * Deletes a single assistant based on the provided search params (Mongo `findOneAndDelete`).
    */
   async function deleteAssistant(
-    searchParams: FilterQuery<IAssistant>,
+    searchParams: QueryFilter<IAssistant>,
   ): Promise<IAssistant | null> {
     const db = getDb();
     const where = buildAssistantWhere(searchParams);
@@ -268,7 +267,7 @@ export function createAssistantMethods(): {
   /**
    * Deletes all assistants matching the given search parameters. Returns the number of rows removed.
    */
-  async function deleteAssistants(searchParams: FilterQuery<IAssistant>): Promise<number> {
+  async function deleteAssistants(searchParams: QueryFilter<IAssistant>): Promise<number> {
     const rows = await getDb()
       .delete(assistants)
       .where(buildAssistantWhere(searchParams))

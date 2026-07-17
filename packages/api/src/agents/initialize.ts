@@ -304,7 +304,7 @@ export type InitializedAgent = Agent & {
   /** Host-side file authoring tool names registered for this run. */
   fileAuthoringToolNames?: Set<string>;
   /** Accessible skill IDs for ACL checking at execute time */
-  accessibleSkillIds?: import('mongoose').Types.ObjectId[];
+  accessibleSkillIds?: string[];
   /**
    * Names of skills the runtime can resolve, mirroring `accessibleSkillIds`.
    * Surfaced to the runtime so handlers like `read_file` can decide if a
@@ -409,7 +409,7 @@ export interface InitializeAgentParams {
   /** Whether this is the initial agent */
   isInitialAgent?: boolean;
   /** Accessible skill IDs for this user (pre-computed by the caller via ACL query) */
-  accessibleSkillIds?: import('mongoose').Types.ObjectId[];
+  accessibleSkillIds?: string[];
   /** Whether skill file authoring should be exposed even before a user has viewable skills. */
   skillAuthoringAvailable?: boolean;
   /** Whether the code execution environment is available (execute_code capability enabled) */
@@ -485,15 +485,15 @@ export interface InitializeAgentDbMethods extends EndpointDbMethods {
   }> | null>;
   /** List skill summaries for catalog injection (paginated, omits body/frontmatter) */
   listSkillsByAccess?: (params: {
-    accessibleIds: import('mongoose').Types.ObjectId[];
+    accessibleIds: string[];
     limit: number;
     cursor?: string | null;
   }) => Promise<{
     skills: Array<{
-      _id: import('mongoose').Types.ObjectId;
+      _id: string;
       name: string;
       description: string;
-      author: import('mongoose').Types.ObjectId;
+      author: string;
       /**
        * When `true`, the skill is excluded from the catalog injected into
        * the agent's additional_instructions and the model cannot invoke it
@@ -526,13 +526,13 @@ export interface InitializeAgentDbMethods extends EndpointDbMethods {
    */
   getSkillByName?: (
     name: string,
-    accessibleIds: import('mongoose').Types.ObjectId[],
+    accessibleIds: string[],
     options?: { preferUserInvocable?: boolean; preferModelInvocable?: boolean },
   ) => Promise<{
-    _id: import('mongoose').Types.ObjectId;
+    _id: string;
     name: string;
     body: string;
-    author: import('mongoose').Types.ObjectId;
+    author: string;
     /**
      * Skill-declared tool allowlist, forwarded verbatim from the skill doc.
      * Surfaced so the resolver can carry it onto `ResolvedManualSkill` for
@@ -563,15 +563,15 @@ export interface InitializeAgentDbMethods extends EndpointDbMethods {
    * the current user.
    */
   listAlwaysApplySkills?: (params: {
-    accessibleIds: import('mongoose').Types.ObjectId[];
+    accessibleIds: string[];
     limit: number;
     cursor?: string | null;
   }) => Promise<{
     skills: Array<{
-      _id: import('mongoose').Types.ObjectId;
+      _id: string;
       name: string;
       body: string;
-      author: import('mongoose').Types.ObjectId;
+      author: string;
       allowedTools?: string[];
       /** True for deployment-directory skills that are loaded in memory. */
       deployment?: boolean;

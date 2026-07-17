@@ -1,5 +1,4 @@
 import yaml from 'js-yaml';
-import { Types } from 'mongoose';
 import { logger } from '@librechat/data-schemas';
 import { GraphEvents, Constants } from '@librechat/agents';
 import type {
@@ -85,12 +84,12 @@ export interface ToolExecuteOptions {
    */
   getSkillByName?: (
     name: string,
-    accessibleIds: Types.ObjectId[],
+    accessibleIds: string[],
     options?: { preferUserInvocable?: boolean; preferModelInvocable?: boolean },
   ) => Promise<{
     body: string;
     name: string;
-    _id: Types.ObjectId;
+    _id: string;
     /** Monotonic counter on the skill record. Threaded into
      *  `codeEnvRef.version` so codeapi's sessionKey scopes the cache
      *  per-revision; bumping the version on edit invalidates the
@@ -116,7 +115,7 @@ export interface ToolExecuteOptions {
   getAuthorSkillByName?: (params: { req: ServerRequest; name: string }) => Promise<{
     body: string;
     name: string;
-    _id: Types.ObjectId;
+    _id: string;
     version: number;
     fileCount: number;
     disableModelInvocation?: boolean;
@@ -127,13 +126,13 @@ export interface ToolExecuteOptions {
     description: string;
     body: string;
     frontmatter?: Record<string, unknown>;
-    author: Types.ObjectId;
+    author: string;
     authorName: string;
     alwaysApply?: boolean;
     tenantId?: string;
   }) => Promise<{
     skill: {
-      _id: Types.ObjectId;
+      _id: string;
       name: string;
       body: string;
       version: number;
@@ -152,29 +151,23 @@ export interface ToolExecuteOptions {
   }) => Promise<
     | {
         status: 'updated';
-        skill: { _id: Types.ObjectId; name: string; body: string; version: number };
+        skill: { _id: string; name: string; body: string; version: number };
       }
-    | { status: 'conflict'; current: { _id: Types.ObjectId; name: string; version: number } }
+    | { status: 'conflict'; current: { _id: string; name: string; version: number } }
     | { status: 'not_found' }
   >;
   /** Checks role-level skill creation permission for the current user. */
   canCreateSkill?: (params: { req: ServerRequest }) => Promise<boolean>;
   /** Checks resource-level edit permission for an existing skill. */
-  canEditSkill?: (params: {
-    req: ServerRequest;
-    skillId: Types.ObjectId | string;
-  }) => Promise<boolean>;
+  canEditSkill?: (params: { req: ServerRequest; skillId: string }) => Promise<boolean>;
   /** Grants SKILL_OWNER to the current user after a tool-created skill is inserted. */
-  grantSkillOwner?: (params: {
-    req: ServerRequest;
-    skillId: Types.ObjectId | string;
-  }) => Promise<void>;
+  grantSkillOwner?: (params: { req: ServerRequest; skillId: string }) => Promise<void>;
   /** Deletes a freshly-created skill if owner-permission setup fails. */
   deleteSkill?: (id: string) => Promise<{ deleted: boolean }>;
   /** Saves or replaces a bundled skill file in configured storage and metadata. */
   saveSkillFileContent?: (params: {
     req: ServerRequest;
-    skillId: Types.ObjectId | string;
+    skillId: string;
     relativePath: string;
     content: string;
     mimeType: string;
@@ -183,7 +176,7 @@ export interface ToolExecuteOptions {
     relativePath: string;
   }>;
   /** Lists files bundled with a skill (for code env priming) */
-  listSkillFiles?: (skillId: Types.ObjectId | string) => Promise<SkillFileRecord[]>;
+  listSkillFiles?: (skillId: string) => Promise<SkillFileRecord[]>;
   /** Storage strategy resolver for skill file streaming */
   getStrategyFunctions?: (source: string) => {
     getDownloadStream?: (req: ServerRequest, filepath: string) => Promise<NodeJS.ReadableStream>;
@@ -210,14 +203,14 @@ export interface ToolExecuteOptions {
   /** Persists `codeEnvRef` on skill files after upload */
   updateSkillFileCodeEnvIds?: (
     updates: Array<{
-      skillId: Types.ObjectId | string;
+      skillId: string;
       relativePath: string;
       codeEnvRef: CodeEnvRef;
     }>,
   ) => Promise<void>;
   /** Loads a skill file by path (for read_file tool) */
   getSkillFileByPath?: (
-    skillId: Types.ObjectId | string,
+    skillId: string,
     relativePath: string,
   ) => Promise<{
     content?: string;
@@ -230,7 +223,7 @@ export interface ToolExecuteOptions {
   } | null>;
   /** Updates cached content on a skill file (lazy caching after first read) */
   updateSkillFileContent?: (
-    skillId: Types.ObjectId | string,
+    skillId: string,
     relativePath: string,
     update: { content?: string; isBinary?: boolean },
   ) => Promise<void>;
@@ -808,14 +801,14 @@ function parseSkillMdUpdate(content: string): {
 }
 
 function getAuthorInfo(req: ServerRequest): {
-  author: Types.ObjectId;
+  author: string;
   authorName: string;
   tenantId?: string;
 } | null {
   const user = req.user as
     | {
         id?: string;
-        _id?: Types.ObjectId | string;
+        _id?: string;
         name?: string;
         username?: string;
         tenantId?: string;
@@ -825,7 +818,7 @@ function getAuthorInfo(req: ServerRequest): {
     return null;
   }
   return {
-    author: (user._id ?? user.id) as Types.ObjectId,
+    author: (user._id ?? user.id) as string,
     authorName: user.name ?? user.username ?? 'Unknown',
     ...(user.tenantId ? { tenantId: user.tenantId } : {}),
   };
@@ -1783,10 +1776,10 @@ async function resolveSkillForAuthoring(
     (mergedConfigurable?.skillPrimedIdsByName as Record<string, string> | undefined) ?? {};
   const primedIdString = skillPrimedIdsByName[skillName];
   if (primedIdString) {
-    return await getSkillByName(skillName, [new Types.ObjectId(primedIdString)], {});
+    return await getSkillByName(skillName, [primedIdString], {});
   }
 
-  const accessibleIds = (mergedConfigurable?.accessibleSkillIds as Types.ObjectId[]) ?? [];
+  const accessibleIds = (mergedConfigurable?.accessibleSkillIds as string[]) ?? [];
   if (accessibleIds.length === 0) {
     return null;
   }
@@ -1892,20 +1885,16 @@ function hiddenSkillAuthoringDenied(
 function mergeAccessibleSkillIds(
   base: Record<string, unknown> | undefined,
   loaded: Record<string, unknown> | undefined,
-): Types.ObjectId[] | undefined {
+): string[] | undefined {
   const values = [
-    ...(Array.isArray(loaded?.accessibleSkillIds)
-      ? (loaded.accessibleSkillIds as Types.ObjectId[])
-      : []),
-    ...(Array.isArray(base?.accessibleSkillIds)
-      ? (base.accessibleSkillIds as Types.ObjectId[])
-      : []),
+    ...(Array.isArray(loaded?.accessibleSkillIds) ? (loaded.accessibleSkillIds as string[]) : []),
+    ...(Array.isArray(base?.accessibleSkillIds) ? (base.accessibleSkillIds as string[]) : []),
   ];
   if (values.length === 0) {
     return undefined;
   }
   const seen = new Set<string>();
-  const merged: Types.ObjectId[] = [];
+  const merged: string[] = [];
   for (const value of values) {
     const key = value.toString();
     if (seen.has(key)) {
@@ -2027,7 +2016,7 @@ function mergeToolConfigurables(
 
 function rememberAuthoredSkill(
   configurables: Array<Record<string, unknown> | undefined>,
-  skill: { _id: Types.ObjectId; name: string },
+  skill: { _id: string; name: string },
   options: { prime?: boolean } = {},
 ): void {
   const prime = options.prime !== false;
@@ -2038,7 +2027,7 @@ function rememberAuthoredSkill(
     }
 
     const accessibleIds = Array.isArray(configurable.accessibleSkillIds)
-      ? (configurable.accessibleSkillIds as Types.ObjectId[])
+      ? (configurable.accessibleSkillIds as string[])
       : [];
     if (!Array.isArray(configurable.accessibleSkillIds)) {
       configurable.accessibleSkillIds = accessibleIds;
@@ -2067,7 +2056,7 @@ async function ensureCanEditSkill(
   tc: ToolCallRequest,
   options: ToolExecuteOptions,
   req: ServerRequest | undefined,
-  skillId: Types.ObjectId | string,
+  skillId: string,
 ): Promise<ToolExecuteResult | null> {
   if (!req) {
     return errorResult(tc, 'Skill file editing is not configured for this request.');
@@ -2836,7 +2825,7 @@ async function handleReadFileCall(
   }
 
   const codeEnvAvailable = mergedConfigurable?.codeEnvAvailable === true;
-  let accessibleIds = (mergedConfigurable?.accessibleSkillIds as Types.ObjectId[]) ?? [];
+  let accessibleIds = (mergedConfigurable?.accessibleSkillIds as string[]) ?? [];
 
   /**
    * Short-circuit absolute code-env paths: the path can never be a skill
@@ -2910,7 +2899,7 @@ async function handleReadFileCall(
   let primedIdString = skillPrimedIdsByName[skillName];
   let isPrimedThisTurn = primedIdString != null;
   const refreshSkillReadScope = () => {
-    accessibleIds = (mergedConfigurable?.accessibleSkillIds as Types.ObjectId[]) ?? [];
+    accessibleIds = (mergedConfigurable?.accessibleSkillIds as string[]) ?? [];
     skillPrimedIdsByName =
       (mergedConfigurable?.skillPrimedIdsByName as Record<string, string> | undefined) ?? {};
     primedIdString = skillPrimedIdsByName[skillName];
@@ -3021,11 +3010,9 @@ async function handleReadFileCall(
      disable-model dedup. For autonomous probes we keep the full ACL set
      + `preferModelInvocable` so the lookup matches the catalog the model
      saw (and falls back to newest so the disabled-only case still fires
-     the explicit rejection gate below). Constructing a real `ObjectId`
-     (rather than relying on mongoose's string auto-cast in `$in` queries)
-     keeps the value correct for any future consumer that compares with
-     `.equals()` or `===`. */
-  const lookupAccessibleIds = primedIdString ? [new Types.ObjectId(primedIdString)] : accessibleIds;
+     the explicit rejection gate below). The primed id is a uuid string used
+     directly in the `IN` lookup. */
+  const lookupAccessibleIds = primedIdString ? [primedIdString] : accessibleIds;
   const lookupOptions: { preferUserInvocable?: boolean; preferModelInvocable?: boolean } =
     primedIdString ? {} : { preferModelInvocable: true };
   let skill = await getSkillByName(skillName, lookupAccessibleIds, lookupOptions);
@@ -3312,7 +3299,7 @@ async function handleSkillToolCall(
     };
   }
 
-  const accessibleIds = (mergedConfigurable?.accessibleSkillIds as Types.ObjectId[]) ?? [];
+  const accessibleIds = (mergedConfigurable?.accessibleSkillIds as string[]) ?? [];
   /* `preferModelInvocable` keeps name-collision resolution aligned with
      the catalog: a newer `disable-model-invocation: true` duplicate
      can't shadow the cataloged invocable doc. Model-only

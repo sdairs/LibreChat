@@ -18,7 +18,7 @@ export function stripNulls<T extends object>(obj: T): T {
 
 /**
  * Coerces a caller-supplied timestamp into a `Date`, preserving the explicit value (conventions §2
- * "dates stay `Date` objects" / §9 "explicit values in the payload win"). Mongoose implicitly cast
+ * "dates stay `Date` objects" / §9 "explicit values in the payload win"). The driver implicitly cast
  * ISO strings and epoch numbers on write; the drizzle port must reproduce that at the DAL boundary
  * or the `timestamp` driver mapping throws (`value.toISOString is not a function`) on a string and
  * silently drops it otherwise. Returns `undefined` for absent or unparseable values so the caller

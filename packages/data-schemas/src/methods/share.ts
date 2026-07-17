@@ -23,7 +23,7 @@ class ShareServiceError extends Error {
   }
 }
 
-/** Active-link predicate: no expiry, or the expiry is still in the future (Mongo `activeExpirationFilter`). */
+/** Active-link predicate: no expiry, or the expiry is still in the future. */
 const activeExpiration = (): SQL =>
   sql`(${sharedLinks.expiredAt} IS NULL OR ${sharedLinks.expiredAt} > now())`;
 
@@ -34,7 +34,7 @@ const SHARE_SORT_COLUMNS: Record<string, AnyPgColumn> = {
 };
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape and
+ * Boundary cast: a PG row is mapped to the lean-doc shape and
  * presented as the frozen client-contract type (plain object with string ids at runtime).
  */
 function toLean<T>(doc: object): T {

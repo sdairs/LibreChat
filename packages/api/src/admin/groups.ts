@@ -1,15 +1,15 @@
-import type { Types } from 'mongoose';
 import { PrincipalType } from 'librechat-data-provider';
 import { logger, isUuidString } from '@librechat/data-schemas';
 import type {
   IGroup,
   IUser,
   IConfig,
+  QueryFilter,
   CreateGroupRequest,
   UpdateGroupRequest,
   GroupFilterOptions,
+  DeleteResultSummary,
 } from '@librechat/data-schemas';
-import type { FilterQuery, ClientSession, DeleteResult } from 'mongoose';
 import type { Response } from 'express';
 import type { ValidationError } from '~/types/error';
 import type { ServerRequest } from '~/types/http';
@@ -37,51 +37,45 @@ interface GroupMemberParams extends GroupIdParams {
 export interface AdminGroupsDeps {
   listGroups: (
     filter?: GroupListFilter & { limit?: number; offset?: number },
-    session?: ClientSession,
+    session?: unknown,
   ) => Promise<IGroup[]>;
-  countGroups: (filter?: GroupListFilter, session?: ClientSession) => Promise<number>;
+  countGroups: (filter?: GroupListFilter, session?: unknown) => Promise<number>;
   findGroupById: (
-    groupId: string | Types.ObjectId,
+    groupId: string,
     projection?: Record<string, 0 | 1>,
-    session?: ClientSession,
+    session?: unknown,
   ) => Promise<IGroup | null>;
-  createGroup: (groupData: Partial<IGroup>, session?: ClientSession) => Promise<IGroup>;
+  createGroup: (groupData: Partial<IGroup>, session?: unknown) => Promise<IGroup>;
   updateGroupById: (
-    groupId: string | Types.ObjectId,
+    groupId: string,
     data: Partial<Pick<IGroup, 'name' | 'description' | 'email' | 'avatar'>>,
-    session?: ClientSession,
+    session?: unknown,
   ) => Promise<IGroup | null>;
-  deleteGroup: (
-    groupId: string | Types.ObjectId,
-    session?: ClientSession,
-  ) => Promise<IGroup | null>;
+  deleteGroup: (groupId: string, session?: unknown) => Promise<IGroup | null>;
   addUserToGroup: (
-    userId: string | Types.ObjectId,
-    groupId: string | Types.ObjectId,
-    session?: ClientSession,
+    userId: string,
+    groupId: string,
+    session?: unknown,
   ) => Promise<{ user: IUser; group: IGroup | null }>;
   removeUserFromGroup: (
-    userId: string | Types.ObjectId,
-    groupId: string | Types.ObjectId,
-    session?: ClientSession,
+    userId: string,
+    groupId: string,
+    session?: unknown,
   ) => Promise<{ user: IUser; group: IGroup | null }>;
   removeMemberById: (
-    groupId: string | Types.ObjectId,
+    groupId: string,
     memberId: string,
-    session?: ClientSession,
+    session?: unknown,
   ) => Promise<IGroup | null>;
   findUsers: (
-    searchCriteria: FilterQuery<IUser>,
+    searchCriteria: QueryFilter<IUser>,
     fieldsToSelect?: string | string[] | null,
   ) => Promise<IUser[]>;
-  deleteConfig: (
-    principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
-  ) => Promise<IConfig | null>;
+  deleteConfig: (principalType: PrincipalType, principalId: string) => Promise<IConfig | null>;
   deleteAclEntries: (filter: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
-  }) => Promise<DeleteResult>;
+    principalId: string;
+  }) => Promise<DeleteResultSummary>;
 }
 
 export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
@@ -352,7 +346,7 @@ export function createAdminGroupsHandlers(deps: AdminGroupsDeps): {
       const memberIds = allMemberIds.slice(offset, offset + limit);
 
       const validObjectIds = memberIds.filter(isUuidString);
-      const conditions: FilterQuery<IUser>[] = [{ idOnTheSource: { $in: memberIds } }];
+      const conditions: QueryFilter<IUser>[] = [{ idOnTheSource: { $in: memberIds } }];
       if (validObjectIds.length > 0) {
         conditions.push({ _id: { $in: validObjectIds } });
       }

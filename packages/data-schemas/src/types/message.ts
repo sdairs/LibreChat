@@ -1,8 +1,7 @@
 import type { TFeedbackRating, TFeedbackTag } from 'librechat-data-provider';
-import type { Document } from 'mongoose';
 
-// @ts-ignore
-export interface IMessage extends Document {
+export interface IMessage {
+  _id: string;
   messageId: string;
   conversationId: string;
   user: string;

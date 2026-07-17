@@ -1,7 +1,5 @@
-import type { Document, Types } from 'mongoose';
-
 export interface IChatProject {
-  _id?: Types.ObjectId;
+  _id?: string;
   name: string;
   description?: string;
   user: string;
@@ -13,4 +11,6 @@ export interface IChatProject {
   tenantId?: string;
 }
 
-export interface IChatProjectDocument extends Omit<IChatProject, '_id'>, Document {}
+export interface IChatProjectDocument extends Omit<IChatProject, '_id'> {
+  _id: string;
+}

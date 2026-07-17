@@ -62,9 +62,8 @@ function isDateSortField(field: string): boolean {
 }
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape and
- * presented as the frozen `IMessage` contract (a mongoose `Document` subtype at the type level;
- * a plain object with string ids at runtime, which is what the frozen surface consumers read).
+ * Boundary cast: a PG row is mapped to the lean-doc shape and
+ * presented as the frozen `IMessage` contract (a plain object with string ids at runtime, which is what the frozen surface consumers read).
  */
 function toLean<T>(doc: object): T {
   return doc as T;
@@ -621,7 +620,7 @@ export function createMessageMethods(): MessageMethods {
 
   /**
    * Updates the text (and derived search text) of a message, then dual-writes the new body to
-   * search. Closes the P2 gap where the mongoose-era `post('updateOne')` hook synced but the ported
+   * search. Closes the P2 gap where the pre-PG `post('updateOne')` hook synced but the ported
    * bare UPDATE did not.
    */
   async function updateMessageText(

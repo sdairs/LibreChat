@@ -17,8 +17,6 @@ jest.mock('~/mcp/registry/db/ServerConfigsDB', () => ({
 
 const FIXED_TIME = 1699564800000;
 
-const mockMongoose = {} as typeof import('mongoose');
-
 const sseConfig: t.MCPOptions = {
   type: 'sse',
   url: 'https://mcp.example.com/sse',
@@ -59,7 +57,7 @@ describe('MCPServersRegistry — ensureConfigServers', () => {
 
   beforeEach(async () => {
     (MCPServersRegistry as unknown as { instance: undefined }).instance = undefined;
-    MCPServersRegistry.createInstance(mockMongoose);
+    MCPServersRegistry.createInstance();
     registry = MCPServersRegistry.getInstance();
 
     inspectSpy = jest

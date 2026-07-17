@@ -1184,8 +1184,8 @@ describe('Conversation Operations', () => {
   });
 
   /**
-   * Regression for the P2 import bug: imported conversations carry ISO-string timestamps. Mongoose
-   * cast them; the ported DAL must coerce string/epoch dates to `Date` at the boundary rather than
+   * Regression for the P2 import bug: imported conversations carry ISO-string timestamps. The old
+   * ORM cast them; the ported DAL must coerce string/epoch dates to `Date` at the boundary rather than
    * throw on the `timestamp` binding or silently drop them (the pre-fix `instanceof Date` guard).
    */
   describe('bulkSaveConvos timestamp coercion', () => {

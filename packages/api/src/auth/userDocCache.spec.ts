@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import { logger } from '@librechat/data-schemas';
 import {
   AUTH_USER_DOC_CACHE_TTL_MS,
@@ -97,7 +97,7 @@ describe('auth user document cache helpers', () => {
   it('sanitizes sensitive fields and remembers cache keys by user id', async () => {
     const store = makeStore();
     const cacheKey = 'auth-user-doc:v1:key';
-    const userId = new Types.ObjectId();
+    const userId = uuidv7();
 
     await setCachedAuthUserDoc(store, cacheKey, {
       _id: userId,
@@ -142,7 +142,7 @@ describe('auth user document cache helpers', () => {
 
   it('deduplicates reverse-index keys and caps the remembered set', async () => {
     const store = makeStore();
-    const objectId = new Types.ObjectId();
+    const objectId = uuidv7();
     const userId = objectId.toString();
     const indexKey = buildAuthUserDocReverseIndexKey(userId);
     store.values.set(

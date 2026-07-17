@@ -3,7 +3,6 @@ import type {
   IBalanceUpdate,
   BalanceConfig,
   AppConfig,
-  ObjectId,
   IBalance,
   IUser,
 } from '@librechat/data-schemas';
@@ -123,7 +122,7 @@ export function createSetBalanceConfig({
   return async (req: ServerRequest, res: ServerResponse, next: NextFunction): Promise<void> => {
     try {
       const balanceLocals = res.locals as BalanceLocals;
-      const user = req.user as IUser & { _id: string | ObjectId };
+      const user = req.user as IUser;
       const appConfig = await getAppConfig({
         role: user?.role,
         userId: user?.id,
@@ -141,7 +140,7 @@ export function createSetBalanceConfig({
       if (!user || !user._id) {
         return next();
       }
-      const userId = typeof user._id === 'string' ? user._id : user._id.toString();
+      const userId = user._id.toString();
       await runBalanceUpdate(userId, async () => {
         const userBalanceRecord = await findBalanceByUser(userId);
         const updateFields = buildUpdateFields(balanceConfig, userBalanceRecord, userId);

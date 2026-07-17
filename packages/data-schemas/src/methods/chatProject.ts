@@ -77,8 +77,8 @@ const isUuidString = (value: string): boolean => UUID_RE.test(value);
 const VALID_SORT_FIELDS = new Set<ChatProjectSortBy>(['name', 'createdAt', 'lastConversationAt']);
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a mapped PG row (plain object with string ids) is
- * presented as the frozen client-contract type (a mongoose `Document` subtype at the type level).
+ * Boundary cast: a mapped PG row (plain object with string ids) is
+ * presented as the frozen client-contract type.
  */
 function toLean<T>(doc: object): T {
   return doc as T;

@@ -11,7 +11,6 @@ import {
 
 import type { SQL } from 'drizzle-orm';
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
-import type { Types } from 'mongoose';
 import type { CodeEnvRef } from 'librechat-data-provider';
 import type { ISkill, ISkillFile, ISkillSummary } from '~/types/skill';
 
@@ -200,7 +199,7 @@ export function validateSkillDisplayTitle(displayTitle: unknown): ValidationIssu
  * Validate the top-level `alwaysApply` column input. Mirrors the boolean
  * check on `frontmatter['always-apply']` so a loosely-typed API caller
  * sending `{"alwaysApply": "false"}` (string) gets a clean 400 at the
- * validation boundary instead of relying on Mongoose casting quirks to
+ * validation boundary instead of relying on driver casting quirks to
  * coerce the value.
  *
  * `undefined` is the only pass-through value (meaning "don't touch this
@@ -459,9 +458,9 @@ export interface SkillDeps {
   removeAllPermissions: (params: { resourceType: string; resourceId: unknown }) => Promise<void>;
   /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
   getSoleOwnedResourceIds: (
-    userObjectId: Types.ObjectId,
+    userObjectId: string,
     resourceTypes: string | string[],
-  ) => Promise<Types.ObjectId[]>;
+  ) => Promise<string[]>;
 }
 
 export type CreateSkillInput = {
@@ -471,7 +470,7 @@ export type CreateSkillInput = {
   body?: string;
   frontmatter?: Record<string, unknown>;
   category?: string;
-  author: Types.ObjectId;
+  author: string;
   authorName: string;
   source?: 'inline' | 'github' | 'notion';
   sourceMetadata?: Record<string, unknown>;
@@ -498,7 +497,7 @@ export type UpdateSkillInput = {
 
 export type GetAuthorSkillByNameParams = {
   name: string;
-  author: Types.ObjectId | string;
+  author: string;
   tenantId?: string | null;
 };
 
@@ -610,7 +609,7 @@ function getAlwaysApplyFrontmatterValue(
 }
 
 export type UpsertSkillFileInput = {
-  skillId: Types.ObjectId | string;
+  skillId: string;
   relativePath: string;
   file_id: string;
   filename: string;
@@ -622,12 +621,12 @@ export type UpsertSkillFileInput = {
   mimeType: string;
   bytes: number;
   isExecutable?: boolean;
-  author: Types.ObjectId;
+  author: string;
   tenantId?: string;
 };
 
 export type ListSkillsByAccessParams = {
-  accessibleIds: Types.ObjectId[];
+  accessibleIds: string[];
   category?: string;
   search?: string;
   limit: number;
@@ -640,13 +639,13 @@ export type ListSkillsByAccessResult = {
    * query projection layer to keep list payloads small. Callers that need the
    * full document must fetch the detail via `getSkillById`.
    */
-  skills: Array<ISkillSummary & { _id: Types.ObjectId }>;
+  skills: Array<ISkillSummary & { _id: string }>;
   has_more: boolean;
   after: string | null;
 };
 
 export type ListAlwaysApplySkillsParams = {
-  accessibleIds: Types.ObjectId[];
+  accessibleIds: string[];
   /** Max rows to return per page. The caller paginates to fill an active-state budget. */
   limit: number;
   /** Opaque cursor from a prior page. `null` / absent = first page. */
@@ -660,10 +659,10 @@ export type ListAlwaysApplySkillsResult = {
    * so round-tripping through `getSkillById` per skill would double DB ops.
    */
   skills: Array<{
-    _id: Types.ObjectId;
+    _id: string;
     name: string;
     body: string;
-    author: Types.ObjectId;
+    author: string;
     allowedTools?: string[];
   }>;
   /** `true` when another page exists beyond this one. */
@@ -675,14 +674,14 @@ export type ListAlwaysApplySkillsResult = {
 export type UpdateSkillResult =
   | {
       status: 'updated';
-      skill: ISkill & { _id: Types.ObjectId };
+      skill: ISkill & { _id: string };
       warnings: ValidationIssue[];
     }
-  | { status: 'conflict'; current: ISkill & { _id: Types.ObjectId } }
+  | { status: 'conflict'; current: ISkill & { _id: string } }
   | { status: 'not_found' };
 
 export type CreateSkillResult = {
-  skill: ISkill & { _id: Types.ObjectId };
+  skill: ISkill & { _id: string };
   warnings: ValidationIssue[];
 };
 
@@ -877,10 +876,10 @@ export function validateAlwaysApplyInBody(body: string | undefined): ValidationI
 
 export function createSkillMethods(deps: SkillDeps): {
   createSkill: (data: CreateSkillInput) => Promise<CreateSkillResult>;
-  getSkillById: (id: string | Types.ObjectId) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
+  getSkillById: (id: string) => Promise<(ISkill & { _id: string }) | null>;
   getSkillByName: (
     name: string,
-    accessibleIds: Types.ObjectId[],
+    accessibleIds: string[],
     options?: {
       /**
        * Manual paths (`$` popover, always-apply once Phase 5 lands) set
@@ -904,10 +903,10 @@ export function createSkillMethods(deps: SkillDeps): {
        */
       preferModelInvocable?: boolean;
     },
-  ) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
+  ) => Promise<(ISkill & { _id: string }) | null>;
   getAuthorSkillByName: (
     params: GetAuthorSkillByNameParams,
-  ) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
+  ) => Promise<(ISkill & { _id: string }) | null>;
   listSkillsByAccess: (params: ListSkillsByAccessParams) => Promise<ListSkillsByAccessResult>;
   listAlwaysApplySkills: (
     params: ListAlwaysApplySkillsParams,
@@ -918,43 +917,38 @@ export function createSkillMethods(deps: SkillDeps): {
     update: UpdateSkillInput;
   }) => Promise<UpdateSkillResult>;
   deleteSkill: (id: string) => Promise<{ deleted: boolean }>;
-  deleteUserSkills: (userId: Types.ObjectId | string) => Promise<number>;
+  deleteUserSkills: (userId: string) => Promise<number>;
   findSkillBySourceIdentity: (params: {
     source: 'github' | 'notion';
     upstreamId: string;
     tenantId?: string;
-  }) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
+  }) => Promise<(ISkill & { _id: string }) | null>;
   listSkillsBySource: (params: {
     source: 'github' | 'notion';
     sourceId: string;
-  }) => Promise<Array<ISkill & { _id: Types.ObjectId }>>;
-  listSkillFiles: (
-    skillId: Types.ObjectId | string,
-  ) => Promise<Array<ISkillFile & { _id: Types.ObjectId }>>;
-  upsertSkillFile: (row: UpsertSkillFileInput) => Promise<ISkillFile & { _id: Types.ObjectId }>;
-  deleteSkillFile: (
-    skillId: Types.ObjectId | string,
-    relativePath: string,
-  ) => Promise<{ deleted: boolean }>;
+  }) => Promise<Array<ISkill & { _id: string }>>;
+  listSkillFiles: (skillId: string) => Promise<Array<ISkillFile & { _id: string }>>;
+  upsertSkillFile: (row: UpsertSkillFileInput) => Promise<ISkillFile & { _id: string }>;
+  deleteSkillFile: (skillId: string, relativePath: string) => Promise<{ deleted: boolean }>;
   getSkillFileByPath: (
-    skillId: Types.ObjectId | string,
+    skillId: string,
     relativePath: string,
-  ) => Promise<(ISkillFile & { _id: Types.ObjectId }) | null>;
+  ) => Promise<(ISkillFile & { _id: string }) | null>;
   updateSkillFileContent: (
-    skillId: Types.ObjectId | string,
+    skillId: string,
     relativePath: string,
     update: { content?: string; isBinary?: boolean },
   ) => Promise<void>;
   updateSkillFileCodeEnvIds: (
     updates: Array<{
-      skillId: Types.ObjectId | string;
+      skillId: string;
       relativePath: string;
       codeEnvRef: CodeEnvRef;
     }>,
   ) => Promise<{ matchedCount: number; modifiedCount: number }>;
   /**
    * Narrows candidate skill ids to those backed by an existing Skill row (existence-only, no ACL).
-   * Exposed on the method set so `api/` sites that previously read `mongoose.models.Skill` directly
+   * Exposed on the method set so `api/` sites that previously read the Skill model directly
    * (SkillStatesController orphan pruning) reach the PG DAL instead.
    */
   filterExistingSkillIds: (skillIds: string[]) => Promise<string[]>;
@@ -963,7 +957,7 @@ export function createSkillMethods(deps: SkillDeps): {
   type SkillFileRow = typeof skillFiles.$inferSelect;
 
   /**
-   * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape here and
+   * Boundary cast: a PG row is mapped to the lean-doc shape here and
    * presented as the P0 client-contract type (a plain object with string ids at runtime).
    */
   function toLean<T>(value: object): T {
@@ -971,8 +965,8 @@ export function createSkillMethods(deps: SkillDeps): {
   }
 
   /** Maps a `skills` row to the lean `ISkill` read contract (`id`→`_id` uuid string, `null`s dropped). */
-  function toSkillDoc(row: SkillRow): ISkill & { _id: Types.ObjectId } {
-    return toLean<ISkill & { _id: Types.ObjectId }>(
+  function toSkillDoc(row: SkillRow): ISkill & { _id: string } {
+    return toLean<ISkill & { _id: string }>(
       stripNulls({
         _id: row.id,
         name: row.name,
@@ -1006,8 +1000,8 @@ export function createSkillMethods(deps: SkillDeps): {
   function toSkillFileDoc(
     row: SkillFileRow,
     options: { includeContent: boolean },
-  ): ISkillFile & { _id: Types.ObjectId } {
-    return toLean<ISkillFile & { _id: Types.ObjectId }>(
+  ): ISkillFile & { _id: string } {
+    return toLean<ISkillFile & { _id: string }>(
       stripNulls({
         _id: row.id,
         skillId: row.skillId,
@@ -1204,9 +1198,7 @@ export function createSkillMethods(deps: SkillDeps): {
     return { skill: toSkillDoc(row), warnings };
   }
 
-  async function getSkillById(
-    id: string | Types.ObjectId,
-  ): Promise<(ISkill & { _id: Types.ObjectId }) | null> {
+  async function getSkillById(id: string): Promise<(ISkill & { _id: string }) | null> {
     const idStr = typeof id === 'string' ? id : String(id);
     if (!isUuidString(idStr)) {
       return null;
@@ -1217,7 +1209,7 @@ export function createSkillMethods(deps: SkillDeps): {
 
   async function getSkillByName(
     name: string,
-    accessibleIds: Types.ObjectId[],
+    accessibleIds: string[],
     options?: {
       /**
        * Manual paths (`$` popover, always-apply once Phase 5 lands) set
@@ -1241,7 +1233,7 @@ export function createSkillMethods(deps: SkillDeps): {
        */
       preferModelInvocable?: boolean;
     },
-  ): Promise<(ISkill & { _id: Types.ObjectId }) | null> {
+  ): Promise<(ISkill & { _id: string }) | null> {
     const ids = accessibleIds.map((id) => String(id));
     const preferUserInvocable = options?.preferUserInvocable === true;
     const preferModelInvocable = options?.preferModelInvocable === true;
@@ -1283,7 +1275,7 @@ export function createSkillMethods(deps: SkillDeps): {
 
   async function getAuthorSkillByName(
     params: GetAuthorSkillByNameParams,
-  ): Promise<(ISkill & { _id: Types.ObjectId }) | null> {
+  ): Promise<(ISkill & { _id: string }) | null> {
     const [row] = await getDb()
       .select()
       .from(skills)
@@ -1346,7 +1338,7 @@ export function createSkillMethods(deps: SkillDeps): {
 
     const summaries = sliced.map((row) => {
       const { id, ...rest } = row;
-      return toLean<ISkillSummary & { _id: Types.ObjectId }>(stripNulls({ ...rest, _id: id }));
+      return toLean<ISkillSummary & { _id: string }>(stripNulls({ ...rest, _id: id }));
     });
     return { skills: summaries, has_more, after };
   }
@@ -1630,11 +1622,8 @@ export function createSkillMethods(deps: SkillDeps): {
     return { deleted: true };
   }
 
-  async function deleteUserSkills(userId: Types.ObjectId | string): Promise<number> {
-    const soleOwned = await deps.getSoleOwnedResourceIds(
-      userId as Types.ObjectId,
-      ResourceType.SKILL,
-    );
+  async function deleteUserSkills(userId: string): Promise<number> {
+    const soleOwned = await deps.getSoleOwnedResourceIds(userId as string, ResourceType.SKILL);
     if (soleOwned.length === 0) {
       return 0;
     }
@@ -1661,7 +1650,7 @@ export function createSkillMethods(deps: SkillDeps): {
     source: 'github' | 'notion';
     upstreamId: string;
     tenantId?: string;
-  }): Promise<(ISkill & { _id: Types.ObjectId }) | null> {
+  }): Promise<(ISkill & { _id: string }) | null> {
     const [row] = await getDb()
       .select()
       .from(skills)
@@ -1679,7 +1668,7 @@ export function createSkillMethods(deps: SkillDeps): {
   async function listSkillsBySource(params: {
     source: 'github' | 'notion';
     sourceId: string;
-  }): Promise<Array<ISkill & { _id: Types.ObjectId }>> {
+  }): Promise<Array<ISkill & { _id: string }>> {
     const rows = await getDb()
       .select()
       .from(skills)
@@ -1697,10 +1686,7 @@ export function createSkillMethods(deps: SkillDeps): {
    * `+1` on insert, `-1` on delete, `0` on in-place replace). `updated_at` bumps via `$onUpdate`
    * (parity with the Mongo `timestamps: true` behavior on the file-count write).
    */
-  async function bumpSkillVersionAndAdjustFileCount(
-    skillId: Types.ObjectId | string,
-    delta: number,
-  ): Promise<void> {
+  async function bumpSkillVersionAndAdjustFileCount(skillId: string, delta: number): Promise<void> {
     const setValues: PgUpdateSetSource<typeof skills> = {
       version: sql`${skills.version} + 1`,
     };
@@ -1713,9 +1699,7 @@ export function createSkillMethods(deps: SkillDeps): {
       .where(eq(skills.id, String(skillId)));
   }
 
-  async function listSkillFiles(
-    skillId: Types.ObjectId | string,
-  ): Promise<Array<ISkillFile & { _id: Types.ObjectId }>> {
+  async function listSkillFiles(skillId: string): Promise<Array<ISkillFile & { _id: string }>> {
     const rows = await getDb()
       .select()
       .from(skillFiles)
@@ -1724,9 +1708,7 @@ export function createSkillMethods(deps: SkillDeps): {
     return rows.map((row) => toSkillFileDoc(row, { includeContent: false }));
   }
 
-  async function upsertSkillFile(
-    row: UpsertSkillFileInput,
-  ): Promise<ISkillFile & { _id: Types.ObjectId }> {
+  async function upsertSkillFile(row: UpsertSkillFileInput): Promise<ISkillFile & { _id: string }> {
     const issues = validateRelativePath(row.relativePath);
     if (issues.length > 0) {
       const error = new Error('Skill file validation failed');
@@ -1796,7 +1778,7 @@ export function createSkillMethods(deps: SkillDeps): {
   }
 
   async function deleteSkillFile(
-    skillId: Types.ObjectId | string,
+    skillId: string,
     relativePath: string,
   ): Promise<{ deleted: boolean }> {
     const deleted = await getDb()
@@ -1813,9 +1795,9 @@ export function createSkillMethods(deps: SkillDeps): {
   }
 
   async function getSkillFileByPath(
-    skillId: Types.ObjectId | string,
+    skillId: string,
     relativePath: string,
-  ): Promise<(ISkillFile & { _id: Types.ObjectId }) | null> {
+  ): Promise<(ISkillFile & { _id: string }) | null> {
     const [row] = await getDb()
       .select()
       .from(skillFiles)
@@ -1827,7 +1809,7 @@ export function createSkillMethods(deps: SkillDeps): {
   }
 
   async function updateSkillFileContent(
-    skillId: Types.ObjectId | string,
+    skillId: string,
     relativePath: string,
     update: { content?: string; isBinary?: boolean },
   ): Promise<void> {
@@ -1857,7 +1839,7 @@ export function createSkillMethods(deps: SkillDeps): {
    */
   async function updateSkillFileCodeEnvIds(
     updates: Array<{
-      skillId: Types.ObjectId | string;
+      skillId: string;
       relativePath: string;
       codeEnvRef: CodeEnvRef;
     }>,

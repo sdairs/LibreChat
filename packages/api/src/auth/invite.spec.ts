@@ -27,9 +27,8 @@ function makeDeps(): {
       return data;
     },
     findToken: async ({ token, email }) =>
-      store.find(
-        (row) => row.token === token && row.email.toLowerCase() === email.toLowerCase(),
-      ) ?? null,
+      store.find((row) => row.token === token && row.email.toLowerCase() === email.toLowerCase()) ??
+      null,
   };
   return { deps, created };
 }

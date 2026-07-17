@@ -2,7 +2,6 @@ import { and, asc, count, eq, inArray, or, sql } from 'drizzle-orm';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 
 import type { SQL } from 'drizzle-orm';
-import type { Types } from 'mongoose';
 import type { SystemCapability } from '~/types/admin';
 import type { ISystemGrant } from '~/types';
 import type { DbClient } from '~/db';
@@ -54,7 +53,7 @@ function getParentCapabilities(capability: string): string[] {
 type SystemGrantRow = typeof systemGrants.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape here and
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
  * presented as the P0 client-contract type (a plain object with string ids at runtime).
  */
 function toLean<T>(doc: object): T {
@@ -101,11 +100,11 @@ function tenantScope(tenantId?: string): SQL {
 
 /** Builds the `$or` principal predicate, filtering out PUBLIC and null-id principals. */
 function principalsCondition(
-  principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>,
+  principals: Array<{ principalType: PrincipalType; principalId?: string }>,
 ): SQL | undefined {
   const conds = principals
     .filter(
-      (p): p is typeof p & { principalId: string | Types.ObjectId } =>
+      (p): p is typeof p & { principalId: string } =>
         p.principalType !== PrincipalType.PUBLIC && p.principalId != null,
     )
     .map(
@@ -141,10 +140,10 @@ export function createSystemGrantMethods(): {
       grantedBy,
     }: {
       principalType: PrincipalType;
-      principalId: string | Types.ObjectId;
+      principalId: string;
       capability: SystemCapability;
       tenantId?: string;
-      grantedBy?: string | Types.ObjectId;
+      grantedBy?: string;
     },
     db?: DbClient,
   ) => Promise<{ grant: ISystemGrant | null; created: boolean }>;
@@ -157,7 +156,7 @@ export function createSystemGrantMethods(): {
       tenantId,
     }: {
       principalType: PrincipalType;
-      principalId: string | Types.ObjectId;
+      principalId: string;
       capability: SystemCapability;
       tenantId?: string;
     },
@@ -168,7 +167,7 @@ export function createSystemGrantMethods(): {
     capability,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId?: string }>;
     capability: SystemCapability;
     tenantId?: string;
   }) => Promise<boolean>;
@@ -177,7 +176,7 @@ export function createSystemGrantMethods(): {
     capabilities,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId?: string }>;
     capabilities: SystemCapability[];
     tenantId?: string;
   }) => Promise<Set<SystemCapability>>;
@@ -197,19 +196,19 @@ export function createSystemGrantMethods(): {
     tenantId,
   }: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
+    principalId: string;
     tenantId?: string;
   }) => Promise<ISystemGrant[]>;
   getCapabilitiesForPrincipals: ({
     principals,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId: string }>;
     tenantId?: string;
   }) => Promise<ISystemGrant[]>;
   deleteGrantsForPrincipal: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     options?: { tenantId?: string; db?: DbClient },
   ) => Promise<ISystemGrant[]>;
 } {
@@ -223,7 +222,7 @@ export function createSystemGrantMethods(): {
     capability,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId?: string }>;
     capability: SystemCapability;
     tenantId?: string;
   }): Promise<boolean> {
@@ -253,7 +252,7 @@ export function createSystemGrantMethods(): {
     capabilities,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId?: string }>;
     capabilities: SystemCapability[];
     tenantId?: string;
   }): Promise<Set<SystemCapability>> {
@@ -312,10 +311,10 @@ export function createSystemGrantMethods(): {
       grantedBy,
     }: {
       principalType: PrincipalType;
-      principalId: string | Types.ObjectId;
+      principalId: string;
       capability: SystemCapability;
       tenantId?: string;
-      grantedBy?: string | Types.ObjectId;
+      grantedBy?: string;
     },
     db: DbClient = getDb(),
   ): Promise<{ grant: ISystemGrant | null; created: boolean }> {
@@ -373,7 +372,7 @@ export function createSystemGrantMethods(): {
       tenantId,
     }: {
       principalType: PrincipalType;
-      principalId: string | Types.ObjectId;
+      principalId: string;
       capability: SystemCapability;
       tenantId?: string;
     },
@@ -401,7 +400,7 @@ export function createSystemGrantMethods(): {
     tenantId,
   }: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
+    principalId: string;
     tenantId?: string;
   }): Promise<ISystemGrant[]> {
     const rows = await getDb()
@@ -459,7 +458,7 @@ export function createSystemGrantMethods(): {
     principals,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId: string }>;
     tenantId?: string;
   }): Promise<ISystemGrant[]> {
     if (!principals.length) {
@@ -522,7 +521,7 @@ export function createSystemGrantMethods(): {
    */
   async function deleteGrantsForPrincipal(
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
+    principalId: string,
     options?: { tenantId?: string; db?: DbClient },
   ): Promise<ISystemGrant[]> {
     const db = options?.db ?? getDb();

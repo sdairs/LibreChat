@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { v7 as uuidv7 } from 'uuid';
 import { setDbForTests, createMethods, RoleBits } from '@librechat/data-schemas';
 import { ResourceType, AccessRoleIds, PrincipalType } from 'librechat-data-provider';
@@ -39,7 +38,7 @@ beforeAll(async () => {
   dbMethods = createMethods();
 
   // Create service instance
-  service = new AccessControlService(mongoose);
+  service = new AccessControlService();
 
   // Mock getUserPrincipals in the service's dbMethods
   const originalMethods = service['_dbMethods'];

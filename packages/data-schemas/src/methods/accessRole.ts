@@ -1,8 +1,7 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { AccessRoleIds, ResourceType, PermissionBits } from 'librechat-data-provider';
 
-import type { Types, DeleteResult } from 'mongoose';
-import type { IAccessRole } from '~/types';
+import type { IAccessRole, DeleteResultSummary } from '~/types';
 
 import { getDb, getInsertTenantId, stripNulls } from '~/db';
 import { accessRoles } from '~/db/schema';
@@ -10,7 +9,7 @@ import { RoleBits } from '~/common';
 
 type AccessRoleRow = typeof accessRoles.$inferSelect;
 
-/** Boundary cast mirroring mongoose `.lean<T>()`: a PG row presented as the client-contract type. */
+/** Boundary cast: a PG row presented as the client-contract type. */
 function toLean<T>(doc: object): T {
   return doc as T;
 }
@@ -70,14 +69,14 @@ function toInsertValues(data: Partial<IAccessRole>): typeof accessRoles.$inferIn
 export function createAccessRoleMethods(): {
   createRole: (roleData: Partial<IAccessRole>) => Promise<IAccessRole>;
   updateRole: (
-    accessRoleId: string | Types.ObjectId,
+    accessRoleId: string,
     updateData: Partial<IAccessRole>,
   ) => Promise<IAccessRole | null>;
-  deleteRole: (accessRoleId: string | Types.ObjectId) => Promise<DeleteResult>;
+  deleteRole: (accessRoleId: string) => Promise<DeleteResultSummary>;
   getAllRoles: () => Promise<IAccessRole[]>;
-  findRoleById: (roleId: string | Types.ObjectId) => Promise<IAccessRole | null>;
+  findRoleById: (roleId: string) => Promise<IAccessRole | null>;
   seedDefaultRoles: () => Promise<Record<string, IAccessRole>>;
-  findRoleByIdentifier: (accessRoleId: string | Types.ObjectId) => Promise<IAccessRole | null>;
+  findRoleByIdentifier: (accessRoleId: string) => Promise<IAccessRole | null>;
   getRoleForPermissions: (
     resourceType: string,
     permBits: PermissionBits | RoleBits,
@@ -93,7 +92,7 @@ export function createAccessRoleMethods(): {
    * @param roleId - The role ID
    * @returns The role document or null if not found
    */
-  async function findRoleById(roleId: string | Types.ObjectId): Promise<IAccessRole | null> {
+  async function findRoleById(roleId: string): Promise<IAccessRole | null> {
     const [row] = await getDb()
       .select()
       .from(accessRoles)
@@ -107,9 +106,7 @@ export function createAccessRoleMethods(): {
    * @param accessRoleId - The unique identifier (e.g., "agent_viewer")
    * @returns The role document or null if not found
    */
-  async function findRoleByIdentifier(
-    accessRoleId: string | Types.ObjectId,
-  ): Promise<IAccessRole | null> {
+  async function findRoleByIdentifier(accessRoleId: string): Promise<IAccessRole | null> {
     const [row] = await getDb()
       .select()
       .from(accessRoles)
@@ -166,7 +163,7 @@ export function createAccessRoleMethods(): {
    * @returns The updated role document or null if not found
    */
   async function updateRole(
-    accessRoleId: string | Types.ObjectId,
+    accessRoleId: string,
     updateData: Partial<IAccessRole>,
   ): Promise<IAccessRole | null> {
     const [row] = await getDb()
@@ -182,7 +179,7 @@ export function createAccessRoleMethods(): {
    * @param accessRoleId - The unique identifier of the role to delete
    * @returns The result of the delete operation
    */
-  async function deleteRole(accessRoleId: string | Types.ObjectId): Promise<DeleteResult> {
+  async function deleteRole(accessRoleId: string): Promise<DeleteResultSummary> {
     const result = await getDb()
       .delete(accessRoles)
       .where(eq(accessRoles.accessRoleId, String(accessRoleId)));

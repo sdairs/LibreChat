@@ -139,7 +139,7 @@ export async function countExpressSessions(): Promise<number> {
 }
 
 /**
- * Factory for the `createMethods` wiring. The store is fully PG-backed, so there is no `mongoose`
+ * Factory for the `createMethods` wiring. The store is fully PG-backed, so there is no ORM
  * param; the methods are stateless module functions so the express-session store can also import
  * them directly.
  */

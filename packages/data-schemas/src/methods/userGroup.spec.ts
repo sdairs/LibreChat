@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq, sql } from 'drizzle-orm';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 
@@ -50,7 +49,7 @@ async function seedGroup(data: GroupSeed): Promise<GroupRow> {
   return row;
 }
 
-/** Seeds a user and returns a `{ _id }` handle mirroring the mongoose doc shape the specs used. */
+/** Seeds a user and returns a `{ _id }` handle mirroring the lean doc shape the specs used. */
 async function createTestUser(
   overrides: { name?: string; email?: string; role?: string; idOnTheSource?: string } = {},
 ): Promise<{ _id: string }> {
@@ -515,7 +514,7 @@ describe('userGroup methods', () => {
     const groupPrincipalIds = (
       principals: Array<{
         principalType: PrincipalType;
-        principalId?: string | mongoose.Types.ObjectId;
+        principalId?: string;
       }>,
     ) =>
       principals

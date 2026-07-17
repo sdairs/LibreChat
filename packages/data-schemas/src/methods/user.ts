@@ -3,14 +3,14 @@ import { AUTH_USER_DOC_BY_ID_PREFIX, CacheKeys } from 'librechat-data-provider';
 
 import type { AnyPgColumn, PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
-import type * as mongoose from 'mongoose';
 import type { TUserFavorite } from 'librechat-data-provider';
 import type {
   IUser,
+  CacheStore,
+  QueryFilter,
   BalanceConfig,
   CreateUserRequest,
   UserDeleteResult,
-  CacheStore,
 } from '~/types';
 
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
@@ -41,7 +41,7 @@ type UserRow = typeof users.$inferSelect;
  * the members), so `doc as IUser` needs no `unknown` bridge. `null`s are dropped by `stripNulls`.
  */
 interface UserDoc {
-  _id?: mongoose.Types.ObjectId | string;
+  _id?: string;
   name?: string | null;
   username?: string | null;
   email?: string | null;
@@ -161,7 +161,7 @@ function fieldCondition(field: string, value: unknown): SQL {
 }
 
 /** Builds a `WHERE` predicate from a Mongo-style filter (supports scalar, `$in`, `$or`, `$and`). */
-function buildWhere(criteria: mongoose.FilterQuery<IUser>): SQL | undefined {
+function buildWhere(criteria: QueryFilter<IUser>): SQL | undefined {
   const conds: SQL[] = [];
   const entries = Object.entries(criteria) as Array<[string, unknown]>;
   for (const [key, value] of entries) {
@@ -454,15 +454,15 @@ function toColumnValues(data: Partial<IUser>): Partial<typeof users.$inferInsert
 /** Factory function that returns the Postgres-backed user methods */
 export function createUserMethods(deps: UserMethodDeps = {}): {
   findUser: (
-    searchCriteria: mongoose.FilterQuery<IUser>,
+    searchCriteria: QueryFilter<IUser>,
     fieldsToSelect?: string | string[] | null,
   ) => Promise<IUser | null>;
   findUsers: (
-    searchCriteria: mongoose.FilterQuery<IUser>,
+    searchCriteria: QueryFilter<IUser>,
     fieldsToSelect?: string | string[] | null,
     options?: { limit?: number; offset?: number; sort?: Record<string, 1 | -1> },
   ) => Promise<IUser[]>;
-  countUsers: (filter?: mongoose.FilterQuery<IUser>) => Promise<number>;
+  countUsers: (filter?: QueryFilter<IUser>) => Promise<number>;
   createUser: (
     data: CreateUserRequest,
     balanceConfig?: BalanceConfig,
@@ -479,68 +479,7 @@ export function createUserMethods(deps: UserMethodDeps = {}): {
     searchPattern: string;
     limit?: number;
     fieldsToSelect?: string | string[] | null;
-  }) => Promise<
-    {
-      _id: mongoose.Types.ObjectId;
-      id: string;
-      name?: string;
-      username?: string;
-      email: string;
-      emailVerified: boolean;
-      password?: string;
-      avatar?: string;
-      provider: string;
-      role?: string;
-      googleId?: string;
-      facebookId?: string;
-      openidId?: string;
-      samlId?: string;
-      ldapId?: string;
-      githubId?: string;
-      discordId?: string;
-      appleId?: string;
-      plugins?: string[];
-      openidIssuer?: string;
-      twoFactorEnabled?: boolean;
-      totpSecret?: string;
-      backupCodes?: Array<{
-        codeHash: string;
-        used: boolean;
-        usedAt?: Date | null;
-      }>;
-      pendingTotpSecret?: string;
-      pendingBackupCodes?: Array<{
-        codeHash: string;
-        used: boolean;
-        usedAt?: Date | null;
-      }>;
-      refreshToken?: Array<{
-        refreshToken: string;
-      }>;
-      expiresAt?: Date;
-      termsAccepted?: boolean;
-      personalization?: {
-        memories?: boolean;
-      };
-      favorites?: import('librechat-data-provider').TUserFavorite[];
-      skillStates?: Record<string, boolean>;
-      createdAt?: Date;
-      updatedAt?: Date;
-      idOnTheSource?: string;
-      tenantId?: string;
-      federatedTokens?: import('~/types').OIDCTokens;
-      openidTokens?: import('~/types').OIDCTokens;
-      $locals: Record<string, unknown>;
-      $op: 'save' | 'validate' | 'remove' | null;
-      $where: Record<string, unknown>;
-      baseModelName?: string;
-      collection: mongoose.Collection;
-      db: mongoose.Connection;
-      errors?: mongoose.Error.ValidationError;
-      isNew: boolean;
-      schema: mongoose.Schema;
-    }[]
-  >;
+  }) => Promise<IUser[]>;
   getUserById: (userId: string, fieldsToSelect?: string | string[] | null) => Promise<IUser | null>;
   generateToken: (user: IUser, expiresIn?: number) => Promise<string>;
   deleteUserById: (userId: string) => Promise<UserDeleteResult>;
@@ -557,7 +496,7 @@ export function createUserMethods(deps: UserMethodDeps = {}): {
    * Email fields in searchCriteria are automatically normalized to lowercase for case-insensitive matching.
    */
   async function findUser(
-    searchCriteria: mongoose.FilterQuery<IUser>,
+    searchCriteria: QueryFilter<IUser>,
     fieldsToSelect?: string | string[] | null,
   ): Promise<IUser | null> {
     const parsed = parseProjection(fieldsToSelect);
@@ -571,7 +510,7 @@ export function createUserMethods(deps: UserMethodDeps = {}): {
   }
 
   async function findUsers(
-    searchCriteria: mongoose.FilterQuery<IUser>,
+    searchCriteria: QueryFilter<IUser>,
     fieldsToSelect?: string | string[] | null,
     options?: { limit?: number; offset?: number; sort?: Record<string, 1 | -1> },
   ): Promise<IUser[]> {
@@ -594,7 +533,7 @@ export function createUserMethods(deps: UserMethodDeps = {}): {
   /**
    * Count the number of user documents in the collection based on the provided filter.
    */
-  async function countUsers(filter: mongoose.FilterQuery<IUser> = {}): Promise<number> {
+  async function countUsers(filter: QueryFilter<IUser> = {}): Promise<number> {
     const cond = buildWhere(filter);
     let query = getDb().select({ value: count() }).from(users).$dynamic();
     if (cond) {

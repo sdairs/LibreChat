@@ -38,7 +38,7 @@ export type CapabilityCategory = {
 
 /* ── Admin API response types ───────────────────────────────────────── */
 
-/** Config document as returned by the admin API (no Mongoose internals). */
+/** Config document as returned by the admin API. */
 export type AdminConfig = {
   _id: string;
   principalType: PrincipalType;
@@ -88,8 +88,8 @@ export type AuditCategory = (typeof AUDIT_CATEGORIES)[number];
 /**
  * Single source of truth for the audit-action enum. Actions are namespaced
  * `<category>.<verb>` so the registry stays readable as it grows and every
- * action maps unambiguously to a category. The Mongoose schema enum and the
- * HTTP handler's whitelist both consume this constant so they cannot drift.
+ * action maps unambiguously to a category. The persisted enum and the HTTP
+ * handler's whitelist both consume this constant so they cannot drift.
  */
 export const AUDIT_ACTIONS = ['grant.assigned', 'grant.removed'] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];

@@ -30,7 +30,6 @@ import type {
   ValidationIssue,
 } from '@librechat/data-schemas';
 import type { Response } from 'express';
-import type { Types } from 'mongoose';
 import type { ServerRequest, StrategyFunctions } from '~/types';
 import { resolveSkillFilePathParam } from './path';
 import { isBinaryBuffer } from './binary';
@@ -44,14 +43,14 @@ type DuplicateKeyError = Error & { code?: number | string };
 /**
  * All dependencies required to serve skill HTTP requests. Every dep is resolved
  * from the legacy api layer (`~/models`, `PermissionService`) so the TS handlers
- * stay pure — no direct imports of mongoose, no direct filesystem I/O.
+ * stay pure — no direct database imports, no direct filesystem I/O.
  */
 export interface SkillsHandlersDeps {
   /** Skill CRUD — from `@librechat/data-schemas` `createMethods` output. */
   createSkill: (data: CreateSkillInput) => Promise<CreateSkillResult>;
-  getSkillById: (id: string | Types.ObjectId) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
+  getSkillById: (id: string) => Promise<(ISkill & { _id: string }) | null>;
   listSkillsByAccess: (params: {
-    accessibleIds: Types.ObjectId[];
+    accessibleIds: string[];
     category?: string;
     search?: string;
     limit: number;
@@ -63,13 +62,8 @@ export interface SkillsHandlersDeps {
     update: UpdateSkillInput;
   }) => Promise<UpdateSkillResult>;
   deleteSkill: (id: string) => Promise<{ deleted: boolean }>;
-  listSkillFiles: (
-    skillId: string | Types.ObjectId,
-  ) => Promise<Array<ISkillFile & { _id: Types.ObjectId }>>;
-  deleteSkillFile: (
-    skillId: string | Types.ObjectId,
-    relativePath: string,
-  ) => Promise<{ deleted: boolean }>;
+  listSkillFiles: (skillId: string) => Promise<Array<ISkillFile & { _id: string }>>;
+  deleteSkillFile: (skillId: string, relativePath: string) => Promise<{ deleted: boolean }>;
 
   /** Access-control primitives from PermissionService. */
   findAccessibleResources: (params: {
@@ -77,32 +71,32 @@ export interface SkillsHandlersDeps {
     role?: string | null;
     resourceType: string;
     requiredPermissions: number;
-  }) => Promise<Types.ObjectId[]>;
+  }) => Promise<string[]>;
   findPubliclyAccessibleResources: (params: {
     resourceType: string;
     requiredPermissions: number;
-  }) => Promise<Types.ObjectId[]>;
+  }) => Promise<string[]>;
   hasPublicPermission: (params: {
     resourceType: string;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
     requiredPermissions: number;
   }) => Promise<boolean>;
   grantPermission: (params: {
     principalType: string;
-    principalId: string | Types.ObjectId;
+    principalId: string;
     resourceType: string;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
     accessRoleId: string;
-    grantedBy: string | Types.ObjectId;
+    grantedBy: string;
   }) => Promise<unknown>;
 
   /** Single-file lookup + cache update for the download handler. */
   getSkillFileByPath: (
-    skillId: string | Types.ObjectId,
+    skillId: string,
     relativePath: string,
-  ) => Promise<(ISkillFile & { _id: Types.ObjectId; content?: string; isBinary?: boolean }) | null>;
+  ) => Promise<(ISkillFile & { _id: string; content?: string; isBinary?: boolean }) | null>;
   updateSkillFileContent: (
-    skillId: string | Types.ObjectId,
+    skillId: string,
     relativePath: string,
     update: { content?: string; isBinary?: boolean },
   ) => Promise<void>;
@@ -138,10 +132,7 @@ function serializeSourceMetadata(
 }
 
 /** Converts a skill document to the wire format returned by the API. */
-function serializeSkill(
-  skill: ISkill & { _id: Types.ObjectId },
-  isPublic: boolean | Set<string>,
-): TSkill {
+function serializeSkill(skill: ISkill & { _id: string }, isPublic: boolean | Set<string>): TSkill {
   const pub = typeof isPublic === 'boolean' ? isPublic : isPublic.has(skill._id.toString());
   return {
     _id: skill._id.toString(),
@@ -169,7 +160,7 @@ function serializeSkill(
 }
 
 function serializeSkillSummary(
-  skill: ISkillSummary & { _id: Types.ObjectId },
+  skill: ISkillSummary & { _id: string },
   isPublic: boolean | Set<string>,
 ): TSkillSummary {
   const pub = typeof isPublic === 'boolean' ? isPublic : isPublic.has(skill._id.toString());
@@ -196,7 +187,7 @@ function serializeSkillSummary(
   };
 }
 
-function serializeSkillFile(file: ISkillFile & { _id: Types.ObjectId }): TSkillFile {
+function serializeSkillFile(file: ISkillFile & { _id: string }): TSkillFile {
   return {
     _id: file._id.toString(),
     skillId: file.skillId.toString(),
@@ -299,7 +290,7 @@ export function createSkillsHandlers(deps: SkillsHandlersDeps): {
   } = deps;
 
   /** O(1) public check for a single skill (avoids fetching all public IDs). */
-  async function isSkillPublic(skillId: string | Types.ObjectId): Promise<boolean> {
+  async function isSkillPublic(skillId: string): Promise<boolean> {
     try {
       return await hasPublicPermission({
         resourceType: ResourceType.SKILL,
@@ -380,7 +371,7 @@ export function createSkillsHandlers(deps: SkillsHandlersDeps): {
         return res.status(400).json({ error: 'Skill description is required' });
       }
 
-      const authorId = (user._id ?? user.id) as unknown as Types.ObjectId;
+      const authorId = (user._id ?? user.id) as unknown as string;
       const authorName = user.name ?? user.username ?? 'Unknown';
 
       let createResult: CreateSkillResult;
@@ -453,7 +444,7 @@ export function createSkillsHandlers(deps: SkillsHandlersDeps): {
       // Reuse it to avoid a second DB round-trip.
       const resolved = (
         req as ServerRequest & {
-          resourceAccess?: { resourceInfo?: ISkill & { _id: Types.ObjectId } };
+          resourceAccess?: { resourceInfo?: ISkill & { _id: string } };
         }
       ).resourceAccess?.resourceInfo;
       const skill = resolved ?? (await getSkillById(id));

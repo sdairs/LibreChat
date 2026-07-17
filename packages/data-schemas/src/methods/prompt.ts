@@ -2,7 +2,6 @@ import { and, asc, desc, eq, inArray, ne, or, sql } from 'drizzle-orm';
 import { ResourceType, SystemCategories } from 'librechat-data-provider';
 
 import type { SQL } from 'drizzle-orm';
-import type { Types } from 'mongoose';
 import type { IPrompt, IPromptGroupDocument } from '~/types';
 
 import { getDb, getInsertTenantId, newId, stripNulls, withTransaction } from '~/db';
@@ -16,7 +15,7 @@ type PromptGroupRow = typeof promptGroups.$inferSelect;
 type PromptGroupInsert = typeof promptGroups.$inferInsert;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a mapped PG row (plain object with string ids) is
+ * Boundary cast: a mapped PG row (plain object with string ids) is
  * presented as the frozen client-contract type. `_id` contract fields carry uuid strings.
  */
 function toLean<T>(doc: object): T {
@@ -179,10 +178,7 @@ export interface PromptDeps {
   /** Removes all ACL permissions for a resource. Injected from PermissionService. */
   removeAllPermissions: (params: { resourceType: string; resourceId: unknown }) => Promise<void>;
   /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
-  getSoleOwnedResourceIds: (
-    userId: string,
-    resourceTypes: string | string[],
-  ) => Promise<Types.ObjectId[]>;
+  getSoleOwnedResourceIds: (userId: string, resourceTypes: string | string[]) => Promise<string[]>;
 }
 
 export interface PromptMethods {
@@ -200,7 +196,7 @@ export interface PromptMethods {
     filter: Record<string, unknown>,
   ): Promise<Record<string, unknown>[] | { message: string }>;
   getListPromptGroupsByAccess(params: {
-    accessibleIds?: Array<string | Types.ObjectId>;
+    accessibleIds?: string[];
     otherParams?: Record<string, unknown>;
     limit?: number | null;
     after?: string | null;
@@ -221,7 +217,7 @@ export interface PromptMethods {
   }): Promise<{ prompt: Record<string, unknown> | null; group: Record<string, unknown> }>;
   savePrompt(saveData: {
     prompt: Record<string, unknown>;
-    author: string | Types.ObjectId;
+    author: string;
   }): Promise<{ prompt: IPrompt } | { message: string }>;
   getPrompts(
     filter: Record<string, unknown>,
@@ -239,9 +235,9 @@ export interface PromptMethods {
   getPromptGroup(filter: Record<string, unknown>): Promise<Record<string, unknown> | null>;
   getOwnedPromptGroupIds(author: string): Promise<string[]>;
   deletePrompt(params: {
-    promptId: string | Types.ObjectId;
-    groupId: string | Types.ObjectId;
-  }): Promise<{ prompt: string; promptGroup?: { message: string; id: string | Types.ObjectId } }>;
+    promptId: string;
+    groupId: string;
+  }): Promise<{ prompt: string; promptGroup?: { message: string; id: string } }>;
   deleteUserPrompts(userId: string): Promise<void>;
   updatePromptGroup(
     filter: Record<string, unknown>,
@@ -407,7 +403,7 @@ export function createPromptMethods(deps: PromptDeps): PromptMethods {
     limit = null,
     after = null,
   }: {
-    accessibleIds?: Array<string | Types.ObjectId>;
+    accessibleIds?: string[];
     otherParams?: Record<string, unknown>;
     limit?: number | null;
     after?: string | null;
@@ -589,7 +585,7 @@ export function createPromptMethods(deps: PromptDeps): PromptMethods {
 
   async function savePrompt(saveData: {
     prompt: Record<string, unknown>;
-    author: string | Types.ObjectId;
+    author: string;
   }): Promise<{ prompt: IPrompt } | { message: string }> {
     try {
       const { prompt, author } = saveData;
@@ -787,9 +783,9 @@ export function createPromptMethods(deps: PromptDeps): PromptMethods {
     promptId,
     groupId,
   }: {
-    promptId: string | Types.ObjectId;
-    groupId: string | Types.ObjectId;
-  }): Promise<{ prompt: string; promptGroup?: { message: string; id: string | Types.ObjectId } }> {
+    promptId: string;
+    groupId: string;
+  }): Promise<{ prompt: string; promptGroup?: { message: string; id: string } }> {
     const pid = String(promptId);
     const gid = String(groupId);
 

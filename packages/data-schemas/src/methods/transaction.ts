@@ -1,8 +1,12 @@
 import { and, eq, sql } from 'drizzle-orm';
 
-import type { Types } from 'mongoose';
-import type { DeleteResultSummary, IBalance, IBalanceUpdate, TransactionData } from '~/types';
-import type { ITransaction } from '~/schema/transaction';
+import type {
+  ITransaction,
+  IBalance,
+  IBalanceUpdate,
+  TransactionData,
+  DeleteResultSummary,
+} from '~/types';
 import type { DbClient } from '~/db';
 
 import { getDb, getInsertTenantId, inTransaction, stripNulls } from '~/db';
@@ -23,7 +27,7 @@ export interface TransactionDeleteFilter {
 
 /** Filter for deleting balance rows. */
 export interface BalanceDeleteFilter {
-  user?: string | Types.ObjectId;
+  user?: string;
 }
 
 const cancelRate = 1.15;
@@ -62,7 +66,7 @@ interface InternalTxDoc {
 
 /** Input data for creating a transaction */
 export interface TxData {
-  user: string | Types.ObjectId;
+  user: string;
   conversationId?: string;
   model?: string;
   context?: string;
@@ -92,8 +96,8 @@ type TransactionRow = typeof transactions.$inferSelect;
 type BalanceRow = typeof balances.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape here and
- * presented as the P0 client-contract type (a mongoose `Document` subtype at the type level; a
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
+ * presented as the P0 client-contract type (a
  * plain object with string ids at runtime, which is exactly what the frozen surface consumers read).
  */
 function toLean<T>(doc: object): T {

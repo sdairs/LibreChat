@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import { logger, createMethods, setDbForTests } from '@librechat/data-schemas';
 import { ErrorTypes } from 'librechat-data-provider';
 import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
@@ -7,7 +7,7 @@ import { recordOpenIDUserLookup } from '~/app/metrics';
 import { findOpenIDUser, getOpenIdEmail, getOpenIdIssuer, normalizeOpenIdIssuer } from './openid';
 
 function newId() {
-  return new Types.ObjectId();
+  return uuidv7();
 }
 
 jest.mock('@librechat/data-schemas', () => ({

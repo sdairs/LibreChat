@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { v7 as uuidv7 } from 'uuid';
 import { ResourceType, AccessRoleIds, PrincipalType, Constants } from 'librechat-data-provider';
 import type { ParsedServerConfig } from '~/mcp/types';
@@ -12,7 +11,7 @@ type Testing = typeof import('@librechat/data-schemas/testing');
 type TestDb = Awaited<ReturnType<Testing['createTestDb']>>;
 
 let serverConfigsDB: ServerConfigsDBType;
-let ServerConfigsDB: new (mongoose: typeof import('mongoose')) => ServerConfigsDBType;
+let ServerConfigsDB: new () => ServerConfigsDBType;
 let aclService: AccessControlServiceType;
 let createMethods: CreateMethodsType;
 let RoleBits: RoleBitsType;
@@ -140,8 +139,8 @@ beforeAll(async () => {
   setDbForTests(t.app);
 
   dbMethods = createMethods();
-  serverConfigsDB = new ServerConfigsDB(mongoose);
-  aclService = new aclModule.AccessControlService(mongoose);
+  serverConfigsDB = new ServerConfigsDB();
+  aclService = new aclModule.AccessControlService();
 });
 
 afterAll(async () => {
@@ -159,14 +158,8 @@ beforeEach(async () => {
 
 describe('ServerConfigsDB', () => {
   describe('constructor', () => {
-    it('should throw error when mongoose is not provided', () => {
-      expect(() => new ServerConfigsDB(null as unknown as typeof mongoose)).toThrow(
-        'ServerConfigsDB requires mongoose instance',
-      );
-    });
-
-    it('should create instance when mongoose is provided', () => {
-      const instance = new ServerConfigsDB(mongoose);
+    it('should create an instance', () => {
+      const instance = new ServerConfigsDB();
       expect(instance).toBeInstanceOf(ServerConfigsDB);
     });
   });

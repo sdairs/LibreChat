@@ -25,8 +25,8 @@ export const DEFAULT_REFRESH_TOKEN_EXPIRY: number = 1000 * 60 * 60 * 24 * 7;
 type SessionRow = typeof sessions.$inferSelect;
 
 /**
- * Boundary cast mirroring mongoose `.lean<T>()`: a PG row is mapped to the lean-doc shape here and
- * presented as the P0 client-contract type (a mongoose `Document` subtype at the type level; a
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
+ * presented as the P0 client-contract type (a
  * plain object with string ids at runtime, which is exactly what the frozen surface consumers read).
  */
 function toLean<T>(doc: object): T {

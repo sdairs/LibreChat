@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { count, eq } from 'drizzle-orm';
 import {
   SystemRoles,
@@ -51,7 +50,7 @@ const asSystem = <T>(fn: () => Promise<T>): Promise<T> => runAsSystem(fn);
  * fiction the runtime relies on (uuid strings at runtime, `Types.ObjectId` at the type level). Used
  * only where the frozen `CreateSkillInput.author` type demands it.
  */
-const oid = (id: string): mongoose.Types.ObjectId => id as unknown as mongoose.Types.ObjectId;
+const oid = (id: string): string => id;
 
 beforeAll(async () => {
   t = await createTestDb();
@@ -699,7 +698,7 @@ describe('Skill CRUD methods', () => {
     }));
 
   it('listSkillsByAccess returns only accessible skills and paginates by cursor', async () => {
-    const ids: mongoose.Types.ObjectId[] = [];
+    const ids: string[] = [];
     for (let i = 0; i < 3; i++) {
       const { skill } = await methods.createSkill(
         makeSkillInput({
@@ -1040,7 +1039,7 @@ describe('Skill CRUD methods', () => {
     );
     const ids = [a._id, b._id, c._id];
     const result = await methods.listAlwaysApplySkills({
-      accessibleIds: ids as unknown as mongoose.Types.ObjectId[],
+      accessibleIds: ids,
       limit: 10,
     });
     const names = result.skills.map((s) => s.name).sort();
@@ -1053,7 +1052,7 @@ describe('Skill CRUD methods', () => {
     );
     await methods.createSkill(makeSkillInput({ name: 'other-always', alwaysApply: true }));
     const result = await methods.listAlwaysApplySkills({
-      accessibleIds: [mine._id] as unknown as mongoose.Types.ObjectId[],
+      accessibleIds: [mine._id],
       limit: 10,
     });
     expect(result.skills.map((s) => s.name)).toEqual(['mine-always']);
@@ -1068,7 +1067,7 @@ describe('Skill CRUD methods', () => {
       created.push(skill);
     }
     const result = await methods.listAlwaysApplySkills({
-      accessibleIds: created.map((s) => s._id) as unknown as mongoose.Types.ObjectId[],
+      accessibleIds: created.map((s) => s._id),
       limit: 2,
     });
     expect(result.skills).toHaveLength(2);
@@ -1084,7 +1083,7 @@ describe('Skill CRUD methods', () => {
       );
       created.push(skill);
     }
-    const ids = created.map((s) => s._id) as unknown as mongoose.Types.ObjectId[];
+    const ids = created.map((s) => s._id);
     const first = await methods.listAlwaysApplySkills({ accessibleIds: ids, limit: 2 });
     expect(first.skills).toHaveLength(2);
     expect(first.has_more).toBe(true);
