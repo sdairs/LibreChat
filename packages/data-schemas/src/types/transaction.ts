@@ -1,3 +1,5 @@
+export type { ITransaction } from '../schema/transaction';
+
 export interface TransactionData {
   user: string;
   conversationId: string;

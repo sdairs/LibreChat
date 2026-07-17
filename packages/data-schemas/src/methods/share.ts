@@ -1,6 +1,6 @@
 import { nanoid } from 'nanoid';
 import { and, asc, desc, eq, gt, inArray, lt, sql } from 'drizzle-orm';
-import { Constants, ContentTypes, FileSources } from 'librechat-data-provider';
+import { Constants, ContentTypes, FileSources, ResourceType } from 'librechat-data-provider';
 
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
@@ -8,7 +8,7 @@ import type * as t from '~/types';
 
 import { searchConversationsIndex } from '~/models/plugins/mongoMeili';
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
-import { conversations, files, messages, sharedLinks } from '~/db/schema';
+import { aclEntries, conversations, files, messages, sharedLinks } from '~/db/schema';
 import logger from '~/config/winston';
 
 /** UUID v4/v7 matcher — guards `file_id` lookups (jsonb refs may carry non-uuid ids). */
@@ -589,8 +589,8 @@ function getMessagesUpToTarget(messages: t.IMessage[], targetMessageId: string):
   return Array.from(results);
 }
 
-/** Factory function that takes mongoose instance and returns the methods */
-export function createShareMethods(_mongoose: typeof import('mongoose')): {
+/** Factory function that returns the Postgres-backed share methods */
+export function createShareMethods(): {
   getSharedLink: (user: string, conversationId: string) => Promise<t.GetShareLinkResult>;
   getSharedLinks: (
     user: string,
@@ -637,6 +637,10 @@ export function createShareMethods(_mongoose: typeof import('mongoose')): {
   ) => Promise<t.DeleteAllSharesResult & { deletedIds: string[] }>;
   getSharedLinkConversationId: (user: string, shareId: string) => Promise<string | null>;
   getSharedLinkOwner: (id: string) => Promise<string | null>;
+  getSharedLinkById: (id: string) => Promise<{ _id: string; expiredAt?: Date } | null>;
+  deleteSharedLinkById: (id: string) => Promise<void>;
+  getSharedLinkForAccess: (shareId: string) => Promise<{ _id: string; tenantId: string } | null>;
+  setSharedLinkAclExpiration: (resourceId: string, expiredAt: Date | null) => Promise<void>;
 } {
   /**
    * Get shared messages for a share link
@@ -1250,6 +1254,65 @@ export function createShareMethods(_mongoose: typeof import('mongoose')): {
     return row?.userId ?? null;
   }
 
+  /**
+   * Resolves a shared link by its internal id for the ACL self-heal path
+   * (`ensureLinkPermissions`). Returns the id plus the link's own expiration so the
+   * OWNER grant can inherit it; `expiredAt` is omitted when the link never expires.
+   */
+  async function getSharedLinkById(id: string): Promise<{ _id: string; expiredAt?: Date } | null> {
+    const [row] = await getDb()
+      .select({ id: sharedLinks.id, expiredAt: sharedLinks.expiredAt })
+      .from(sharedLinks)
+      .where(eq(sharedLinks.id, id))
+      .limit(1);
+    if (!row) {
+      return null;
+    }
+    return row.expiredAt ? { _id: row.id, expiredAt: row.expiredAt } : { _id: row.id };
+  }
+
+  /** Deletes a shared link by its internal id (grant-failure cleanup after creation). */
+  async function deleteSharedLinkById(id: string): Promise<void> {
+    await getDb().delete(sharedLinks).where(eq(sharedLinks.id, id));
+  }
+
+  /**
+   * Resolves an active shared link by its (globally unique, secret) shareId for the
+   * access middleware. Returns the internal id (the ACL resource id) and the link's
+   * tenant so the caller can run the permission check under the share's own tenant.
+   * Respects the active-expiration filter; expired links resolve to `null`.
+   */
+  async function getSharedLinkForAccess(
+    shareId: string,
+  ): Promise<{ _id: string; tenantId: string } | null> {
+    const [row] = await getDb()
+      .select({ id: sharedLinks.id, tenantId: sharedLinks.tenantId })
+      .from(sharedLinks)
+      .where(and(eq(sharedLinks.shareId, shareId), activeExpiration()))
+      .limit(1);
+    return row ? { _id: row.id, tenantId: row.tenantId } : null;
+  }
+
+  /**
+   * Propagates a shared link's expiration onto every ACL grant tied to it (owner + public),
+   * so the permission check's active-expiration filter tracks the link. A `null` clears the
+   * expiration (`SET expired_at = NULL`), mirroring the previous Mongo `$unset`.
+   */
+  async function setSharedLinkAclExpiration(
+    resourceId: string,
+    expiredAt: Date | null,
+  ): Promise<void> {
+    await getDb()
+      .update(aclEntries)
+      .set({ expiredAt })
+      .where(
+        and(
+          eq(aclEntries.resourceType, ResourceType.SHARED_LINK),
+          eq(aclEntries.resourceId, resourceId),
+        ),
+      );
+  }
+
   // Return all methods
   return {
     getSharedLink,
@@ -1264,6 +1327,10 @@ export function createShareMethods(_mongoose: typeof import('mongoose')): {
     deleteConvoSharedLink,
     getSharedLinkConversationId,
     getSharedLinkOwner,
+    getSharedLinkById,
+    deleteSharedLinkById,
+    getSharedLinkForAccess,
+    setSharedLinkAclExpiration,
   };
 }
 

@@ -296,11 +296,9 @@ function visibleProjectConversationCondition(user: string, projectId: string): S
 
 /**
  * Recomputes a project's conversation count and latest-conversation pointer from the visible
- * conversations, then persists them. Exported standalone and called from `conversation.ts`; the
- * leading store handle param is retained (unused) to keep the cross-domain seam byte-identical.
+ * conversations, then persists them. Exported standalone and called from `conversation.ts`.
  */
 export async function refreshChatProjectStatsForUser(
-  _mongoose: typeof import('mongoose'),
   user: string,
   projectId: string,
 ): Promise<IChatProject | null> {
@@ -344,11 +342,9 @@ export async function refreshChatProjectStatsForUser(
 
 /**
  * Fast-path stat bump used on a new conversation save: sets the latest-conversation pointer and
- * optionally increments the count. Exported standalone and called from `conversation.ts`; the
- * leading store handle param is retained (unused) to keep the cross-domain seam byte-identical.
+ * optionally increments the count. Exported standalone and called from `conversation.ts`.
  */
 export async function updateChatProjectLastConversationForUser(
-  _mongoose: typeof import('mongoose'),
   user: string,
   projectId: string,
   conversation: Pick<IConversation, 'conversationId' | 'createdAt' | 'updatedAt'>,
@@ -373,7 +369,7 @@ export async function updateChatProjectLastConversationForUser(
     .where(and(eq(chatProjects.id, projectId), eq(chatProjects.userId, user)));
 }
 
-export function createChatProjectMethods(_mongoose: typeof import('mongoose')): ChatProjectMethods {
+export function createChatProjectMethods(): ChatProjectMethods {
   async function createChatProject(
     user: string,
     input: CreateChatProjectInput,
@@ -564,9 +560,7 @@ export function createChatProjectMethods(_mongoose: typeof import('mongoose')): 
     const projectIds = new Set(
       [previousProjectId, normalizedProjectId].filter((id): id is string => Boolean(id)),
     );
-    await Promise.all(
-      [...projectIds].map((id) => refreshChatProjectStatsForUser(_mongoose, user, id)),
-    );
+    await Promise.all([...projectIds].map((id) => refreshChatProjectStatsForUser(user, id)));
 
     return {
       conversation: toConversationDoc(updatedRow),
@@ -579,7 +573,7 @@ export function createChatProjectMethods(_mongoose: typeof import('mongoose')): 
     user: string,
     projectId: string,
   ): Promise<IChatProject | null> {
-    return refreshChatProjectStatsForUser(_mongoose, user, projectId);
+    return refreshChatProjectStatsForUser(user, projectId);
   }
 
   return {

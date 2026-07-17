@@ -28,7 +28,7 @@ function validateFavorite(itemType: t.FavoriteItemType, itemId: string): void {
   }
 }
 
-export function createToolFavoriteMethods(_mongoose: typeof import('mongoose')): {
+export function createToolFavoriteMethods(): {
   getToolFavorites: (userId: string) => Promise<t.IToolFavoriteLean[]>;
   addToolFavorite: (params: t.ToolFavoriteParams) => Promise<t.AddToolFavoriteResult>;
   removeToolFavorite: (params: t.ToolFavoriteParams) => Promise<t.RemoveToolFavoriteResult>;

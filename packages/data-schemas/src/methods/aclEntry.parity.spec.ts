@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import {
   ResourceType,
   PrincipalType,
@@ -40,7 +39,7 @@ const ALL_BITS =
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createAclEntryMethods(mongoose);
+  methods = createAclEntryMethods();
 });
 
 afterAll(async () => {

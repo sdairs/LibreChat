@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { and, eq } from 'drizzle-orm';
 
 import type { TestDb } from '../testing/db';
@@ -20,7 +19,7 @@ const TENANT = 'tenant-token-spec';
 const run = <T>(fn: () => Promise<T>): Promise<T> => tenantStorage.run({ tenantId: TENANT }, fn);
 
 let t: TestDb;
-const methods = createTokenMethods(mongoose);
+const methods = createTokenMethods();
 
 interface TokenSeed {
   token: string;

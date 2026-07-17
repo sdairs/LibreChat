@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 import {
   ResourceType,
@@ -29,7 +28,7 @@ let grantedById: string;
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createAclEntryMethods(mongoose);
+  methods = createAclEntryMethods();
 });
 
 afterAll(async () => {

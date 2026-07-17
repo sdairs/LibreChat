@@ -136,7 +136,7 @@ function stripSensitive(doc: IAction): void {
   }
 }
 
-export function createActionMethods(_mongoose: typeof import('mongoose')): {
+export function createActionMethods(): {
   getActions: (
     searchParams: FilterQuery<IAction>,
     includeSensitive?: boolean,

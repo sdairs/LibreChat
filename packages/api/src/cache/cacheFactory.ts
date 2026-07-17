@@ -1,7 +1,6 @@
 import { Keyv } from 'keyv';
-import createMemoryStore from 'memorystore';
-import session, { MemoryStore } from 'express-session';
 import { Time, CacheKeys } from 'librechat-data-provider';
+import { PgSessionStore } from './sessions';
 import { violationFile } from './keyvFiles';
 
 /**
@@ -54,14 +53,14 @@ export const violationCache = (namespace: string, ttl?: number): Keyv => {
 };
 
 /**
- * Creates an in-memory session store.
- * @param namespace - The session namespace.
- * @param ttl - Time to live for session entries.
+ * Creates a PostgreSQL-backed express-session store (OpenID/SAML sessions survive app restarts).
+ * @param namespace - The session namespace (unused; all sessions share the `express_sessions` table
+ *   and are keyed by their unique `sid`).
+ * @param ttl - Fallback TTL (ms) for cookies without `expires`/`maxAge`.
  * @returns Session store instance.
  */
-export const sessionCache = (namespace: string, ttl?: number): MemoryStore => {
-  const MemoryStore = createMemoryStore(session);
-  return new MemoryStore({ ttl, checkPeriod: Time.ONE_DAY });
+export const sessionCache = (namespace: string, ttl?: number): PgSessionStore => {
+  return new PgSessionStore({ ttl });
 };
 
 /**

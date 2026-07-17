@@ -1,15 +1,14 @@
-const mongoose = require('mongoose');
 const { nanoid } = require('nanoid');
-const { v4: uuidv4 } = require('uuid');
-const { agentSchema, aclEntrySchema, fileSchema, userSchema } = require('@librechat/data-schemas');
+const { sql } = require('drizzle-orm');
+const { v4: uuidv4, v7: uuidv7 } = require('uuid');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 const {
   FileSources,
   PermissionBits,
-  PrincipalModel,
   PrincipalType,
   ResourceType,
 } = require('librechat-data-provider');
-const { MongoMemoryServer } = require('mongodb-memory-server');
 
 // Only mock the dependencies that are not database-related
 jest.mock('~/server/services/Config', () => ({
@@ -53,19 +52,6 @@ jest.mock('~/server/services/PermissionService', () => ({
   hasPublicPermission: jest.fn().mockResolvedValue(false),
 }));
 
-jest.mock('~/models', () => {
-  const mongoose = require('mongoose');
-  const { createMethods } = require('@librechat/data-schemas');
-  const methods = createMethods(mongoose, {
-    removeAllPermissions: jest.fn().mockResolvedValue(undefined),
-  });
-  return {
-    ...methods,
-    getCategoriesWithCounts: jest.fn(),
-    deleteFileByFilter: jest.fn(),
-  };
-});
-
 // Mock cache for S3 avatar refresh tests
 const mockCache = {
   get: jest.fn(),
@@ -94,64 +80,89 @@ const {
 
 const { refreshS3Url } = require('@librechat/api');
 
-/**
- * @type {import('mongoose').Model<import('@librechat/data-schemas').IAgent>}
- */
-let Agent;
-let AclEntry;
-let User;
+const {
+  createAgent,
+  getAgent,
+  getAgents,
+  updateAgent,
+  createFile,
+  grantPermission,
+} = require('~/models');
+
+let t;
 
 const OWNER_PERMISSION_BITS =
   PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE;
 
-const createOwner = (overrides = {}) =>
-  User.create({
-    name: 'Agent Owner',
-    email: `owner-${nanoid(8)}@example.com`,
-    provider: 'local',
-    emailVerified: true,
-    ...overrides,
-  });
+/** Seeds an FK-real owner user carrying the contact fields owner-resolution reads back. */
+const createOwner = async (overrides = {}) => {
+  const { _id, ...rest } = overrides;
+  const id = await seedUser(t.db, rest);
+  return { _id: id, id, ...rest };
+};
 
-const grantAgentOwner = ({ agent, owner, grantedAt = new Date() }) =>
-  AclEntry.create({
-    principalType: PrincipalType.USER,
-    principalModel: PrincipalModel.USER,
-    principalId: owner._id,
-    resourceType: ResourceType.AGENT,
-    resourceId: agent._id,
-    permBits: OWNER_PERMISSION_BITS,
-    grantedBy: owner._id,
-    grantedAt,
+/**
+ * Grants an ACL OWNER entry via the real DAL; `grantedAt` is applied afterwards when supplied.
+ * `grantedBy` defaults to the owner but can be overridden (the owner may be a phantom principal
+ * with no `users` row, which `granted_by`'s FK would otherwise reject).
+ */
+const grantAgentOwner = async ({ agent, owner, grantedAt, grantedBy = owner._id }) => {
+  await grantPermission(
+    PrincipalType.USER,
+    owner._id,
+    ResourceType.AGENT,
+    agent._id,
+    OWNER_PERMISSION_BITS,
+    grantedBy,
+  );
+  if (grantedAt) {
+    await t.db.execute(
+      sql`UPDATE acl_entries SET granted_at = ${grantedAt}
+          WHERE resource_type = ${ResourceType.AGENT}
+          AND resource_id = ${agent._id}
+          AND principal_id = ${owner._id}`,
+    );
+  }
+};
+
+/** Raw column write bypassing updateAgent's skill self-heal (tests configure absent skills). */
+const setAgentSkills = async (agentId, { skills_enabled, skills }) => {
+  const skillsLiteral = `{${skills.join(',')}}`;
+  await t.db.execute(
+    sql`UPDATE agents SET skills_enabled = ${skills_enabled}, skills = ${skillsLiteral}::text[]
+        WHERE agent_id = ${agentId}`,
+  );
+};
+
+/** Creates an FK-real File row owned by the given user id. */
+const createFileDoc = (file_id, userId) =>
+  createFile({
+    file_id,
+    user: userId,
+    filename: `${file_id}.txt`,
+    filepath: `/tmp/${file_id}`,
+    object: 'file',
+    type: 'text/plain',
+    bytes: 1,
+    source: FileSources.local,
   });
 
 describe('Agent Controllers - Mass Assignment Protection', () => {
-  let mongoServer;
   let mockReq;
   let mockRes;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
-    Agent = mongoose.models.Agent || mongoose.model('Agent', agentSchema);
-    AclEntry = mongoose.models.AclEntry || mongoose.model('AclEntry', aclEntrySchema);
-    User = mongoose.models.User || mongoose.model('User', userSchema);
-    // Register File so orphan-pruning tests (and the tool_resources validation
-    // test, which now needs real File docs for its ids) have a working model.
-    mongoose.models.File || mongoose.model('File', fileSchema);
+    t = await createTestDb();
+    setDbForTests(t.app);
   }, 20000);
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await Agent.deleteMany({});
-    await AclEntry.deleteMany({});
-    await User.deleteMany({});
-    await mongoose.models.File.deleteMany({});
+    await truncateAllTables(t);
 
     // Reset all mocks
     jest.clearAllMocks();
@@ -159,7 +170,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     // Setup mock request and response objects
     mockReq = {
       user: {
-        id: new mongoose.Types.ObjectId().toString(),
+        id: await seedUser(t.db),
         role: 'USER',
       },
       body: {},
@@ -209,7 +220,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(createdAgent.tools).toContain('web_search');
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: createdAgent.id });
+      const agentInDb = await getAgent({ id: createdAgent.id });
       expect(agentInDb).toBeDefined();
       expect(agentInDb.name).toBe('Test Agent');
       expect(agentInDb.author.toString()).toBe(mockReq.user.id);
@@ -223,10 +234,10 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         name: 'Malicious Agent',
 
         // Unauthorized fields that should be stripped
-        author: new mongoose.Types.ObjectId().toString(), // Should not be able to set author
+        author: uuidv7(), // Should not be able to set author
         authorName: 'Hacker', // Should be stripped
         versions: [], // Should be stripped
-        _id: new mongoose.Types.ObjectId(), // Should be stripped
+        _id: uuidv7(), // Should be stripped
         id: 'custom_agent_id', // Should be overridden
         createdAt: new Date('2020-01-01'), // Should be stripped
         updatedAt: new Date('2020-01-01'), // Should be stripped
@@ -253,7 +264,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(now - createdTime).toBeLessThan(5000); // Created within last 5 seconds
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: createdAgent.id });
+      const agentInDb = await getAgent({ id: createdAgent.id });
       expect(agentInDb.author.toString()).toBe(mockReq.user.id);
       expect(agentInDb.authorName).toBeUndefined();
     });
@@ -277,7 +288,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       );
 
       // Verify nothing was created in database
-      const count = await Agent.countDocuments();
+      const count = (await getAgents({})).length;
       expect(count).toBe(0);
     });
 
@@ -315,35 +326,15 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(createdAgent.tool_resources.invalid_resource).toBeUndefined(); // Should be stripped
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: createdAgent.id });
+      const agentInDb = await getAgent({ id: createdAgent.id });
       expect(agentInDb.tool_resources.invalid_resource).toBeUndefined();
     });
 
     test('should strip file_ids not owned by the creator from tool_resources', async () => {
-      const File = mongoose.models.File;
-
-      const ownedFileId = `file_${uuidv4()}`;
-      const otherFileId = `file_${uuidv4()}`;
-      await File.create({
-        file_id: ownedFileId,
-        user: mockReq.user.id,
-        filename: `${ownedFileId}.txt`,
-        filepath: `/tmp/${ownedFileId}`,
-        object: 'file',
-        type: 'text/plain',
-        bytes: 1,
-        source: FileSources.local,
-      });
-      await File.create({
-        file_id: otherFileId,
-        user: new mongoose.Types.ObjectId(),
-        filename: `${otherFileId}.txt`,
-        filepath: `/tmp/${otherFileId}`,
-        object: 'file',
-        type: 'text/plain',
-        bytes: 1,
-        source: FileSources.local,
-      });
+      const ownedFileId = uuidv7();
+      const otherFileId = uuidv7();
+      await createFileDoc(ownedFileId, mockReq.user.id);
+      await createFileDoc(otherFileId, await seedUser(t.db));
 
       mockReq.body = {
         provider: 'openai',
@@ -493,7 +484,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(createdAgent.model_parameters.frequency_penalty).toBeUndefined();
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: createdAgent.id });
+      const agentInDb = await getAgent({ id: createdAgent.id });
       expect(agentInDb.model_parameters.temperature).toBe(0.7);
       expect(agentInDb.model_parameters.topP).toBe(0);
       expect(agentInDb.model_parameters.max_tokens).toBeUndefined();
@@ -527,7 +518,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(createdAgent.model_parameters.fileTokenLimit).toBe(256000);
       expect(createdAgent.model_parameters.useResponsesApi).toBe(true);
 
-      const agentInDb = await Agent.findOne({ id: createdAgent.id });
+      const agentInDb = await getAgent({ id: createdAgent.id });
       expect(agentInDb.model_parameters.max_tokens).toBeUndefined();
       expect(agentInDb.model_parameters.maxContextTokens).toBe(256000);
     });
@@ -555,7 +546,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
   describe('getAgentHandler', () => {
     test('should return the safe Responses API flag in the basic VIEW response', async () => {
-      const agent = await Agent.create({
+      const agent = await createAgent({
         id: `agent_${uuidv4()}`,
         name: 'Azure Agent',
         description: 'Uses Responses API',
@@ -585,7 +576,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         name: 'Primary Owner',
         email: 'primary.owner@example.com',
       });
-      const agent = await Agent.create({
+      const agent = await createAgent({
         id: `agent_${uuidv4()}`,
         name: 'Owner Contact Agent',
         description: 'Uses owner fallback',
@@ -612,7 +603,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         name: 'Primary Owner',
         email: 'primary.owner@example.com',
       });
-      const agent = await Agent.create({
+      const agent = await createAgent({
         id: `agent_${uuidv4()}`,
         name: 'Support Contact Agent',
         description: 'Uses support contact',
@@ -637,7 +628,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
     test('should include conversation_starters in the basic VIEW response', async () => {
       const starters = ['Summarize this page', 'What can you do?'];
-      const agent = await Agent.create({
+      const agent = await createAgent({
         id: `agent_${uuidv4()}`,
         name: 'Starter Agent',
         description: 'Exposes conversation starters',
@@ -659,17 +650,15 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
   describe('getAgentVersionsHandler', () => {
     test('returns the version history and excludes it from the basic VIEW response', async () => {
-      const agent = await Agent.create({
-        id: `agent_${uuidv4()}`,
-        name: 'Versioned Agent',
+      const id = `agent_${uuidv4()}`;
+      await createAgent({
+        id,
+        name: 'V1',
         provider: 'openai',
         model: 'gpt-4',
         author: mockReq.user.id,
-        versions: [
-          { name: 'V1', provider: 'openai', model: 'gpt-4', updatedAt: new Date() },
-          { name: 'V2', provider: 'openai', model: 'gpt-4', updatedAt: new Date() },
-        ],
       });
+      const agent = await updateAgent({ id }, { name: 'V2' });
       mockReq.params = { id: agent.id };
 
       await getAgentHandler(mockReq, mockRes);
@@ -702,24 +691,14 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
     beforeEach(async () => {
       // Create an existing agent for update tests
-      existingAgentAuthorId = new mongoose.Types.ObjectId();
-      const agent = await Agent.create({
+      existingAgentAuthorId = await seedUser(t.db);
+      const agent = await createAgent({
         id: `agent_${uuidv4()}`,
         name: 'Original Agent',
         provider: 'openai',
         model: 'gpt-3.5-turbo',
         author: existingAgentAuthorId,
         description: 'Original description',
-        versions: [
-          {
-            name: 'Original Agent',
-            provider: 'openai',
-            model: 'gpt-3.5-turbo',
-            description: 'Original description',
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          },
-        ],
       });
       existingAgentId = agent.id;
     });
@@ -746,7 +725,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(updatedAgent.author).toBe(existingAgentAuthorId.toString());
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(agentInDb.name).toBe('Updated Agent');
     });
 
@@ -771,7 +750,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(updatedAgent.model_parameters.maxContextTokens).toBe(256000);
       expect(updatedAgent.model_parameters.temperature).toBe(0.7);
 
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(agentInDb.model_parameters.max_tokens).toBeUndefined();
       expect(agentInDb.model_parameters.maxContextTokens).toBe(256000);
     });
@@ -783,10 +762,10 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         name: 'Updated Name',
 
         // Unauthorized fields that should be stripped
-        author: new mongoose.Types.ObjectId().toString(), // Should not be able to change author
+        author: uuidv7(), // Should not be able to change author
         authorName: 'Hacker', // Should be stripped
         id: 'different_agent_id', // Should be stripped
-        _id: new mongoose.Types.ObjectId(), // Should be stripped
+        _id: uuidv7(), // Should be stripped
         versions: [], // Should be stripped
         createdAt: new Date('2020-01-01'), // Should be stripped
         updatedAt: new Date('2020-01-01'), // Should be stripped
@@ -805,13 +784,13 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(updatedAgent.name).toBe('Updated Name'); // Only this should have changed
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(agentInDb.author.toString()).toBe(existingAgentAuthorId.toString());
       expect(agentInDb.id).toBe(existingAgentId);
     });
 
     test('should allow admin to update any agent', async () => {
-      const adminUserId = new mongoose.Types.ObjectId().toString();
+      const adminUserId = uuidv7();
       mockReq.user.id = adminUserId;
       mockReq.user.role = 'ADMIN'; // Set as admin
       mockReq.params.id = existingAgentId;
@@ -829,31 +808,12 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('should allow an editor to add their own file but not another user file', async () => {
-      const File = mongoose.models.File;
-      const adminUserId = new mongoose.Types.ObjectId().toString();
-      const authorFileId = `file_${uuidv4()}`;
-      const adminFileId = `file_${uuidv4()}`;
+      const adminUserId = await seedUser(t.db);
+      const authorFileId = uuidv7();
+      const adminFileId = uuidv7();
 
-      await File.create({
-        file_id: authorFileId,
-        user: existingAgentAuthorId,
-        filename: `${authorFileId}.txt`,
-        filepath: `/tmp/${authorFileId}`,
-        object: 'file',
-        type: 'text/plain',
-        bytes: 1,
-        source: FileSources.local,
-      });
-      await File.create({
-        file_id: adminFileId,
-        user: adminUserId,
-        filename: `${adminFileId}.txt`,
-        filepath: `/tmp/${adminFileId}`,
-        object: 'file',
-        type: 'text/plain',
-        bytes: 1,
-        source: FileSources.local,
-      });
+      await createFileDoc(authorFileId, existingAgentAuthorId);
+      await createFileDoc(adminFileId, adminUserId);
 
       mockReq.user.id = adminUserId;
       mockReq.user.role = 'ADMIN';
@@ -866,7 +826,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
       await updateAgentHandler(mockReq, mockRes);
 
-      const agentInDb = await Agent.findOne({ id: existingAgentId }).lean();
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(agentInDb.tool_resources.file_search.file_ids).toEqual([adminFileId]);
     });
 
@@ -874,18 +834,11 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       // Back these ids with real File docs so the orphan-pruning added for
       // issue #12776 does not strip them — this test is about OCR conversion
       // and schema filtering, not file existence.
-      const File = mongoose.models.File;
-      for (const id of ['ocr1', 'ocr2', 'img1']) {
-        await File.create({
-          file_id: id,
-          user: existingAgentAuthorId,
-          filename: `${id}.txt`,
-          filepath: `/tmp/${id}`,
-          object: 'file',
-          type: 'text/plain',
-          bytes: 1,
-          source: FileSources.local,
-        });
+      const ocr1 = uuidv7();
+      const ocr2 = uuidv7();
+      const img1 = uuidv7();
+      for (const id of [ocr1, ocr2, img1]) {
+        await createFileDoc(id, existingAgentAuthorId);
       }
 
       mockReq.user.id = existingAgentAuthorId.toString();
@@ -894,10 +847,10 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         tool_resources: {
           /** Legacy conversion from `ocr` to `context` */
           ocr: {
-            file_ids: ['ocr1', 'ocr2'],
+            file_ids: [ocr1, ocr2],
           },
           execute_code: {
-            file_ids: ['img1'],
+            file_ids: [img1],
           },
           // Invalid tool resource
           invalid_tool: {
@@ -920,7 +873,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
     test('should remove empty strings from model_parameters during update (Issue Fix)', async () => {
       // First create an agent with valid model_parameters
-      await Agent.updateOne(
+      await updateAgent(
         { id: existingAgentId },
         {
           model_parameters: {
@@ -929,6 +882,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
             maxContextTokens: 2000,
           },
         },
+        { skipVersioning: true },
       );
 
       mockReq.user.id = existingAgentAuthorId.toString();
@@ -955,7 +909,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(updatedAgent.model_parameters.maxContextTokens).toBeUndefined();
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(agentInDb.model_parameters.temperature).toBe(0.7);
       expect(agentInDb.model_parameters.max_tokens).toBeUndefined();
       expect(agentInDb.model_parameters.maxContextTokens).toBeUndefined();
@@ -992,12 +946,12 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(updatedAgent.version).toBeGreaterThanOrEqual(1);
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(updatedAgent.version).toBe(agentInDb.versions.length);
     });
 
     test('should allow resetting avatar when value is explicitly null', async () => {
-      await Agent.updateOne(
+      await updateAgent(
         { id: existingAgentId },
         {
           avatar: {
@@ -1005,6 +959,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
             source: 's3',
           },
         },
+        { skipVersioning: true },
       );
 
       mockReq.user.id = existingAgentAuthorId.toString();
@@ -1016,10 +971,11 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       await updateAgentHandler(mockReq, mockRes);
 
       const updatedAgent = mockRes.json.mock.calls[0][0];
-      expect(updatedAgent.avatar).toBeNull();
+      // Lean-doc parity (p2-conventions §2.4): a cleared `null` column reads back as absent.
+      expect(updatedAgent.avatar).toBeUndefined();
 
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
-      expect(agentInDb.avatar).toBeNull();
+      const agentInDb = await getAgent({ id: existingAgentId });
+      expect(agentInDb.avatar).toBeUndefined();
     });
 
     test('should ignore avatar field when value is undefined', async () => {
@@ -1027,7 +983,11 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         filepath: 'https://example.com/original.png',
         source: 's3',
       };
-      await Agent.updateOne({ id: existingAgentId }, { avatar: originalAvatar });
+      await updateAgent(
+        { id: existingAgentId },
+        { avatar: originalAvatar },
+        { skipVersioning: true },
+      );
 
       mockReq.user.id = existingAgentAuthorId.toString();
       mockReq.params.id = existingAgentId;
@@ -1037,13 +997,13 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
       await updateAgentHandler(mockReq, mockRes);
 
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(agentInDb.avatar.filepath).toBe(originalAvatar.filepath);
       expect(agentInDb.avatar.source).toBe(originalAvatar.source);
     });
 
     test('should not bump version when no mutable fields change', async () => {
-      const existingAgent = await Agent.findOne({ id: existingAgentId });
+      const existingAgent = await getAgent({ id: existingAgentId });
       const originalVersionCount = existingAgent.versions.length;
 
       mockReq.user.id = existingAgentAuthorId.toString();
@@ -1054,7 +1014,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
       await updateAgentHandler(mockReq, mockRes);
 
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(agentInDb.versions.length).toBe(originalVersionCount);
     });
 
@@ -1077,27 +1037,9 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     describe('orphan file_id pruning (issue #12776)', () => {
-      const File = () => mongoose.models.File;
-
-      const createFileDoc = async (file_id, userId) =>
-        File().create({
-          file_id,
-          user: userId,
-          filename: `${file_id}.txt`,
-          filepath: `/tmp/${file_id}`,
-          object: 'file',
-          type: 'text/plain',
-          bytes: 1,
-          source: FileSources.local,
-        });
-
-      beforeEach(async () => {
-        await File().deleteMany({});
-      });
-
       test('strips orphan file_ids from incoming tool_resources before persisting', async () => {
-        const keeper = `file_${uuidv4()}`;
-        const orphan = `file_${uuidv4()}`;
+        const keeper = uuidv7();
+        const orphan = uuidv7();
         await createFileDoc(keeper, existingAgentAuthorId);
 
         mockReq.user.id = existingAgentAuthorId.toString();
@@ -1110,15 +1052,16 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
         await updateAgentHandler(mockReq, mockRes);
 
-        const agentInDb = await Agent.findOne({ id: existingAgentId }).lean();
+        const agentInDb = await getAgent({ id: existingAgentId });
         expect(agentInDb.tool_resources.file_search.file_ids).toEqual([keeper]);
       });
 
       test('leaves tool_resources alone when the update omits it', async () => {
-        const orphan = `file_${uuidv4()}`;
-        await Agent.updateOne(
+        const orphan = uuidv7();
+        await updateAgent(
           { id: existingAgentId },
-          { $set: { tool_resources: { file_search: { file_ids: [orphan] } } } },
+          { tool_resources: { file_search: { file_ids: [orphan] } } },
+          { skipVersioning: true },
         );
 
         mockReq.user.id = existingAgentAuthorId.toString();
@@ -1127,7 +1070,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
         await updateAgentHandler(mockReq, mockRes);
 
-        const agentInDb = await Agent.findOne({ id: existingAgentId }).lean();
+        const agentInDb = await getAgent({ id: existingAgentId });
         expect(agentInDb.name).toBe('Unrelated Rename');
         // Save-time pruning is intentionally scoped to tool_resources updates.
         // The delete-time fix and migration script cover the untouched case.
@@ -1138,7 +1081,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         const db = require('~/models');
         jest.spyOn(db, 'getFiles').mockRejectedValueOnce(new Error('transient DB error'));
 
-        const orphan = `file_${uuidv4()}`;
+        const orphan = uuidv7();
         mockReq.user.id = existingAgentAuthorId.toString();
         mockReq.params.id = existingAgentId;
         mockReq.body = {
@@ -1150,16 +1093,16 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
         expect(mockRes.status).not.toHaveBeenCalledWith(500);
         expect(mockRes.json).toHaveBeenCalled();
-        const agentInDb = await Agent.findOne({ id: existingAgentId }).lean();
+        const agentInDb = await getAgent({ id: existingAgentId });
         expect(agentInDb.name).toBe('Save Succeeds');
         expect(agentInDb.tool_resources.file_search.file_ids).toEqual([]);
       });
 
       test('strips file_ids owned by another user from incoming tool_resources', async () => {
-        const keeper = `file_${uuidv4()}`;
-        const otherUsersFile = `file_${uuidv4()}`;
+        const keeper = uuidv7();
+        const otherUsersFile = uuidv7();
         await createFileDoc(keeper, existingAgentAuthorId);
-        await createFileDoc(otherUsersFile, new mongoose.Types.ObjectId());
+        await createFileDoc(otherUsersFile, await seedUser(t.db));
 
         mockReq.user.id = existingAgentAuthorId.toString();
         mockReq.params.id = existingAgentId;
@@ -1171,19 +1114,20 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
         await updateAgentHandler(mockReq, mockRes);
 
-        const agentInDb = await Agent.findOne({ id: existingAgentId }).lean();
+        const agentInDb = await getAgent({ id: existingAgentId });
         expect(agentInDb.tool_resources.file_search.file_ids).toEqual([keeper]);
       });
 
       test('preserves existing attached file_ids owned by another user', async () => {
-        const authorFile = `file_${uuidv4()}`;
-        const editorFile = `file_${uuidv4()}`;
-        const editorId = new mongoose.Types.ObjectId();
+        const authorFile = uuidv7();
+        const editorFile = uuidv7();
+        const editorId = await seedUser(t.db);
         await createFileDoc(authorFile, existingAgentAuthorId);
         await createFileDoc(editorFile, editorId);
-        await Agent.updateOne(
+        await updateAgent(
           { id: existingAgentId },
-          { $set: { tool_resources: { file_search: { file_ids: [editorFile] } } } },
+          { tool_resources: { file_search: { file_ids: [editorFile] } } },
+          { skipVersioning: true },
         );
 
         mockReq.user.id = existingAgentAuthorId.toString();
@@ -1196,34 +1140,22 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
         await updateAgentHandler(mockReq, mockRes);
 
-        const agentInDb = await Agent.findOne({ id: existingAgentId }).lean();
+        const agentInDb = await getAgent({ id: existingAgentId });
         expect(agentInDb.tool_resources.file_search.file_ids).toEqual([authorFile, editorFile]);
       });
     });
   });
 
   describe('tool_resources ownership pruning in alternate write paths', () => {
-    const createFileDoc = (file_id, userId) =>
-      mongoose.models.File.create({
-        file_id,
-        user: userId,
-        filename: `${file_id}.txt`,
-        filepath: `/tmp/${file_id}`,
-        object: 'file',
-        type: 'text/plain',
-        bytes: 1,
-        source: FileSources.local,
-      });
-
     test('duplicateAgentHandler should prune file_ids not owned by the clone author', async () => {
-      const sourceAuthorId = new mongoose.Types.ObjectId();
-      const cloneAuthorId = new mongoose.Types.ObjectId();
-      const sourceFileId = `file_${uuidv4()}`;
-      const cloneAuthorFileId = `file_${uuidv4()}`;
+      const sourceAuthorId = await seedUser(t.db);
+      const cloneAuthorId = await seedUser(t.db);
+      const sourceFileId = uuidv7();
+      const cloneAuthorFileId = uuidv7();
 
       await createFileDoc(sourceFileId, sourceAuthorId);
       await createFileDoc(cloneAuthorFileId, cloneAuthorId);
-      const sourceAgent = await Agent.create({
+      const sourceAgent = await createAgent({
         id: `agent_${uuidv4()}`,
         name: 'Source Agent',
         provider: 'openai',
@@ -1249,32 +1181,27 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('revertAgentVersionHandler should preserve restored attached file_ids with metadata', async () => {
-      const agentAuthorId = new mongoose.Types.ObjectId();
-      const otherUserId = new mongoose.Types.ObjectId();
-      const ownedFileId = `file_${uuidv4()}`;
-      const otherFileId = `file_${uuidv4()}`;
-      const orphanFileId = `file_${uuidv4()}`;
+      const agentAuthorId = await seedUser(t.db);
+      const otherUserId = await seedUser(t.db);
+      const ownedFileId = uuidv7();
+      const otherFileId = uuidv7();
+      const orphanFileId = uuidv7();
 
       await createFileDoc(ownedFileId, agentAuthorId);
       await createFileDoc(otherFileId, otherUserId);
-      const agent = await Agent.create({
-        id: `agent_${uuidv4()}`,
-        name: 'Current Agent',
+      const id = `agent_${uuidv4()}`;
+      // V0 (historical) carries the attachments; V1 clears them so revert restores V0.
+      await createAgent({
+        id,
+        name: 'Historical Agent',
         provider: 'openai',
         model: 'gpt-4',
         author: agentAuthorId,
-        tool_resources: {},
-        versions: [
-          {
-            name: 'Historical Agent',
-            provider: 'openai',
-            model: 'gpt-4',
-            tool_resources: {
-              file_search: { file_ids: [ownedFileId, otherFileId, orphanFileId] },
-            },
-          },
-        ],
+        tool_resources: {
+          file_search: { file_ids: [ownedFileId, otherFileId, orphanFileId] },
+        },
       });
+      const agent = await updateAgent({ id }, { name: 'Current Agent', tool_resources: {} });
 
       mockReq.user.id = agentAuthorId.toString();
       mockReq.params.id = agent.id;
@@ -1283,7 +1210,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       await revertAgentVersionHandler(mockReq, mockRes);
 
       expect(mockRes.json).toHaveBeenCalled();
-      const agentInDb = await Agent.findOne({ id: agent.id }).lean();
+      const agentInDb = await getAgent({ id: agent.id });
       expect(agentInDb.tool_resources.file_search.file_ids).toEqual([ownedFileId, otherFileId]);
     });
   });
@@ -1297,7 +1224,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
         // System fields that should never be settable by users
         __v: 99,
-        _id: new mongoose.Types.ObjectId(),
+        _id: uuidv7(),
         versions: [
           {
             name: 'Fake Version',
@@ -1322,13 +1249,13 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(createdAgent.versions[0].provider).toBe('openai'); // From actual creation
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: createdAgent.id });
+      const agentInDb = await getAgent({ id: createdAgent.id });
       expect(agentInDb.__v).not.toBe(99);
     });
 
     test('should prevent author hijacking', async () => {
-      const originalAuthorId = new mongoose.Types.ObjectId();
-      const attackerId = new mongoose.Types.ObjectId();
+      const originalAuthorId = await seedUser(t.db);
+      const attackerId = uuidv7();
 
       // Admin creates an agent
       mockReq.user.id = originalAuthorId.toString();
@@ -1351,7 +1278,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(createdAgent.author.toString()).not.toBe(attackerId.toString());
 
       // Verify in database
-      const agentInDb = await Agent.findOne({ id: createdAgent.id });
+      const agentInDb = await getAgent({ id: createdAgent.id });
       expect(agentInDb.author.toString()).toBe(originalAuthorId.toString());
     });
 
@@ -1381,7 +1308,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       expect(createdAgent.futureFeature).toBeUndefined();
 
       // Also check in database
-      const agentInDb = await Agent.findOne({ id: createdAgent.id }).lean();
+      const agentInDb = await getAgent({ id: createdAgent.id });
       expect(agentInDb.superAdminAccess).toBeUndefined();
       expect(agentInDb.bypassAllChecks).toBeUndefined();
       expect(agentInDb.internalFlag).toBeUndefined();
@@ -1394,15 +1321,15 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     let agentA1, agentA2, agentA3, agentB1;
 
     beforeEach(async () => {
-      await Agent.deleteMany({});
+      await truncateAllTables(t);
       jest.clearAllMocks();
 
       // Create two test users
-      userA = new mongoose.Types.ObjectId();
-      userB = new mongoose.Types.ObjectId();
+      userA = await seedUser(t.db);
+      userB = await seedUser(t.db);
 
       // Create agents for User A
-      agentA1 = await Agent.create({
+      agentA1 = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Agent A1',
         description: 'User A agent 1',
@@ -1421,7 +1348,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         ],
       });
 
-      agentA2 = await Agent.create({
+      agentA2 = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Agent A2',
         description: 'User A agent 2',
@@ -1440,7 +1367,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
         ],
       });
 
-      agentA3 = await Agent.create({
+      agentA3 = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Agent A3',
         description: 'User A agent 3',
@@ -1462,7 +1389,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       });
 
       // Create an agent for User B
-      agentB1 = await Agent.create({
+      agentB1 = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Agent B1',
         description: 'User B agent 1',
@@ -1594,6 +1521,10 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('should omit owner_contact when no owner user can be resolved', async () => {
+      // ACL owner points at a principal with no `users` row (e.g. a deleted account),
+      // so owner resolution finds nobody and the contact must be omitted.
+      await grantAgentOwner({ agent: agentA1, owner: { _id: uuidv7() }, grantedBy: null });
+
       mockReq.user.id = userB.toString();
       findAccessibleResources.mockResolvedValue([agentA1._id]);
       findPubliclyAccessibleResources.mockResolvedValue([]);
@@ -1605,23 +1536,26 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('should return only expected safe list fields for VIEW callers', async () => {
-      const hiddenSkillId = new mongoose.Types.ObjectId();
-      await Agent.findByIdAndUpdate(agentA1._id, {
-        avatar: { filepath: '/avatars/a1.png', source: FileSources.local },
-        category: 'general',
-        support_contact: { name: 'Support', email: 'support@example.com' },
-        is_promoted: true,
-        instructions: 'private system instructions',
-        tools: ['execute_code'],
-        actions: ['example.com::action'],
-        model_parameters: { temperature: 0.7 },
-        tool_resources: { file_search: { file_ids: ['file-1'] } },
-        tool_options: { execute_code: { defer_loading: true } },
-        subagents: { enabled: true, agent_ids: [agentA2.id] },
-        edges: [{ from: agentA1.id, to: agentA2.id }],
-        skills_enabled: true,
-        skills: [hiddenSkillId.toString()],
-      });
+      const hiddenSkillId = uuidv7();
+      await updateAgent(
+        { id: agentA1.id },
+        {
+          avatar: { filepath: '/avatars/a1.png', source: FileSources.local },
+          category: 'general',
+          support_contact: { name: 'Support', email: 'support@example.com' },
+          is_promoted: true,
+          instructions: 'private system instructions',
+          tools: ['execute_code'],
+          actions: ['example.com::action'],
+          model_parameters: { temperature: 0.7 },
+          tool_resources: { file_search: { file_ids: ['file-1'] } },
+          tool_options: { execute_code: { defer_loading: true } },
+          subagents: { enabled: true, agent_ids: [agentA2.id] },
+          edges: [{ from: agentA1.id, to: agentA2.id }],
+        },
+        { skipVersioning: true },
+      );
+      await setAgentSkills(agentA1.id, { skills_enabled: true, skills: [hiddenSkillId] });
 
       mockReq.user.id = userB.toString();
       mockReq.query.requiredPermission = String(PermissionBits.VIEW);
@@ -1718,7 +1652,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       // Create more agents for pagination testing
       const moreAgents = [];
       for (let i = 4; i <= 10; i++) {
-        const agent = await Agent.create({
+        const agent = await createAgent({
           id: `agent_${nanoid(12)}`,
           name: `Agent A${i}`,
           description: `User A agent ${i}`,
@@ -1793,11 +1727,11 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('should return only viewer-accessible skill scope for VIEW list callers', async () => {
-      const visibleSkillId = new mongoose.Types.ObjectId();
-      const hiddenSkillId = new mongoose.Types.ObjectId();
-      await Agent.findByIdAndUpdate(agentA1._id, {
+      const visibleSkillId = uuidv7();
+      const hiddenSkillId = uuidv7();
+      await setAgentSkills(agentA1.id, {
         skills_enabled: true,
-        skills: [visibleSkillId.toString(), hiddenSkillId.toString()],
+        skills: [visibleSkillId, hiddenSkillId],
       });
 
       mockReq.user.id = userB.toString();
@@ -1823,10 +1757,10 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('should omit skill scope for VIEW list callers with no accessible configured skills', async () => {
-      const hiddenSkillId = new mongoose.Types.ObjectId();
-      await Agent.findByIdAndUpdate(agentA1._id, {
+      const hiddenSkillId = uuidv7();
+      await setAgentSkills(agentA1.id, {
         skills_enabled: true,
-        skills: [hiddenSkillId.toString()],
+        skills: [hiddenSkillId],
       });
 
       mockReq.user.id = userB.toString();
@@ -1851,7 +1785,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('should preserve enabled skill scope for VIEW list callers with an empty allowlist', async () => {
-      await Agent.findByIdAndUpdate(agentA1._id, {
+      await setAgentSkills(agentA1.id, {
         skills_enabled: true,
         skills: [],
       });
@@ -1878,11 +1812,11 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('should return raw skill configuration for EDIT list callers', async () => {
-      const visibleSkillId = new mongoose.Types.ObjectId();
-      const hiddenSkillId = new mongoose.Types.ObjectId();
-      await Agent.findByIdAndUpdate(agentA1._id, {
+      const visibleSkillId = uuidv7();
+      const hiddenSkillId = uuidv7();
+      await setAgentSkills(agentA1.id, {
         skills_enabled: true,
-        skills: [visibleSkillId.toString(), hiddenSkillId.toString()],
+        skills: [visibleSkillId, hiddenSkillId],
       });
 
       mockReq.user.id = userB.toString();
@@ -1906,7 +1840,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
     test('should handle promoted filter with ACL', async () => {
       // Create a promoted agent
-      const promotedAgent = await Agent.create({
+      const promotedAgent = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Promoted Agent',
         description: 'A promoted agent',
@@ -1954,7 +1888,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
     test('should respect combined filters with ACL', async () => {
       // Create agents with specific attributes
-      const productivityPromoted = await Agent.create({
+      const productivityPromoted = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Productivity Pro',
         description: 'A promoted productivity agent',
@@ -2003,18 +1937,18 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     let agentWithS3Avatar, agentWithLocalAvatar, agentOwnedByOther;
 
     beforeEach(async () => {
-      await Agent.deleteMany({});
+      await truncateAllTables(t);
       jest.clearAllMocks();
 
       // Reset cache mock
       mockCache.get.mockResolvedValue(false);
       mockCache.set.mockResolvedValue(undefined);
 
-      userA = new mongoose.Types.ObjectId();
-      userB = new mongoose.Types.ObjectId();
+      userA = await seedUser(t.db);
+      userB = await seedUser(t.db);
 
       // Create agent with S3 avatar owned by userA
-      agentWithS3Avatar = await Agent.create({
+      agentWithS3Avatar = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Agent with S3 Avatar',
         description: 'Has S3 avatar',
@@ -2038,7 +1972,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       });
 
       // Create agent with local avatar owned by userA
-      agentWithLocalAvatar = await Agent.create({
+      agentWithLocalAvatar = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Agent with Local Avatar',
         description: 'Has local avatar',
@@ -2062,7 +1996,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       });
 
       // Create agent with S3 avatar owned by userB
-      agentOwnedByOther = await Agent.create({
+      agentOwnedByOther = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Agent Owned By Other',
         description: 'Owned by userB',
@@ -2233,7 +2167,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       // Create 25 agents (should be processed in batches of 20)
       const manyAgents = [];
       for (let i = 0; i < 25; i++) {
-        const agent = await Agent.create({
+        const agent = await createAgent({
           id: `agent_${nanoid(12)}`,
           name: `Agent ${i}`,
           description: `Agent ${i} description`,
@@ -2284,7 +2218,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
       mockCache.get.mockResolvedValue(false);
 
       // Create agent without proper id field (edge case)
-      const agentWithoutId = await Agent.create({
+      const agentWithoutId = await createAgent({
         id: `agent_${nanoid(12)}`,
         name: 'Agent without ID field',
         description: 'Testing',
@@ -2429,9 +2363,9 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     let targetAgent;
 
     beforeEach(async () => {
-      targetAgent = await Agent.create({
+      targetAgent = await createAgent({
         id: `agent_${nanoid()}`,
-        author: new mongoose.Types.ObjectId().toString(),
+        author: await seedUser(t.db),
         name: 'Target Agent',
         provider: 'openai',
         model: 'gpt-4',
@@ -2487,7 +2421,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('updateAgentHandler should return 403 when user lacks VIEW on an edge-referenced agent', async () => {
-      const ownedAgent = await Agent.create({
+      const ownedAgent = await createAgent({
         id: `agent_${nanoid()}`,
         author: mockReq.user.id,
         name: 'Owned Agent',
@@ -2513,7 +2447,7 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
     });
 
     test('updateAgentHandler should succeed when edges field is absent from payload', async () => {
-      const ownedAgent = await Agent.create({
+      const ownedAgent = await createAgent({
         id: `agent_${nanoid()}`,
         author: mockReq.user.id,
         name: 'Owned Agent',

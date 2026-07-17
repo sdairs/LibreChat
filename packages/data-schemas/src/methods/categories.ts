@@ -20,7 +20,7 @@ const options = [
 
 export type CategoryOption = { label: string; value: string };
 
-export function createCategoriesMethods(_mongoose: typeof import('mongoose')): {
+export function createCategoriesMethods(): {
   getCategories: () => Promise<CategoryOption[]>;
 } {
   /**

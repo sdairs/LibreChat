@@ -251,10 +251,7 @@ export interface PromptMethods {
   updatePromptLabels(_id: string, labels: unknown): Promise<{ message: string }>;
 }
 
-export function createPromptMethods(
-  _mongoose: typeof import('mongoose'),
-  deps: PromptDeps,
-): PromptMethods {
+export function createPromptMethods(deps: PromptDeps): PromptMethods {
   const { getSoleOwnedResourceIds } = deps;
 
   /**

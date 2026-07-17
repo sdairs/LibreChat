@@ -127,10 +127,7 @@ function buildInitializedPermissions(
   return merged;
 }
 
-export function createRoleMethods(
-  _mongoose: typeof import('mongoose'),
-  deps: RoleDeps = {},
-): {
+export function createRoleMethods(deps: RoleDeps = {}): {
   listRoles: (options?: {
     limit?: number;
     offset?: number;
@@ -392,10 +389,7 @@ export function createRoleMethods(
       }
 
       const currentPermissions =
-        ((role as unknown as Record<string, unknown>).permissions as Record<
-          string,
-          Record<string, boolean>
-        >) || {};
+        (role.permissions as Record<string, Record<string, boolean>>) || {};
       const updatedPermissions: Record<string, Record<string, boolean>> = { ...currentPermissions };
       let hasChanges = false;
 

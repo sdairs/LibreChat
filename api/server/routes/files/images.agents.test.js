@@ -1,9 +1,8 @@
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
 const { v4: uuidv4 } = require('uuid');
-const { createMethods } = require('@librechat/data-schemas');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 const {
   SystemRoles,
   AccessRoleIds,
@@ -39,59 +38,29 @@ const { processAgentFileUpload } = require('~/server/services/Files/process');
 const router = require('~/server/routes/files/images');
 
 describe('POST /images - Agent Upload Permission Check (Integration)', () => {
-  let mongoServer;
+  let t;
   let authorId;
   let otherUserId;
   let agentCustomId;
-  let User;
-  let Agent;
-  let AclEntry;
-  let methods;
-  let modelsToCleanup = [];
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
-
-    const { createModels } = require('@librechat/data-schemas');
-    const models = createModels(mongoose);
-    modelsToCleanup = Object.keys(models);
-    Object.assign(mongoose.models, models);
-    methods = createMethods(mongoose);
-
-    User = models.User;
-    Agent = models.Agent;
-    AclEntry = models.AclEntry;
-
-    await methods.seedDefaultRoles();
+    t = await createTestDb();
+    setDbForTests(t.app);
   });
 
   afterAll(async () => {
-    const collections = mongoose.connection.collections;
-    for (const key in collections) {
-      await collections[key].deleteMany({});
-    }
-    for (const modelName of modelsToCleanup) {
-      if (mongoose.models[modelName]) {
-        delete mongoose.models[modelName];
-      }
-    }
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await Agent.deleteMany({});
-    await User.deleteMany({});
-    await AclEntry.deleteMany({});
+    await truncateAllTables(t);
+    const db = require('~/models');
+    await db.seedDefaultRoles();
 
-    authorId = new mongoose.Types.ObjectId();
-    otherUserId = new mongoose.Types.ObjectId();
+    authorId = await seedUser(t.db, { username: 'author', email: 'author@test.com' });
+    otherUserId = await seedUser(t.db, { username: 'other', email: 'other@test.com' });
     agentCustomId = `agent_${uuidv4().replace(/-/g, '').substring(0, 21)}`;
-
-    await User.create({ _id: authorId, username: 'author', email: 'author@test.com' });
-    await User.create({ _id: otherUserId, username: 'other', email: 'other@test.com' });
 
     jest.clearAllMocks();
   });

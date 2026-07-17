@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { asc, eq } from 'drizzle-orm';
 
 import type { TestDb } from '../testing/db';
@@ -20,7 +19,7 @@ const TENANT = 'tenant-conversation-tag-spec';
 const run = <T>(fn: () => Promise<T>): Promise<T> => tenantStorage.run({ tenantId: TENANT }, fn);
 
 let t: TestDb;
-const methods = createConversationTagMethods(mongoose);
+const methods = createConversationTagMethods();
 
 const seedConversation = async (userId: string, tags: string[]): Promise<string> => {
   const conversationId = newId();
@@ -297,7 +296,7 @@ describe('ConversationTag methods', () => {
         await seedTag(userId, 'many', 1, 5);
         await seedTag(userId, 'floor', 2, 1);
 
-        await decrementTagCounts(mongoose, userId, ['many', 'many', 'floor', 'floor']);
+        await decrementTagCounts(userId, ['many', 'many', 'floor', 'floor']);
 
         const byTag = new Map((await tagsFor(userId)).map((r) => [r.tag, r.count]));
         expect(byTag.get('many')).toBe(3);

@@ -8,25 +8,35 @@ import { banners } from '../db/schema';
 
 type BannerRow = typeof banners.$inferSelect;
 
-/** Maps a `banners` row to the lean `IBanner` contract (`id` → `_id`, `null` columns dropped). */
-function toBannerDoc(row: BannerRow): IBanner {
-  const doc = {
-    _id: row.id,
-    bannerId: row.bannerId,
-    message: row.message,
-    displayFrom: row.displayFrom,
-    displayTo: row.displayTo,
-    type: row.type,
-    isPublic: row.isPublic,
-    persistable: row.persistable,
-    tenantId: row.tenantId,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  };
-  return stripNulls(doc) as unknown as IBanner;
+/**
+ * Boundary cast mirroring mongoose `.lean<T>()`: a PG row mapped to the lean-doc shape is presented
+ * as the frozen `IBanner` contract (a mongoose `Document` subtype at the type level; a plain object
+ * with a string `_id` at runtime, which is exactly what the frozen surface consumers read).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
 }
 
-export function createBannerMethods(_mongoose: typeof import('mongoose')): {
+/** Maps a `banners` row to the lean `IBanner` contract (`id` → `_id`, `null` columns dropped). */
+function toBannerDoc(row: BannerRow): IBanner {
+  return toLean<IBanner>(
+    stripNulls({
+      _id: row.id,
+      bannerId: row.bannerId,
+      message: row.message,
+      displayFrom: row.displayFrom,
+      displayTo: row.displayTo,
+      type: row.type,
+      isPublic: row.isPublic,
+      persistable: row.persistable,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
+}
+
+export function createBannerMethods(): {
   getBanner: (user?: IUser | null) => Promise<IBanner | null>;
 } {
   /**

@@ -57,8 +57,8 @@ beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
 
-  aclMethods = createAclEntryMethods(mongoose);
-  methods = createSkillMethods(mongoose, {
+  aclMethods = createAclEntryMethods();
+  methods = createSkillMethods({
     removeAllPermissions: async ({ resourceType, resourceId }) => {
       await aclMethods.deleteAclEntries({ resourceType, resourceId });
     },
@@ -624,7 +624,7 @@ describe('Skill CRUD methods', () => {
     const { skill } = await methods.createSkill(makeSkillInput({ name: 'case-skill' }));
     const canonical = skill._id.toString();
 
-    const filtered = await filterExistingSkillIds(mongoose, [canonical.toUpperCase()]);
+    const filtered = await filterExistingSkillIds([canonical.toUpperCase()]);
     expect(filtered).toEqual([canonical]);
   });
 

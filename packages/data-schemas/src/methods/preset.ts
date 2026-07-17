@@ -131,7 +131,7 @@ function settingsMergeExpr(settings: Record<string, unknown>): SQL {
   return sql`coalesce(${presets.settings}, '{}'::jsonb) || ${JSON.stringify(settings)}::jsonb`;
 }
 
-export function createPresetMethods(_mongoose: typeof import('mongoose')): {
+export function createPresetMethods(): {
   getPreset: (user: string, presetId: string) => Promise<IPreset | { message: string } | null>;
   getPresets: (user: string, filter?: PresetFilter) => Promise<IPreset[] | { message: string }>;
   savePreset: (

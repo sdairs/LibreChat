@@ -1,5 +1,3 @@
-import mongoose from 'mongoose';
-
 import type { TestDb } from '../testing';
 
 import { createTestDb, truncateAllTables } from '../testing';
@@ -7,7 +5,7 @@ import { setDbForTests, getInsertTenantId } from '../db';
 import { createCategoriesMethods } from './categories';
 import { categories } from '../db/schema';
 
-const { getCategories } = createCategoriesMethods(mongoose);
+const { getCategories } = createCategoriesMethods();
 
 const DEFAULT_VALUES = [
   'idea',

@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 import { PrincipalType } from 'librechat-data-provider';
 
@@ -54,7 +53,7 @@ async function seedRole(name: string, description?: string): Promise<void> {
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createUserGroupMethods(mongoose);
+  methods = createUserGroupMethods();
 });
 
 afterAll(async () => {

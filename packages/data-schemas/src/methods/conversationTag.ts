@@ -58,14 +58,9 @@ function toConversationTagDoc(row: ConversationTagRow): LeanConversationTag {
  * conversation's duplicate tag entries. Counts are clamped at zero (`GREATEST(0, …)`) to tolerate
  * any pre-existing drift. Errors are swallowed (best-effort, mirrors the former bulk-write catch).
  *
- * Exported standalone and invoked from `conversation.ts` `deleteConvos` — the leading store handle
- * param is retained (unused) so that cross-domain call seam stays byte-identical.
+ * Exported standalone and invoked from `conversation.ts` `deleteConvos`.
  */
-export async function decrementTagCounts(
-  _mongoose: typeof import('mongoose'),
-  user: string,
-  tags: string[],
-): Promise<void> {
+export async function decrementTagCounts(user: string, tags: string[]): Promise<void> {
   if (!tags.length) {
     return;
   }
@@ -95,7 +90,7 @@ export async function decrementTagCounts(
   }
 }
 
-export function createConversationTagMethods(_mongoose: typeof import('mongoose')): {
+export function createConversationTagMethods(): {
   getConversationTags: (user: string) => Promise<LeanConversationTag[]>;
   createConversationTag: (
     user: string,

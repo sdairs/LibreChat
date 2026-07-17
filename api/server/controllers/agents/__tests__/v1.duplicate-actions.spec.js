@@ -1,3 +1,7 @@
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
+const { actionDelimiter } = require('librechat-data-provider');
+
 jest.mock('~/server/services/PermissionService', () => ({
   findPubliclyAccessibleResources: jest.fn(),
   findAccessibleResources: jest.fn(),
@@ -10,62 +14,48 @@ jest.mock('~/server/services/Config', () => ({
   getMCPServerTools: jest.fn(),
 }));
 
-const mongoose = require('mongoose');
-const { actionDelimiter } = require('librechat-data-provider');
-const { agentSchema, actionSchema } = require('@librechat/data-schemas');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { createAgent, updateAction, getActions } = require('~/models');
 const { duplicateAgent } = require('../v1');
 
-let mongoServer;
+let t;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-  if (!mongoose.models.Agent) {
-    mongoose.model('Agent', agentSchema);
-  }
-  if (!mongoose.models.Action) {
-    mongoose.model('Action', actionSchema);
-  }
-  await mongoose.connect(mongoUri);
+  t = await createTestDb();
+  setDbForTests(t.app);
 }, 20000);
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.models.Agent.deleteMany({});
-  await mongoose.models.Action.deleteMany({});
+  await truncateAllTables(t);
 });
 
 describe('duplicateAgentHandler — action domain extraction', () => {
   it('builds duplicated action entries using metadata.domain, not action_id', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const originalAgentId = `agent_original`;
 
-    const agent = await mongoose.models.Agent.create({
+    const agent = await createAgent({
       id: originalAgentId,
       name: 'Test Agent',
-      author: userId.toString(),
+      author: userId,
       provider: 'openai',
       model: 'gpt-4',
       tools: [],
       actions: [`api.example.com${actionDelimiter}act_original`],
-      versions: [{ name: 'Test Agent', createdAt: new Date(), updatedAt: new Date() }],
     });
 
-    await mongoose.models.Action.create({
-      user: userId,
-      action_id: 'act_original',
-      agent_id: originalAgentId,
-      metadata: { domain: 'api.example.com' },
-    });
+    await updateAction(
+      { action_id: 'act_original', agent_id: originalAgentId, user: userId },
+      { metadata: { domain: 'api.example.com' } },
+    );
 
     const req = {
       params: { id: agent.id },
-      user: { id: userId.toString() },
+      user: { id: userId },
     };
     const res = {
       status: jest.fn().mockReturnThis(),
@@ -79,7 +69,7 @@ describe('duplicateAgentHandler — action domain extraction', () => {
     const { agent: newAgent, actions: newActions } = res.json.mock.calls[0][0];
 
     expect(newAgent.id).not.toBe(originalAgentId);
-    expect(String(newAgent.author)).toBe(userId.toString());
+    expect(String(newAgent.author)).toBe(userId);
     expect(newActions).toHaveLength(1);
     expect(newActions[0].metadata.domain).toBe('api.example.com');
     expect(newActions[0].agent_id).toBe(newAgent.id);
@@ -91,7 +81,7 @@ describe('duplicateAgentHandler — action domain extraction', () => {
       expect(actionId).not.toBe('act_original');
     }
 
-    const allActions = await mongoose.models.Action.find({}).lean();
+    const allActions = await getActions({}, true);
     expect(allActions).toHaveLength(2);
 
     const originalAction = allActions.find((a) => a.action_id === 'act_original');
@@ -103,35 +93,34 @@ describe('duplicateAgentHandler — action domain extraction', () => {
   });
 
   it('strips sensitive metadata fields from duplicated actions', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const originalAgentId = 'agent_sensitive';
 
-    await mongoose.models.Agent.create({
+    await createAgent({
       id: originalAgentId,
       name: 'Sensitive Agent',
-      author: userId.toString(),
+      author: userId,
       provider: 'openai',
       model: 'gpt-4',
       tools: [],
       actions: [`secure.api.com${actionDelimiter}act_secret`],
-      versions: [{ name: 'Sensitive Agent', createdAt: new Date(), updatedAt: new Date() }],
     });
 
-    await mongoose.models.Action.create({
-      user: userId,
-      action_id: 'act_secret',
-      agent_id: originalAgentId,
-      metadata: {
-        domain: 'secure.api.com',
-        api_key: 'sk-secret-key-12345',
-        oauth_client_id: 'client_id_xyz',
-        oauth_client_secret: 'client_secret_xyz',
+    await updateAction(
+      { action_id: 'act_secret', agent_id: originalAgentId, user: userId },
+      {
+        metadata: {
+          domain: 'secure.api.com',
+          api_key: 'sk-secret-key-12345',
+          oauth_client_id: 'client_id_xyz',
+          oauth_client_secret: 'client_secret_xyz',
+        },
       },
-    });
+    );
 
     const req = {
       params: { id: originalAgentId },
-      user: { id: userId.toString() },
+      user: { id: userId },
     };
     const res = {
       status: jest.fn().mockReturnThis(),
@@ -142,18 +131,15 @@ describe('duplicateAgentHandler — action domain extraction', () => {
 
     expect(res.status).toHaveBeenCalledWith(201);
 
-    const duplicatedAction = await mongoose.models.Action.findOne({
-      agent_id: { $ne: originalAgentId },
-    }).lean();
+    const allActions = await getActions({}, true);
+    const duplicatedAction = allActions.find((a) => a.agent_id !== originalAgentId);
 
     expect(duplicatedAction.metadata.domain).toBe('secure.api.com');
     expect(duplicatedAction.metadata.api_key).toBeUndefined();
     expect(duplicatedAction.metadata.oauth_client_id).toBeUndefined();
     expect(duplicatedAction.metadata.oauth_client_secret).toBeUndefined();
 
-    const originalAction = await mongoose.models.Action.findOne({
-      action_id: 'act_secret',
-    }).lean();
+    const originalAction = allActions.find((a) => a.action_id === 'act_secret');
     expect(originalAction.metadata.api_key).toBe('sk-secret-key-12345');
   });
 });

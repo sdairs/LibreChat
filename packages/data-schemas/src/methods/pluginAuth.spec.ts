@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { and, eq } from 'drizzle-orm';
 
 import type { TestDb } from '../testing';
@@ -14,7 +13,7 @@ const {
   updatePluginAuth,
   deletePluginAuth,
   deleteAllUserPluginAuths,
-} = createPluginAuthMethods(mongoose);
+} = createPluginAuthMethods();
 
 let t: TestDb;
 let userId: string;

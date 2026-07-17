@@ -387,7 +387,7 @@ export interface MessageMethods {
   deleteMessages(filter: MessageDeleteFilter): Promise<DeleteResultSummary>;
 }
 
-export function createMessageMethods(_mongoose: typeof import('mongoose')): MessageMethods {
+export function createMessageMethods(): MessageMethods {
   /** Computes the retention deadline, falling back to a default date on failure. */
   function computeExpiration(
     interfaceConfig: AppConfig['interfaceConfig'] | undefined,

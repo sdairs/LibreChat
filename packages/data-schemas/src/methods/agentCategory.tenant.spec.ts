@@ -1,5 +1,3 @@
-import mongoose from 'mongoose';
-
 import type { TestDb } from '~/testing';
 
 import { tenantStorage } from '~/config/tenantContext';
@@ -37,7 +35,7 @@ async function seedCategory(tenantId: string, value: string): Promise<void> {
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createAgentCategoryMethods(mongoose);
+  methods = createAgentCategoryMethods();
 });
 
 afterAll(async () => {

@@ -55,12 +55,8 @@ function extractSessionId(sessionId: string | { sessionId: string }): string {
     : sessionId;
 }
 
-/**
- * Factory function that takes the (now unused) mongoose instance and returns the session methods,
- * ported to Postgres. The `mongoose` param is retained for the frozen `createMethods` wiring and
- * is dropped by the final P2 cleanup agent.
- */
-export function createSessionMethods(_mongoose: typeof import('mongoose')): {
+/** Factory function that returns the Postgres-backed session methods. */
+export function createSessionMethods(): {
   findSession: (
     params: t.SessionSearchParams,
     options?: t.SessionQueryOptions,

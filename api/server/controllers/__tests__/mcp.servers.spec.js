@@ -1,16 +1,12 @@
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const { SystemCapabilities } = require('@librechat/data-schemas');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests, SystemCapabilities } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 const {
   SystemRoles,
   ResourceType,
   AccessRoleIds,
   PrincipalType,
 } = require('librechat-data-provider');
-
-jest.mock('@librechat/data-schemas', () => ({
-  ...jest.requireActual('@librechat/data-schemas'),
-}));
 
 jest.mock('~/server/services/GraphApiService', () => ({
   entraIdPrincipalFeatureEnabled: jest.fn().mockReturnValue(false),
@@ -43,14 +39,23 @@ jest.mock('~/server/services/Config', () => ({
   getMCPServerTools: jest.fn(),
 }));
 
+/**
+ * The capability probe (`hasCapability`) is captured by reference inside the controller at module
+ * load, so a post-load spy on `~/models` would never intercept it. Wrap the real `hasCapability`
+ * in a counting mock instead — the assertions only care how many times the probe fires.
+ */
+const mockHasCapability = jest.fn();
+jest.mock('~/server/middleware/roles/capabilities', () => {
+  const actual = jest.requireActual('~/server/middleware/roles/capabilities');
+  mockHasCapability.mockImplementation((...args) => actual.hasCapability(...args));
+  return { ...actual, hasCapability: (...args) => mockHasCapability(...args) };
+});
+
 const { getMCPServersList, getMCPServerById } = require('~/server/controllers/mcp');
 const { grantPermission } = require('~/server/services/PermissionService');
-const { seedDefaultRoles } = require('~/models');
+const { seedDefaultRoles, grantCapability } = require('~/models');
 
-let mongoServer;
-let SystemGrant;
-let AclEntry;
-let User;
+let t;
 
 const yamlConfig = {
   type: 'streamable-http',
@@ -80,57 +85,34 @@ const createDbConfig = (dbId) => ({
 });
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-
-  const { createModels } = jest.requireActual('@librechat/data-schemas');
-  createModels(mongoose);
-  const dbModels = require('~/db/models');
-  Object.assign(mongoose.models, dbModels);
-  SystemGrant = dbModels.SystemGrant;
-  AclEntry = dbModels.AclEntry;
-  User = dbModels.User;
-
-  await seedDefaultRoles();
-});
+  t = await createTestDb();
+  setDbForTests(t.app);
+}, 20000);
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
-
-let existsSpy;
 
 beforeEach(async () => {
-  await SystemGrant.deleteMany({});
-  await AclEntry.deleteMany({});
-  await User.deleteMany({});
+  await truncateAllTables(t);
+  await seedDefaultRoles();
   mockResolveAllMcpConfigs.mockReset();
   mockRegistryInstance.getServerConfig.mockReset();
-  existsSpy = jest.spyOn(SystemGrant, 'exists');
-});
-
-afterEach(() => {
-  existsSpy.mockRestore();
+  mockHasCapability.mockClear();
 });
 
 const seedManageMcpGrant = async (role = SystemRoles.ADMIN) => {
-  await SystemGrant.create({
+  await grantCapability({
     principalType: PrincipalType.ROLE,
     principalId: role,
     capability: SystemCapabilities.MANAGE_MCP_SERVERS,
-    grantedAt: new Date(),
   });
 };
 
 const createUser = async (role = SystemRoles.USER) => {
-  const user = await User.create({
-    name: 'Test User',
-    email: `user-${new mongoose.Types.ObjectId().toString()}@example.com`,
-    provider: 'local',
-    role,
-  });
-  return { id: user._id.toString(), role, idOnTheSource: null };
+  const id = await seedUser(t.db, { role });
+  return { id, role, idOnTheSource: null };
 };
 
 describe('getMCPServersList', () => {
@@ -142,7 +124,7 @@ describe('getMCPServersList', () => {
     const res = createRes();
     await getMCPServersList({ user: reqUser }, res);
 
-    expect(existsSpy).not.toHaveBeenCalled();
+    expect(mockHasCapability).not.toHaveBeenCalled();
     const payload = res.json.mock.calls[0][0];
     expect(payload.yamlServer.title).toBe('YAML Server');
     expect(payload.yamlServer.url).toBeUndefined();
@@ -156,14 +138,14 @@ describe('getMCPServersList', () => {
     const res = createRes();
     await getMCPServersList({ user: reqUser }, res);
 
-    expect(existsSpy).not.toHaveBeenCalled();
+    expect(mockHasCapability).not.toHaveBeenCalled();
     expect(res.json).toHaveBeenCalledWith({});
   });
 
   it('applies the capability bypass to all servers when a DB-backed server is present', async () => {
     await seedManageMcpGrant();
     const reqUser = await createUser(SystemRoles.ADMIN);
-    const dbId = new mongoose.Types.ObjectId();
+    const dbId = uuidv7();
     mockResolveAllMcpConfigs.mockResolvedValue({
       dbServer: createDbConfig(dbId),
       yamlServer: { ...yamlConfig },
@@ -172,7 +154,7 @@ describe('getMCPServersList', () => {
     const res = createRes();
     await getMCPServersList({ user: reqUser }, res);
 
-    expect(existsSpy).toHaveBeenCalledTimes(1);
+    expect(mockHasCapability).toHaveBeenCalledTimes(1);
     const payload = res.json.mock.calls[0][0];
     expect(payload.dbServer.url).toBe('https://user.example.com/mcp');
     expect(payload.yamlServer.url).toBe('https://internal.example.com/mcp');
@@ -180,7 +162,7 @@ describe('getMCPServersList', () => {
 
   it('falls back to ACL EDIT for DB-backed servers without the capability', async () => {
     const reqUser = await createUser();
-    const dbId = new mongoose.Types.ObjectId();
+    const dbId = uuidv7();
     await grantPermission({
       principalType: PrincipalType.USER,
       principalId: reqUser.id,
@@ -197,7 +179,7 @@ describe('getMCPServersList', () => {
     const res = createRes();
     await getMCPServersList({ user: reqUser }, res);
 
-    expect(existsSpy).toHaveBeenCalledTimes(1);
+    expect(mockHasCapability).toHaveBeenCalledTimes(1);
     const payload = res.json.mock.calls[0][0];
     expect(payload.dbServer.url).toBe('https://user.example.com/mcp');
     expect(payload.yamlServer.url).toBeUndefined();
@@ -205,7 +187,7 @@ describe('getMCPServersList', () => {
 
   it('leaves DB-backed servers redacted for viewer-only ACL', async () => {
     const reqUser = await createUser();
-    const dbId = new mongoose.Types.ObjectId();
+    const dbId = uuidv7();
     await grantPermission({
       principalType: PrincipalType.USER,
       principalId: reqUser.id,
@@ -219,7 +201,7 @@ describe('getMCPServersList', () => {
     const res = createRes();
     await getMCPServersList({ user: reqUser }, res);
 
-    expect(existsSpy).toHaveBeenCalledTimes(1);
+    expect(mockHasCapability).toHaveBeenCalledTimes(1);
     const payload = res.json.mock.calls[0][0];
     expect(payload.dbServer.title).toBe('DB Server');
     expect(payload.dbServer.url).toBeUndefined();
@@ -235,7 +217,7 @@ describe('getMCPServerById', () => {
     const res = createRes();
     await getMCPServerById({ user: reqUser, params: { serverName: 'yamlServer' } }, res);
 
-    expect(existsSpy).toHaveBeenCalledTimes(1);
+    expect(mockHasCapability).toHaveBeenCalledTimes(1);
     expect(res.status).toHaveBeenCalledWith(200);
     const payload = res.json.mock.calls[0][0];
     expect(payload.url).toBe('https://internal.example.com/mcp');
@@ -249,7 +231,7 @@ describe('getMCPServerById', () => {
     const res = createRes();
     await getMCPServerById({ user: reqUser, params: { serverName: 'yamlServer' } }, res);
 
-    expect(existsSpy).toHaveBeenCalledTimes(1);
+    expect(mockHasCapability).toHaveBeenCalledTimes(1);
     const payload = res.json.mock.calls[0][0];
     expect(payload.url).toBeUndefined();
     expect(payload.oauth.authorization_url).toBeUndefined();

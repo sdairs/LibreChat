@@ -1,5 +1,3 @@
-import mongoose from 'mongoose';
-
 import type { TestDb } from '~/testing';
 
 import { createTestDb, seedUser, truncateAllTables } from '~/testing';
@@ -48,7 +46,7 @@ async function seedGroup(data: GroupSeed): Promise<typeof groups.$inferSelect> {
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createUserGroupMethods(mongoose);
+  methods = createUserGroupMethods();
 });
 
 afterAll(async () => {

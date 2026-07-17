@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { DrizzleQueryError } from 'drizzle-orm/errors';
 import { EToolResources, FileContext } from 'librechat-data-provider';
 
@@ -31,7 +30,7 @@ describe('File Methods', () => {
   beforeAll(async () => {
     t = await createTestDb();
     setDbForTests(t.app);
-    fileMethods = createFileMethods(mongoose);
+    fileMethods = createFileMethods();
   });
 
   afterAll(async () => {

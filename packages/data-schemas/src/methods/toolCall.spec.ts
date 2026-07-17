@@ -1,5 +1,3 @@
-import mongoose from 'mongoose';
-
 import type { TestDb } from '~/testing';
 import type { IToolCallData, ToolCallMethods } from './toolCall';
 
@@ -25,7 +23,7 @@ function makeData(user: string, overrides: Partial<IToolCallData> = {}): IToolCa
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createToolCallMethods(mongoose);
+  methods = createToolCallMethods();
 });
 
 afterAll(async () => {

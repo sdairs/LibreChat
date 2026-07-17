@@ -1,42 +1,24 @@
 import { ResourceType, PermissionBits } from 'librechat-data-provider';
-import {
-  getTenantId,
-  runAsSystem,
-  tenantStorage,
-  activeExpirationFilter,
-} from '@librechat/data-schemas';
+import { createMethods, getTenantId, runAsSystem, tenantStorage } from '@librechat/data-schemas';
 import type { Request, Response, NextFunction } from 'express';
 import type { IUser } from '@librechat/data-schemas';
-import type { Types, Model } from 'mongoose';
 import { AccessControlService } from '~/acl/accessControlService';
-import { autoMigrateLegacyLink } from './service';
 import { isEnabled } from '~/utils';
-
-interface RawSharedLink {
-  _id?: Types.ObjectId;
-  conversationId: string;
-  title?: string;
-  user?: string;
-  shareId?: string;
-  tenantId?: string;
-  isPublic?: boolean;
-  expiredAt?: Date;
-}
 
 export interface SharedLinkAccessDeps {
   mongoose: typeof import('mongoose');
   aclService?: AccessControlService;
 }
 
-function isAutoMigrateEnabled(): boolean {
-  // Fallback for legacy rows missed by the explicit shared-link permissions migration.
-  const val = process.env.SHARED_LINKS_AUTO_MIGRATE;
-  return val === undefined || isEnabled(val);
+interface ResolvedShare {
+  _id: string;
+  tenantId: string;
 }
 
 export function createSharedLinkAccessMiddleware(deps: SharedLinkAccessDeps) {
   const { mongoose: mg } = deps;
   const aclService = deps.aclService ?? new AccessControlService(mg);
+  const methods = createMethods(mg);
 
   async function hasPublicViewPermission(resourceId: string): Promise<boolean> {
     return aclService.hasPublicAccess({
@@ -51,60 +33,40 @@ export function createSharedLinkAccessMiddleware(deps: SharedLinkAccessDeps) {
     next: NextFunction,
   ): Promise<void> {
     const { shareId } = req.params;
-    if (!shareId) {
+    if (!shareId || typeof shareId !== 'string') {
       res.status(400).json({ message: 'Missing shareId' });
       return;
     }
 
     const viewerTenantId = getTenantId();
-    const SharedLink = mg.models.SharedLink as Model<RawSharedLink>;
-    const findShare = async () =>
-      (await SharedLink.findOne({
-        shareId,
-        ...activeExpirationFilter<RawSharedLink>(),
-      }).lean()) as RawSharedLink | null;
+    const findShare = (): Promise<ResolvedShare | null> => methods.getSharedLinkForAccess(shareId);
     // Resolve by the (globally unique, secret) shareId under the viewer's tenant
     // first, then fall back to a system-wide lookup so a share owned by another
     // tenant — e.g. a public link opened by an authenticated user from a
     // different tenant — still resolves. Access remains gated by the ACL check
     // below, which runs under the share's own tenant, so this only broadens the
     // lookup, never the authorization.
-    let rawShare = viewerTenantId ? await findShare() : await runAsSystem(findShare);
-    if (!rawShare && viewerTenantId) {
-      rawShare = await runAsSystem(findShare);
+    let share = viewerTenantId ? await findShare() : await runAsSystem(findShare);
+    if (!share && viewerTenantId) {
+      share = await runAsSystem(findShare);
     }
 
-    if (!rawShare) {
+    if (!share) {
       res.status(404).json({ message: 'Shared link not found' });
       return;
     }
 
-    const resourceId = rawShare._id?.toString();
-    if (!resourceId) {
-      res.status(404).json({ message: 'Shared link not found' });
-      return;
-    }
-
+    const resourceId = share._id;
     const user = req.user as IUser | undefined;
 
     const runWithTenant = async (fn: () => Promise<void>): Promise<void> => {
-      if (rawShare.tenantId) {
-        return tenantStorage.run({ tenantId: rawShare.tenantId }, fn);
+      if (share.tenantId) {
+        return tenantStorage.run({ tenantId: share.tenantId }, fn);
       }
       return runAsSystem(fn);
     };
 
     await runWithTenant(async () => {
-      const isLegacy = 'isPublic' in rawShare;
-
-      if (isLegacy) {
-        if (!isAutoMigrateEnabled()) {
-          res.status(403).json({ message: 'Legacy shared link requires migration' });
-          return;
-        }
-        await autoMigrateLegacyLink(rawShare);
-      }
-
       const publicGranted = await hasPublicViewPermission(resourceId);
 
       if (publicGranted) {
@@ -140,7 +102,7 @@ export function createSharedLinkAccessMiddleware(deps: SharedLinkAccessDeps) {
         // Trust the viewer's role only for a same-tenant view, comparing the share
         // tenant to the user's own tenantId (the ALS context is absent on cookie-auth
         // file requests). null suppresses the ROLE principal for cross-tenant views.
-        role: rawShare.tenantId === user.tenantId ? user.role : null,
+        role: share.tenantId === user.tenantId ? user.role : null,
         resourceType: ResourceType.SHARED_LINK,
         resourceId,
         requiredPermission: PermissionBits.VIEW,

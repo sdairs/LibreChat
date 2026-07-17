@@ -1,15 +1,15 @@
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const { createModels, createMethods } = require('@librechat/data-schemas');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 const { PrincipalType, SystemRoles } = require('librechat-data-provider');
 
 /**
  * Integration test for the admin grants routes.
  *
  * Validates the full Express wiring: route registration → middleware →
- * handler → real MongoDB. Auth middleware is injected (matching the repo
+ * handler → real Postgres. Auth middleware is injected (matching the repo
  * pattern in keys.spec.js) so we can control the caller identity without
  * a real JWT, while the handler DI deps use real DB methods.
  */
@@ -22,33 +22,25 @@ jest.mock('~/server/middleware/roles/capabilities', () => ({
   requireCapability: () => (_req, _res, next) => next(),
 }));
 
-let mongoServer;
-let db;
+const db = require('~/models');
+
+let t;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  createModels(mongoose);
-  db = createMethods(mongoose);
-  await db.seedSystemGrants();
-  await db.initializeRoles();
-  await db.seedDefaultRoles();
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
-afterEach(async () => {
-  const SystemGrant = mongoose.models.SystemGrant;
-  // Clean non-seed grants (keep admin seed)
-  await SystemGrant.deleteMany({
-    $or: [
-      { principalId: { $ne: SystemRoles.ADMIN } },
-      { principalType: { $ne: PrincipalType.ROLE } },
-    ],
-  });
+beforeEach(async () => {
+  await truncateAllTables(t);
+  await db.seedSystemGrants();
+  await db.initializeRoles();
+  await db.seedDefaultRoles();
 });
 
 function createApp(user) {
@@ -87,12 +79,18 @@ function createApp(user) {
 }
 
 describe('Admin Grants Routes — Integration', () => {
-  const adminUserId = new mongoose.Types.ObjectId();
+  const adminUserId = uuidv7();
   const adminUser = {
     _id: adminUserId,
-    id: adminUserId.toString(),
+    id: adminUserId,
     role: SystemRoles.ADMIN,
   };
+
+  // `system_grants.granted_by` is a real FK (SET NULL) to `users`, so the acting admin must be a
+  // real row before the assign handler stamps `grantedBy` with its id.
+  beforeEach(async () => {
+    await seedUser(t.db, { id: adminUserId, role: SystemRoles.ADMIN, email: 'grants-admin@test.local' });
+  });
 
   it('GET / returns seeded admin grants', async () => {
     const app = createApp(adminUser);

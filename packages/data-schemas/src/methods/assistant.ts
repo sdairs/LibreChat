@@ -165,7 +165,7 @@ function applyProjection(record: Record<string, unknown>, select: AssistantSelec
   }
 }
 
-export function createAssistantMethods(_mongoose: typeof import('mongoose')): {
+export function createAssistantMethods(): {
   updateAssistantDoc: (
     searchParams: FilterQuery<IAssistant>,
     updateData: Partial<IAssistant>,

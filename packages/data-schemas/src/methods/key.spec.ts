@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { ErrorTypes } from 'librechat-data-provider';
 import { and, eq } from 'drizzle-orm';
 
@@ -25,7 +24,7 @@ const TENANT = 'tenant-key-spec';
 const run = <T>(fn: () => Promise<T>): Promise<T> => tenantStorage.run({ tenantId: TENANT }, fn);
 
 let t: TestDb;
-const methods = createKeyMethods(mongoose);
+const methods = createKeyMethods();
 const newUser = () => seedUser(getDb());
 
 const rowFor = (userId: string, name: string) =>

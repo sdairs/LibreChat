@@ -97,7 +97,7 @@ function principalCondition(principalType: PrincipalType, principalId: string): 
   return and(eq(configs.principalType, principalType), eq(configs.principalId, principalId)) as SQL;
 }
 
-export function createConfigMethods(_mongoose: typeof import('mongoose')): {
+export function createConfigMethods(): {
   listAllConfigs: (filter?: { isActive?: boolean }, db?: DbClient) => Promise<IConfig[]>;
   findConfigByPrincipal: (
     principalType: PrincipalType,

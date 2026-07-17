@@ -45,8 +45,8 @@ function toMemoryDoc(row: MemoryRow): t.IMemoryEntryLean {
 const partitionCondition = (agentId?: string) =>
   agentId == null ? isNull(memories.agentId) : eq(memories.agentId, agentId);
 
-// Factory function that takes mongoose instance and returns the methods
-export function createMemoryMethods(_mongoose: typeof import('mongoose')): {
+// Factory function that returns the Postgres-backed memory methods
+export function createMemoryMethods(): {
   setMemory: ({
     userId,
     key,

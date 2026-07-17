@@ -153,7 +153,7 @@ function summarizeCredential(
   };
 }
 
-export function createSkillSyncMethods(_mongoose: typeof import('mongoose')): SkillSyncMethods {
+export function createSkillSyncMethods(): SkillSyncMethods {
   /** Read-scope predicate: an explicit tenant matches its own rows; absent tenant matches `''`. */
   function statusTenant(tenantId?: string): SQL {
     return eq(skillSyncStatuses.tenantId, tenantId ?? '');

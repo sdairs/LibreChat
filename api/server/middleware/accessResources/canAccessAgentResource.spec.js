@@ -1,41 +1,29 @@
-const mongoose = require('mongoose');
-const { ResourceType, PrincipalType, PrincipalModel } = require('librechat-data-provider');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
+const { ResourceType, PrincipalType } = require('librechat-data-provider');
 const { canAccessAgentResource } = require('./canAccessAgentResource');
-const { User, Role, AclEntry } = require('~/db/models');
-const { createAgent } = require('~/models');
+const { createAgent, grantPermission } = require('~/models');
 
 describe('canAccessAgentResource middleware', () => {
-  let mongoServer;
+  let t;
   let req, res, next;
-  let testUser;
+  let testUserId;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
+    t = await createTestDb();
+    setDbForTests(t.app);
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await mongoose.connection.dropDatabase();
-    await Role.create({
-      name: 'test-role',
-      permissions: {
-        AGENTS: {
-          USE: true,
-          CREATE: true,
-          SHARE: true,
-        },
-      },
-    });
+    await truncateAllTables(t);
 
-    // Create a test user
-    testUser = await User.create({
+    // Create a test user (real FK-backed row — agents.author / acl_entries.granted_by are real FKs)
+    testUserId = await seedUser(t.db, {
       email: 'test@example.com',
       name: 'Test User',
       username: 'testuser',
@@ -43,7 +31,7 @@ describe('canAccessAgentResource middleware', () => {
     });
 
     req = {
-      user: { id: testUser._id, role: testUser.role },
+      user: { id: testUserId, role: 'test-role' },
       params: {},
     };
     res = {
@@ -92,19 +80,18 @@ describe('canAccessAgentResource middleware', () => {
         name: 'Test Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entry for the author (owner permissions)
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 15, // All permissions (1+2+4+8)
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        15, // All permissions (1+2+4+8)
+        testUserId,
+      );
 
       req.params.id = agent.id;
 
@@ -117,7 +104,7 @@ describe('canAccessAgentResource middleware', () => {
 
     test('should deny access when user is not the author and has no ACL entry', async () => {
       // Create an agent owned by a different user
-      const otherUser = await User.create({
+      const otherUserId = await seedUser(t.db, {
         email: 'other@example.com',
         name: 'Other User',
         username: 'otheruser',
@@ -129,19 +116,18 @@ describe('canAccessAgentResource middleware', () => {
         name: 'Other User Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
       });
 
       // Create ACL entry for the other user (owner)
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: otherUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 15, // All permissions
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        otherUserId,
+        ResourceType.AGENT,
+        agent._id,
+        15, // All permissions
+        otherUserId,
+      );
 
       req.params.id = agent.id;
 
@@ -158,7 +144,7 @@ describe('canAccessAgentResource middleware', () => {
 
     test('should allow access when user has ACL entry with sufficient permissions', async () => {
       // Create an agent owned by a different user
-      const otherUser = await User.create({
+      const otherUserId = await seedUser(t.db, {
         email: 'other2@example.com',
         name: 'Other User 2',
         username: 'otheruser2',
@@ -170,19 +156,18 @@ describe('canAccessAgentResource middleware', () => {
         name: 'Shared Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
       });
 
       // Create ACL entry granting view permission to test user
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 1, // VIEW permission
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        1, // VIEW permission
+        otherUserId,
+      );
 
       req.params.id = agent.id;
 
@@ -195,7 +180,7 @@ describe('canAccessAgentResource middleware', () => {
 
     test('should deny access when ACL permissions are insufficient', async () => {
       // Create an agent owned by a different user
-      const otherUser = await User.create({
+      const otherUserId = await seedUser(t.db, {
         email: 'other3@example.com',
         name: 'Other User 3',
         username: 'otheruser3',
@@ -207,19 +192,18 @@ describe('canAccessAgentResource middleware', () => {
         name: 'Limited Access Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
       });
 
       // Create ACL entry granting only view permission
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 1, // VIEW permission only
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        1, // VIEW permission only
+        otherUserId,
+      );
 
       req.params.id = agent.id;
 
@@ -254,19 +238,18 @@ describe('canAccessAgentResource middleware', () => {
         name: 'Custom Param Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entry for the author
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 15, // All permissions
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        15, // All permissions
+        testUserId,
+      );
 
       req.params.agent_id = agent.id; // Using custom param name
 
@@ -290,19 +273,18 @@ describe('canAccessAgentResource middleware', () => {
         name: 'Permission Test Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entry with all permissions for the owner
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 15, // All permissions (1+2+4+8)
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        15, // All permissions (1+2+4+8)
+        testUserId,
+      );
 
       req.params.id = agent.id;
     });
@@ -349,20 +331,19 @@ describe('canAccessAgentResource middleware', () => {
         name: 'Integration Test Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: testUser._id,
+        author: testUserId,
         description: 'Testing integration',
       });
 
       // Create ACL entry for the author
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 15, // All permissions
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        15, // All permissions
+        testUserId,
+      );
 
       req.params.id = agentId;
 

@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { and, eq } from 'drizzle-orm';
 
 import type { TestDb } from '~/testing';
@@ -35,7 +34,7 @@ async function getRow(
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createPresetMethods(mongoose);
+  methods = createPresetMethods();
 });
 
 afterAll(async () => {

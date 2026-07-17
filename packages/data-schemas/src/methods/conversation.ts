@@ -280,7 +280,6 @@ export interface ConversationMethods {
 }
 
 export function createConversationMethods(
-  mongoose: typeof import('mongoose'),
   messageMethods?: Pick<MessageMethods, 'getMessages' | 'deleteMessages'>,
 ): ConversationMethods {
   function getDeleteMessages(): MessageMethods['deleteMessages'] {
@@ -682,7 +681,7 @@ export function createConversationMethods(
     const projectMembershipChanged = flags.previousChatProjectId !== newChatProjectId;
 
     if (projectMembershipChanged && flags.previousChatProjectId) {
-      await refreshChatProjectStatsForUser(mongoose, userId, flags.previousChatProjectId);
+      await refreshChatProjectStatsForUser(userId, flags.previousChatProjectId);
     }
 
     if (!row.chatProjectId) {
@@ -706,11 +705,10 @@ export function createConversationMethods(
       isConversationHidden;
 
     if (shouldRefreshProjectStats) {
-      await refreshChatProjectStatsForUser(mongoose, userId, row.chatProjectId);
+      await refreshChatProjectStatsForUser(userId, row.chatProjectId);
       return;
     }
     await updateChatProjectLastConversationForUser(
-      mongoose,
       userId,
       row.chatProjectId,
       { conversationId: row.conversationId, createdAt: row.createdAt, updatedAt: row.updatedAt },
@@ -821,7 +819,7 @@ export function createConversationMethods(
 
       await Promise.all(
         [...affectedProjectStats.values()].map(({ user, projectId }) =>
-          refreshChatProjectStatsForUser(mongoose, user, projectId),
+          refreshChatProjectStatsForUser(user, projectId),
         ),
       );
 
@@ -1151,7 +1149,7 @@ export function createConversationMethods(
       }
 
       await removeConversationsFromSearch(conversationIds);
-      await decrementTagCounts(mongoose, user, tagDecrements);
+      await decrementTagCounts(user, tagDecrements);
 
       let deleteMessagesResult: DeleteResultSummary = { acknowledged: false, deletedCount: 0 };
       try {
@@ -1163,9 +1161,7 @@ export function createConversationMethods(
       if (projectIds.size > 0) {
         try {
           await Promise.all(
-            [...projectIds].map((projectId) =>
-              refreshChatProjectStatsForUser(mongoose, user, projectId),
-            ),
+            [...projectIds].map((projectId) => refreshChatProjectStatsForUser(user, projectId)),
           );
         } catch (error) {
           logger.error('[deleteConvos] Conversations deleted but stats refresh failed', error);

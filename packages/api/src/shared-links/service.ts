@@ -1,13 +1,8 @@
 import mongoose from 'mongoose';
-import { logger } from '@librechat/data-schemas';
-import {
-  PrincipalType,
-  ResourceType,
-  AccessRoleIds,
-  PermissionBits,
-} from 'librechat-data-provider';
-import type { Model, Types, DeleteResult, UpdateQuery } from 'mongoose';
-import type { IAclEntry, ISharedLink } from '@librechat/data-schemas';
+import { createMethods, logger } from '@librechat/data-schemas';
+import { PrincipalType, ResourceType, AccessRoleIds } from 'librechat-data-provider';
+import type { Types, DeleteResult } from 'mongoose';
+import type { AllMethods } from '@librechat/data-schemas';
 import { AccessControlService } from '~/acl/accessControlService';
 
 let _aclService: AccessControlService | null = null;
@@ -18,108 +13,12 @@ function getAclService(): AccessControlService {
   return _aclService;
 }
 
-interface RawSharedLink {
-  _id?: Types.ObjectId;
-  conversationId: string;
-  title?: string;
-  user?: string;
-  shareId?: string;
-  tenantId?: string;
-  isPublic?: boolean;
-  expiredAt?: Date;
-}
-
-export async function autoMigrateLegacyLink(share: RawSharedLink): Promise<void> {
-  const shareId = share._id;
-  if (!shareId) {
-    return;
+let _methods: AllMethods | null = null;
+function getMethods(): AllMethods {
+  if (!_methods) {
+    _methods = createMethods(mongoose);
   }
-
-  const resourceId = shareId.toString();
-  let ownerGranted = false;
-  let publicGranted = false;
-  let existingOwner = false;
-  if (share.user) {
-    existingOwner = await getAclService().checkPermission({
-      userId: share.user,
-      resourceType: ResourceType.SHARED_LINK,
-      resourceId,
-      requiredPermission: PermissionBits.DELETE,
-    });
-
-    if (!existingOwner) {
-      try {
-        await getAclService().grantPermission({
-          principalType: PrincipalType.USER,
-          principalId: share.user,
-          resourceType: ResourceType.SHARED_LINK,
-          resourceId,
-          accessRoleId: AccessRoleIds.SHARED_LINK_OWNER,
-          grantedBy: share.user,
-          expiredAt: share.expiredAt,
-        });
-        existingOwner = true;
-        ownerGranted = true;
-      } catch (err) {
-        logger.error('[autoMigrateLegacyLink] Failed to grant OWNER', {
-          shareId: share.shareId,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-  }
-  const needsPublicGrant = share.isPublic !== false;
-  if (needsPublicGrant) {
-    const hasPublic = await getAclService().hasPublicAccess({
-      resourceType: ResourceType.SHARED_LINK,
-      resourceId,
-    });
-
-    if (!hasPublic) {
-      try {
-        await getAclService().grantPermission({
-          principalType: PrincipalType.PUBLIC,
-          principalId: null,
-          resourceType: ResourceType.SHARED_LINK,
-          resourceId,
-          accessRoleId: AccessRoleIds.SHARED_LINK_VIEWER,
-          grantedBy: share.user,
-          expiredAt: share.expiredAt,
-        });
-        publicGranted = true;
-      } catch (err) {
-        logger.error('[autoMigrateLegacyLink] Failed to grant PUBLIC VIEWER', {
-          shareId: share.shareId,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    } else {
-      publicGranted = true;
-    }
-  }
-
-  const ownerOk = existingOwner || !share.user;
-  const publicOk = publicGranted || !needsPublicGrant;
-
-  if (!ownerOk || !publicOk) {
-    logger.warn('[autoMigrateLegacyLink] Grants incomplete, keeping isPublic for retry', {
-      shareId: share.shareId,
-      ownerOk,
-      publicOk,
-    });
-    return;
-  }
-
-  await mongoose.connection
-    .db!.collection('sharedlinks')
-    .updateOne({ _id: shareId }, { $unset: { isPublic: 1 } });
-
-  logger.info('[autoMigrateLegacyLink] Migrated legacy shared link', {
-    shareId: share.shareId,
-    resourceId,
-    ownerGranted,
-    publicGranted,
-  });
+  return _methods;
 }
 
 export async function grantCreationPermissions(
@@ -145,7 +44,7 @@ export async function grantCreationPermissions(
       resourceId,
       error: err instanceof Error ? err.message : String(err),
     });
-    await mongoose.models.SharedLink.deleteOne({ _id: sharedLinkId });
+    await getMethods().deleteSharedLinkById(resourceId);
     throw err;
   }
 
@@ -166,7 +65,7 @@ export async function grantCreationPermissions(
         error: err instanceof Error ? err.message : String(err),
       });
       await Promise.all([
-        mongoose.models.SharedLink.deleteOne({ _id: sharedLinkId }),
+        getMethods().deleteSharedLinkById(resourceId),
         getAclService().removeAllPermissions({
           resourceType: ResourceType.SHARED_LINK,
           resourceId,
@@ -181,15 +80,10 @@ export async function ensureLinkPermissions(
   sharedLinkId: string | Types.ObjectId,
   userId: string,
 ): Promise<void> {
-  const SharedLink = mongoose.models.SharedLink as Model<ISharedLink>;
-  const rawDoc = await SharedLink.findById(sharedLinkId).lean();
+  const resourceId = sharedLinkId.toString();
+  const share = await getMethods().getSharedLinkById(resourceId);
 
-  if (!rawDoc) {
-    return;
-  }
-
-  if ('isPublic' in rawDoc) {
-    await autoMigrateLegacyLink(rawDoc as Parameters<typeof autoMigrateLegacyLink>[0]);
+  if (!share) {
     return;
   }
 
@@ -198,14 +92,14 @@ export async function ensureLinkPermissions(
       principalType: PrincipalType.USER,
       principalId: userId,
       resourceType: ResourceType.SHARED_LINK,
-      resourceId: sharedLinkId.toString(),
+      resourceId,
       accessRoleId: AccessRoleIds.SHARED_LINK_OWNER,
       grantedBy: userId,
-      expiredAt: rawDoc.expiredAt,
+      expiredAt: share.expiredAt,
     });
   } catch (err) {
     logger.error('[ensureLinkPermissions] Failed to ensure OWNER AclEntry', {
-      resourceId: sharedLinkId.toString(),
+      resourceId,
       error: err instanceof Error ? err.message : String(err),
     });
   }
@@ -223,10 +117,9 @@ export async function cleanupSharedLinkPermissions(
 export async function cleanupBulkSharedLinkPermissions(
   resourceIds: (string | Types.ObjectId)[],
 ): Promise<DeleteResult> {
-  const AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
-  return AclEntry.deleteMany({
+  return getMethods().deleteAclEntries({
     resourceType: ResourceType.SHARED_LINK,
-    resourceId: { $in: resourceIds },
+    resourceId: { $in: resourceIds.map((id) => id.toString()) },
   });
 }
 
@@ -234,33 +127,21 @@ export async function updateSharedLinkPermissionsExpiration(
   resourceId: string | Types.ObjectId,
   expiredAt: Date | null,
 ): Promise<void> {
-  const AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
-  const update: UpdateQuery<IAclEntry> =
-    expiredAt instanceof Date ? { $set: { expiredAt } } : { $unset: { expiredAt: 1 } };
-
-  await AclEntry.updateMany(
-    {
-      resourceType: ResourceType.SHARED_LINK,
-      resourceId,
-    },
-    update,
-  );
+  await getMethods().setSharedLinkAclExpiration(resourceId.toString(), expiredAt);
 }
 
 export async function deleteSharedLinkWithCleanup(
   user: string,
   shareId: string,
 ): Promise<{ _id?: string; success: boolean; shareId: string; message: string } | null> {
-  const SharedLink = mongoose.models.SharedLink as Model<ISharedLink>;
-  const result = await SharedLink.findOneAndDelete({ shareId, user }).lean();
+  const result = await getMethods().deleteSharedLink(user, shareId);
 
   if (!result) {
     return null;
   }
 
-  const resourceId = result._id;
-  if (resourceId) {
-    cleanupSharedLinkPermissions(resourceId).catch((err) => {
+  if (result._id) {
+    cleanupSharedLinkPermissions(result._id).catch((err) => {
       logger.error('[deleteSharedLinkWithCleanup] ACL cleanup failed', {
         shareId,
         error: err instanceof Error ? err.message : String(err),
@@ -268,25 +149,20 @@ export async function deleteSharedLinkWithCleanup(
     });
   }
 
-  return {
-    _id: resourceId?.toString(),
-    success: true,
-    shareId,
-    message: 'Share deleted successfully',
-  };
+  return result;
 }
 
 export async function deleteConvoSharedLinksWithCleanup(
   user: string,
   conversationId: string,
 ): Promise<{ message: string; deletedCount: number }> {
-  const SharedLink = mongoose.models.SharedLink as Model<ISharedLink>;
-  const links = await SharedLink.find({ user, conversationId }).select('_id').lean();
-  const ids = links.map((l) => l._id);
-  const result = await SharedLink.deleteMany({ user, conversationId });
+  const { message, deletedCount, deletedIds } = await getMethods().deleteConvoSharedLink(
+    user,
+    conversationId,
+  );
 
-  if (ids.length > 0) {
-    cleanupBulkSharedLinkPermissions(ids).catch((err) => {
+  if (deletedIds.length > 0) {
+    cleanupBulkSharedLinkPermissions(deletedIds).catch((err) => {
       logger.error('[deleteConvoSharedLinksWithCleanup] ACL cleanup failed', {
         conversationId,
         error: err instanceof Error ? err.message : String(err),
@@ -294,22 +170,16 @@ export async function deleteConvoSharedLinksWithCleanup(
     });
   }
 
-  return {
-    message: 'Shared links deleted successfully',
-    deletedCount: result.deletedCount,
-  };
+  return { message, deletedCount };
 }
 
 export async function deleteAllSharedLinksWithCleanup(
   user: string,
 ): Promise<{ message: string; deletedCount: number }> {
-  const SharedLink = mongoose.models.SharedLink as Model<ISharedLink>;
-  const links = await SharedLink.find({ user }).select('_id').lean();
-  const ids = links.map((l) => l._id);
-  const result = await SharedLink.deleteMany({ user });
+  const { message, deletedCount, deletedIds } = await getMethods().deleteAllSharedLinks(user);
 
-  if (ids.length > 0) {
-    cleanupBulkSharedLinkPermissions(ids).catch((err) => {
+  if (deletedIds.length > 0) {
+    cleanupBulkSharedLinkPermissions(deletedIds).catch((err) => {
       logger.error('[deleteAllSharedLinksWithCleanup] ACL cleanup failed', {
         user,
         error: err instanceof Error ? err.message : String(err),
@@ -317,8 +187,5 @@ export async function deleteAllSharedLinksWithCleanup(
     });
   }
 
-  return {
-    message: 'All shared links deleted successfully',
-    deletedCount: result.deletedCount,
-  };
+  return { message, deletedCount };
 }

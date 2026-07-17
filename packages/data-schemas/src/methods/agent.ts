@@ -595,10 +595,7 @@ export interface AgentDeps {
   ) => Promise<Types.ObjectId[]>;
 }
 
-export function createAgentMethods(
-  _mongoose: typeof import('mongoose'),
-  deps: AgentDeps,
-): {
+export function createAgentMethods(deps: AgentDeps): {
   getAgent: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent | null>;
   getAgentVersions: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent['versions'] | null>;
   getAgentWithVersionCount: (
@@ -683,7 +680,7 @@ export function createAgentMethods(
    */
   async function createAgent(agentData: Record<string, unknown>): Promise<IAgent> {
     if (Array.isArray(agentData.skills) && agentData.skills.length > 0) {
-      const prunedSkills = await filterExistingSkillIds(_mongoose, agentData.skills as string[]);
+      const prunedSkills = await filterExistingSkillIds(agentData.skills as string[]);
       agentData.skills = prunedSkills;
       /** Fail closed when pruning empties a non-empty allowlist — empty +
        *  enabled means the full catalog, and hygiene must never widen scope. */
@@ -870,10 +867,7 @@ export function createAgentMethods(
 
       /** Self-heal: drop allowlist ids whose skill doc no longer exists; fail closed on empty. */
       if (Array.isArray(directUpdates.skills) && directUpdates.skills.length > 0) {
-        const prunedSkills = await filterExistingSkillIds(
-          _mongoose,
-          directUpdates.skills as string[],
-        );
+        const prunedSkills = await filterExistingSkillIds(directUpdates.skills as string[]);
         directUpdates.skills = prunedSkills;
         updateData.skills = prunedSkills;
         if (prunedSkills.length === 0) {
@@ -1369,10 +1363,7 @@ export function createAgentMethods(
 
     /** Version snapshots can predate skill deletions; re-prune dangling allowlist ids. */
     if (Array.isArray(revertToVersion.skills) && revertToVersion.skills.length > 0) {
-      const prunedSkills = await filterExistingSkillIds(
-        _mongoose,
-        revertToVersion.skills as string[],
-      );
+      const prunedSkills = await filterExistingSkillIds(revertToVersion.skills as string[]);
       revertToVersion.skills = prunedSkills;
       if (prunedSkills.length === 0) {
         revertToVersion.skills_enabled = false;

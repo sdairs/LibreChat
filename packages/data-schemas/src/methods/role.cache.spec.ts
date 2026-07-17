@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 import { PermissionTypes, Permissions } from 'librechat-data-provider';
 
@@ -80,7 +79,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await truncateAllTables(t);
   cache = createMapCache();
-  const methods = createRoleMethods(mongoose, { getCache: () => cache });
+  const methods = createRoleMethods({ getCache: () => cache });
   getRoleByName = methods.getRoleByName;
 });
 

@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 import { RetentionMode } from 'librechat-data-provider';
 
@@ -22,7 +21,7 @@ jest.mock('~/config/winston', () => ({
 const waitForTimestampTick = () => new Promise((resolve) => setTimeout(resolve, 3));
 
 let t: TestDb;
-const methods = createMessageMethods(mongoose);
+const methods = createMessageMethods();
 const {
   saveMessage,
   getMessages,

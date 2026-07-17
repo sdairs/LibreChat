@@ -1,5 +1,6 @@
 import type { RoleMethods, RoleDeps } from './role';
 import { createSessionMethods, DEFAULT_REFRESH_TOKEN_EXPIRY, type SessionMethods } from './session';
+import { createExpressSessionMethods, type ExpressSessionMethods } from './expressSession';
 import { createUserMethods, DEFAULT_SESSION_EXPIRY, type UserMethods } from './user';
 import { createFileMethods, type FileMethods, type FileOwnerScope } from './file';
 import { createTokenMethods, type TokenMethods } from './token';
@@ -103,6 +104,15 @@ import { createAgentMethods, type AgentMethods, type AgentDeps } from './agent';
 import { createConfigMethods, type ConfigMethods } from './config';
 
 export { RoleConflictError, DEFAULT_REFRESH_TOKEN_EXPIRY, DEFAULT_SESSION_EXPIRY };
+export {
+  getExpressSession,
+  setExpressSession,
+  touchExpressSession,
+  destroyExpressSession,
+  listExpressSessions,
+  clearExpressSessions,
+  countExpressSessions,
+} from './expressSession';
 export { tokenValues, cacheTokenValues, premiumTokenValues, defaultRate, createTxMethods };
 export { permissionBitSupersets };
 export {
@@ -120,6 +130,7 @@ export { MAX_TOOL_FAVORITES };
 
 export type AllMethods = UserMethods &
   SessionMethods &
+  ExpressSessionMethods &
   TokenMethods &
   RoleMethods &
   KeyMethods &
@@ -171,8 +182,8 @@ export interface CreateMethodsDeps {
 }
 
 /**
- * Creates all database methods for all collections
- * @param mongoose - Mongoose instance
+ * Creates all database methods for all collections.
+ * @param mongoose - Mongoose instance; consumed only by the still-unported `auditLog` domain (P6).
  * @param deps - Optional dependencies injected from the api layer
  */
 export function createMethods(
@@ -184,31 +195,31 @@ export function createMethods(
     matchModelName: deps.matchModelName ?? (() => undefined),
     findMatchingPattern: deps.findMatchingPattern ?? (() => undefined),
   };
-  const txMethods = createTxMethods(mongoose, txDeps);
+  const txMethods = createTxMethods(txDeps);
 
   // Tier 3: transaction methods need tx's getMultiplier/getCacheMultiplier
-  const transactionMethods = createTransactionMethods(mongoose, {
+  const transactionMethods = createTransactionMethods({
     getMultiplier: txMethods.getMultiplier,
     getCacheMultiplier: txMethods.getCacheMultiplier,
   });
 
   // Tier 3: spendTokens methods need transaction methods
-  const spendTokensMethods = createSpendTokensMethods(mongoose, {
+  const spendTokensMethods = createSpendTokensMethods({
     createTransaction: transactionMethods.createTransaction,
     createStructuredTransaction: transactionMethods.createStructuredTransaction,
   });
 
-  const messageMethods = createMessageMethods(mongoose);
+  const messageMethods = createMessageMethods();
 
-  const conversationMethods = createConversationMethods(mongoose, {
+  const conversationMethods = createConversationMethods({
     getMessages: messageMethods.getMessages,
     deleteMessages: messageMethods.deleteMessages,
   });
 
   // ACL entry methods (used internally for removeAllPermissions)
-  const aclEntryMethods = createAclEntryMethods(mongoose);
+  const aclEntryMethods = createAclEntryMethods();
 
-  const systemGrantMethods = createSystemGrantMethods(mongoose);
+  const systemGrantMethods = createSystemGrantMethods();
 
   // Internal removeAllPermissions: use deleteAclEntries from aclEntryMethods
   // instead of requiring it as an external dep from PermissionService
@@ -222,21 +233,21 @@ export function createMethods(
     removeAllPermissions,
     getSoleOwnedResourceIds: aclEntryMethods.getSoleOwnedResourceIds,
   };
-  const promptMethods = createPromptMethods(mongoose, promptDeps);
+  const promptMethods = createPromptMethods(promptDeps);
 
   const skillDeps: SkillDeps = {
     removeAllPermissions,
     getSoleOwnedResourceIds: aclEntryMethods.getSoleOwnedResourceIds,
   };
-  const skillMethods = createSkillMethods(mongoose, skillDeps);
+  const skillMethods = createSkillMethods(skillDeps);
 
   // Role methods with optional cache injection
   const roleDeps: RoleDeps = { getCache: deps.getCache };
   const userGroupDeps: UserGroupDeps = { getCache: deps.getCache };
-  const roleMethods = createRoleMethods(mongoose, roleDeps);
+  const roleMethods = createRoleMethods(roleDeps);
 
   // Tier 1: action methods (created as variable for agent dependency)
-  const actionMethods = createActionMethods(mongoose);
+  const actionMethods = createActionMethods();
 
   // Tier 5: agent methods need removeAllPermissions + getActions
   const agentDeps: AgentDeps = {
@@ -244,56 +255,58 @@ export function createMethods(
     getActions: actionMethods.getActions,
     getSoleOwnedResourceIds: aclEntryMethods.getSoleOwnedResourceIds,
   };
-  const agentMethods = createAgentMethods(mongoose, agentDeps);
+  const agentMethods = createAgentMethods(agentDeps);
 
   return {
-    ...createUserMethods(mongoose, { getCache: deps.getCache }),
-    ...createSessionMethods(mongoose),
-    ...createTokenMethods(mongoose),
+    ...createUserMethods({ getCache: deps.getCache }),
+    ...createSessionMethods(),
+    ...createExpressSessionMethods(mongoose),
+    ...createTokenMethods(),
     ...roleMethods,
-    ...createKeyMethods(mongoose),
-    ...createFileMethods(mongoose),
-    ...createMemoryMethods(mongoose),
-    ...createToolFavoriteMethods(mongoose),
-    ...createAgentCategoryMethods(mongoose),
-    ...createAgentApiKeyMethods(mongoose),
-    ...createMCPServerMethods(mongoose),
-    ...createAccessRoleMethods(mongoose),
-    ...createUserGroupMethods(mongoose, userGroupDeps),
+    ...createKeyMethods(),
+    ...createFileMethods(),
+    ...createMemoryMethods(),
+    ...createToolFavoriteMethods(),
+    ...createAgentCategoryMethods(),
+    ...createAgentApiKeyMethods(),
+    ...createMCPServerMethods(),
+    ...createAccessRoleMethods(),
+    ...createUserGroupMethods(userGroupDeps),
     ...aclEntryMethods,
     ...systemGrantMethods,
     ...createAuditLogMethods(mongoose),
-    ...createShareMethods(mongoose),
-    ...createPluginAuthMethods(mongoose),
+    ...createShareMethods(),
+    ...createPluginAuthMethods(),
     /* Tier 1 */
     ...actionMethods,
-    ...createAssistantMethods(mongoose),
-    ...createBannerMethods(mongoose),
-    ...createToolCallMethods(mongoose),
-    ...createCategoriesMethods(mongoose),
-    ...createPresetMethods(mongoose),
+    ...createAssistantMethods(),
+    ...createBannerMethods(),
+    ...createToolCallMethods(),
+    ...createCategoriesMethods(),
+    ...createPresetMethods(),
     /* Tier 2 */
-    ...createConversationTagMethods(mongoose),
+    ...createConversationTagMethods(),
     ...messageMethods,
     ...conversationMethods,
-    ...createChatProjectMethods(mongoose),
+    ...createChatProjectMethods(),
     /* Tier 3 */
     ...txMethods,
     ...transactionMethods,
     ...spendTokensMethods,
     ...promptMethods,
     ...skillMethods,
-    ...createSkillSyncMethods(mongoose),
+    ...createSkillSyncMethods(),
     /* Tier 5 */
     ...agentMethods,
     /* Config */
-    ...createConfigMethods(mongoose),
+    ...createConfigMethods(),
   };
 }
 
 export type {
   UserMethods,
   SessionMethods,
+  ExpressSessionMethods,
   TokenMethods,
   RoleMethods,
   KeyMethods,
@@ -342,3 +355,4 @@ export type {
   AgentMethods,
   ConfigMethods,
 };
+export type { ExpressSessionRecord, JsonValue, JsonPrimitive } from './expressSession';

@@ -1,10 +1,9 @@
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
 const { Readable } = require('stream');
 const { v4: uuidv4 } = require('uuid');
-const { createMethods, tenantStorage } = require('@librechat/data-schemas');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { setDbForTests, tenantStorage } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 const {
   SystemRoles,
   ResourceType,
@@ -64,49 +63,21 @@ jest.mock('~/config', () => ({
 
 const { processDeleteRequest } = require('~/server/services/Files/process');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
+const db = require('~/models');
 
 // Import the router after mocks
 const router = require('./files');
 
 describe('File Routes - Delete with Agent Access', () => {
   let app;
-  let mongoServer;
+  let t;
   let authorId;
   let otherUserId;
   let fileId;
-  let File;
-  let Agent;
-  let AclEntry;
-  let User;
-  let methods;
-  let modelsToCleanup = [];
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
-
-    // Initialize all models using createModels
-    const { createModels } = require('@librechat/data-schemas');
-    const models = createModels(mongoose);
-
-    // Track which models we're adding
-    modelsToCleanup = Object.keys(models);
-
-    // Register models on mongoose.models so methods can access them
-    Object.assign(mongoose.models, models);
-
-    // Create methods with our test mongoose instance
-    methods = createMethods(mongoose);
-
-    // Now we can access models from the db/models
-    File = models.File;
-    Agent = models.Agent;
-    AclEntry = models.AclEntry;
-    User = models.User;
-
-    // Seed default roles using our methods
-    await methods.seedDefaultRoles();
+    t = await createTestDb();
+    setDbForTests(t.app);
 
     app = express();
     app.use(express.json());
@@ -124,50 +95,20 @@ describe('File Routes - Delete with Agent Access', () => {
   });
 
   afterAll(async () => {
-    // Clean up all collections before disconnecting
-    const collections = mongoose.connection.collections;
-    for (const key in collections) {
-      await collections[key].deleteMany({});
-    }
-
-    // Clear only the models we added
-    for (const modelName of modelsToCleanup) {
-      if (mongoose.models[modelName]) {
-        delete mongoose.models[modelName];
-      }
-    }
-
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    await truncateAllTables(t);
+    // Seed default roles (needed by PermissionService grants)
+    await db.seedDefaultRoles();
 
-    // Clear database - clean up all test data
-    await File.deleteMany({});
-    await Agent.deleteMany({});
-    await User.deleteMany({});
-    await AclEntry.deleteMany({});
-    // Don't delete AccessRole as they are seeded defaults needed for tests
-
-    // Create test data
-    authorId = new mongoose.Types.ObjectId();
-    otherUserId = new mongoose.Types.ObjectId();
+    // Create real FK-backed users (uuid ids)
+    authorId = await seedUser(t.db, { username: 'author', email: 'author@test.com' });
+    otherUserId = await seedUser(t.db, { username: 'other', email: 'other@test.com' });
     fileId = uuidv4();
-
-    // Create users in database
-    await User.create({
-      _id: authorId,
-      username: 'author',
-      email: 'author@test.com',
-    });
-
-    await User.create({
-      _id: otherUserId,
-      username: 'other',
-      email: 'other@test.com',
-    });
 
     // Create a file owned by the author
     await createFile({
@@ -310,7 +251,7 @@ describe('File Routes - Delete with Agent Access', () => {
       expect(response.body.message).toBe('File associations removed successfully from agent');
       expect(processDeleteRequest).not.toHaveBeenCalled();
 
-      const updatedAgent = await Agent.findOne({ id: agent.id }).lean();
+      const updatedAgent = await db.getAgent({ id: agent.id });
       expect(updatedAgent.tool_resources.file_search.file_ids).toEqual([]);
     });
 
@@ -340,7 +281,7 @@ describe('File Routes - Delete with Agent Access', () => {
       expect(response.body.message).toBe('Invalid agent tool resource');
       expect(processDeleteRequest).not.toHaveBeenCalled();
 
-      const updatedAgent = await Agent.findOne({ id: agent.id }).lean();
+      const updatedAgent = await db.getAgent({ id: agent.id });
       expect(updatedAgent.tool_resources.file_search.file_ids).toEqual([fileId]);
     });
 
@@ -392,15 +333,15 @@ describe('File Routes - Delete with Agent Access', () => {
       expect(response.body.message).toBe('File associations removed successfully from agent');
       expect(processDeleteRequest).not.toHaveBeenCalled();
 
-      const updatedAgent = await Agent.findOne({ id: agent.id }).lean();
+      const updatedAgent = await db.getAgent({ id: agent.id });
       expect(updatedAgent.tool_resources.file_search.file_ids).toEqual([]);
 
-      const retainedFile = await File.findOne({ file_id: editorFileId }).lean();
+      const retainedFile = await db.findFileById(editorFileId);
       expect(retainedFile).toBeTruthy();
     });
 
     it('should prevent physically deleting attached files owned by another user', async () => {
-      const thirdUserId = new mongoose.Types.ObjectId();
+      const thirdUserId = await seedUser(t.db, { username: 'third', email: 'third@test.com' });
       const thirdUserFileId = uuidv4();
       await createFile({
         user: thirdUserId,
@@ -644,7 +585,7 @@ describe('File Routes - Delete with Agent Access', () => {
       expect(response.body.message).toBe('File associations removed successfully from agent');
       expect(processDeleteRequest).not.toHaveBeenCalled();
 
-      const updatedAgent = await Agent.findOne({ id: agent.id }).lean();
+      const updatedAgent = await db.getAgent({ id: agent.id });
       expect(updatedAgent.tool_resources.file_search.file_ids).toEqual([]);
     });
 
@@ -676,7 +617,7 @@ describe('File Routes - Delete with Agent Access', () => {
       expect(response.body.unauthorizedFiles).toContain(missingFileId);
       expect(processDeleteRequest).not.toHaveBeenCalled();
 
-      const updatedAgent = await Agent.findOne({ id: agent.id }).lean();
+      const updatedAgent = await db.getAgent({ id: agent.id });
       expect(updatedAgent.tool_resources.file_search.file_ids).toEqual([missingFileId]);
     });
   });
@@ -770,7 +711,10 @@ describe('File Routes - Delete with Agent Access', () => {
 
       const response = await request(app).get(`/files/download-url/${otherUserId}/${userFileId}`);
 
-      expect(response.status).toBe(403);
+      // Under RLS the other-tenant row is invisible to this request's (empty) tenant context, so the
+      // lookup misses and the route denies as not-found — the security guarantee is unchanged: no
+      // signed URL is ever issued for a file outside the caller's tenant.
+      expect(response.status).toBe(404);
       expect(getDownloadURL).not.toHaveBeenCalled();
     });
 
@@ -940,6 +884,7 @@ describe('File Routes - Delete with Agent Access', () => {
   describe('POST /files/usage', () => {
     it('marks owned files used and clears the upload TTL', async () => {
       const ownFileId = uuidv4();
+      // createFile assigns a fresh upload TTL (`expiresAt`), so the file starts life queued.
       await createFile({
         user: otherUserId,
         file_id: ownFileId,
@@ -948,7 +893,6 @@ describe('File Routes - Delete with Agent Access', () => {
         bytes: 10,
         type: 'image/png',
       });
-      await File.updateOne({ file_id: ownFileId }, { $set: { expiresAt: new Date() } });
 
       const response = await request(app)
         .post('/files/usage')
@@ -956,21 +900,19 @@ describe('File Routes - Delete with Agent Access', () => {
 
       expect(response.status).toBe(200);
       expect(response.body).toEqual({ marked: 1 });
-      const marked = await File.findOne({ file_id: ownFileId }).lean();
+      const marked = await db.findFileById(ownFileId);
       expect(marked.usage).toBe(1);
       expect(marked.expiresAt).toBeUndefined();
     });
 
     it("is owner-scoped: another user's file stays untouched (best-effort 200)", async () => {
-      await File.updateOne({ file_id: fileId }, { $set: { expiresAt: new Date() } });
-
       const response = await request(app)
         .post('/files/usage')
         .send({ file_ids: [fileId] });
 
       expect(response.status).toBe(200);
       expect(response.body).toEqual({ marked: 0 });
-      const untouched = await File.findOne({ file_id: fileId }).lean();
+      const untouched = await db.findFileById(fileId);
       expect(untouched.usage).toBe(0);
       expect(untouched.expiresAt).toBeDefined();
     });

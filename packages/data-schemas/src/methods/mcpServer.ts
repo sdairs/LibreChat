@@ -132,7 +132,7 @@ function cursorCondition(cursor: MCPCursor): SQL {
   return sql`(${mcpServers.updatedAt} < ${cursorDate} OR (${mcpServers.updatedAt} = ${cursorDate} AND ${mcpServers.id} > ${cursor._id}))`;
 }
 
-export function createMCPServerMethods(_mongoose: typeof import('mongoose')): {
+export function createMCPServerMethods(): {
   createMCPServer: (data: {
     config: MCPOptions;
     author: string | Types.ObjectId;

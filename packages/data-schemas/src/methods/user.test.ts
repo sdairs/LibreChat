@@ -13,7 +13,7 @@ describe('User Methods', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    userMethods = createUserMethods(mongoose);
+    userMethods = createUserMethods();
   });
 
   describe('generateToken', () => {

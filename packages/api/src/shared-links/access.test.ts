@@ -1,11 +1,12 @@
-jest.mock('@librechat/data-schemas', () => ({
-  ...jest.requireActual('@librechat/data-schemas'),
-  logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn(), debug: jest.fn() },
-}));
-
-import mongoose, { Types, Model } from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import { createModels, createMethods, tenantStorage } from '@librechat/data-schemas';
+import mongoose from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
+import { sql } from 'drizzle-orm';
+import {
+  createMethods,
+  setDbForTests,
+  tenantStorage,
+  getInsertTenantId,
+} from '@librechat/data-schemas';
 import {
   ResourceType,
   PrincipalType,
@@ -13,28 +14,33 @@ import {
   AccessRoleIds,
   PermissionBits,
 } from 'librechat-data-provider';
+import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
 import type { Request, Response, NextFunction } from 'express';
-import type { IAclEntry, ISharedLink } from '@librechat/data-schemas';
 import { AccessControlService } from '~/acl/accessControlService';
 import { createSharedLinkAccessMiddleware } from './access';
 
-let mongoServer: MongoMemoryServer;
-let AclEntry: Model<IAclEntry>;
-let SharedLink: Model<ISharedLink>;
+// Mock only the logger; every other export (setDbForTests, createMethods, tenantStorage, …) stays
+// real so the injected test DB and the method code share one module instance (p2-conventions §7).
+jest.mock('@librechat/data-schemas', () => ({
+  ...jest.requireActual('@librechat/data-schemas'),
+  logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn(), debug: jest.fn() },
+}));
+
+const newId = (): string => uuidv7();
+const injectTestDb = setDbForTests as (handle: unknown) => void;
+
+let t: Awaited<ReturnType<typeof createTestDb>>;
+let dbMethods: ReturnType<typeof createMethods>;
 let aclService: AccessControlService;
 let canAccessSharedLink: ReturnType<typeof createSharedLinkAccessMiddleware>;
+let userId: string;
 
-const userId = new Types.ObjectId();
 const mockGetUserPrincipals = jest.fn();
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  createModels(mongoose);
-  const methods = createMethods(mongoose);
-  await methods.seedDefaultRoles();
-  AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
-  SharedLink = mongoose.models.SharedLink as Model<ISharedLink>;
+  t = await createTestDb();
+  injectTestDb(t.app);
+  dbMethods = createMethods(mongoose);
 
   aclService = new AccessControlService(mongoose);
   const originalMethods = aclService['_dbMethods'];
@@ -47,16 +53,16 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  injectTestDb(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await AclEntry.deleteMany({});
-  await SharedLink.deleteMany({});
+  await truncateAllTables(t);
+  await dbMethods.seedDefaultRoles();
+  userId = await seedUser(t.db);
   mockGetUserPrincipals.mockReset();
   delete process.env.ALLOW_SHARED_LINKS_PUBLIC;
-  delete process.env.SHARED_LINKS_AUTO_MIGRATE;
 });
 
 function createReq(overrides: Record<string, unknown> = {}): Request {
@@ -79,17 +85,21 @@ function createRes(): Response & { _status: number; _json: unknown } {
   return res as unknown as Response & { _status: number; _json: unknown };
 }
 
-async function createTestLink(overrides: Partial<ISharedLink> = {}) {
-  return SharedLink.create({
-    shareId: `share-${Date.now()}-${Math.random()}`,
-    conversationId: 'convo1',
-    user: userId.toString(),
-    messages: [],
-    ...overrides,
-  });
+async function createTestLink(
+  overrides: { conversationId?: string; expiredAt?: Date | null } = {},
+): Promise<{ _id: string; shareId: string; conversationId: string }> {
+  const id = newId();
+  const shareId = `share-${newId()}`;
+  const conversationId = overrides.conversationId ?? newId();
+  const expiredAt = overrides.expiredAt ?? null;
+  await t.db.execute(sql`
+    INSERT INTO shared_links (id, share_id, conversation_id, user_id, message_ids, expired_at, tenant_id)
+    VALUES (${id}, ${shareId}, ${conversationId}, ${userId}, '{}'::uuid[], ${expiredAt}, ${getInsertTenantId()})
+  `);
+  return { _id: id, shareId, conversationId };
 }
 
-async function grantPublicViewer(resourceId: Types.ObjectId) {
+async function grantPublicViewer(resourceId: string) {
   await aclService.grantPermission({
     principalType: PrincipalType.PUBLIC,
     principalId: null,
@@ -100,7 +110,7 @@ async function grantPublicViewer(resourceId: Types.ObjectId) {
   });
 }
 
-async function grantUserViewer(resourceId: Types.ObjectId, uid: Types.ObjectId) {
+async function grantUserViewer(resourceId: string, uid: string) {
   await aclService.grantPermission({
     principalType: PrincipalType.USER,
     principalId: uid,
@@ -112,24 +122,21 @@ async function grantUserViewer(resourceId: Types.ObjectId, uid: Types.ObjectId) 
 }
 
 /**
- * Inserts a ROLE VIEW grant directly (bypassing the role-name lookup, which is
- * tenant-scoped and would miss the globally seeded roles under a tenant context).
- * Inherits the caller's tenant context so the entry is tenant-scoped on save.
+ * Inserts a ROLE VIEW grant directly (bypassing the role-name lookup) into `acl_entries`,
+ * under the caller's active tenant context so the entry is tenant-scoped on insert.
  */
-async function grantRoleViewer(resourceId: Types.ObjectId, role: string) {
-  await new AclEntry({
-    principalType: PrincipalType.ROLE,
-    principalModel: PrincipalModel.ROLE,
-    principalId: role,
-    resourceType: ResourceType.SHARED_LINK,
-    resourceId,
-    permBits: PermissionBits.VIEW,
-    grantedBy: userId,
-  }).save();
+async function grantRoleViewer(resourceId: string, role: string) {
+  await t.db.execute(sql`
+    INSERT INTO acl_entries
+      (id, principal_type, principal_model, principal_id, resource_type, resource_id, perm_bits, granted_by, tenant_id)
+    VALUES
+      (${newId()}, ${PrincipalType.ROLE}, ${PrincipalModel.ROLE}, ${role}, ${ResourceType.SHARED_LINK},
+       ${resourceId}, ${PermissionBits.VIEW}, ${userId}, ${getInsertTenantId()})
+  `);
 }
 
 /** Mirrors getUserPrincipals: a ROLE principal is only added when a role is supplied. */
-function mockPrincipalsWithRole(viewer: Types.ObjectId) {
+function mockPrincipalsWithRole(viewer: string) {
   mockGetUserPrincipals.mockImplementation(({ role }: { role?: string | null }) =>
     Promise.resolve([
       { principalType: PrincipalType.USER, principalId: viewer },
@@ -185,7 +192,7 @@ describe('canAccessSharedLink', () => {
       await canAccessSharedLink(req, res, next as unknown as NextFunction);
 
       expect(next).toHaveBeenCalled();
-      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id.toString());
+      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id);
     });
 
     test('returns 401 for anonymous access when ALLOW_SHARED_LINKS_PUBLIC is not set', async () => {
@@ -207,14 +214,14 @@ describe('canAccessSharedLink', () => {
 
       const req = createReq({
         params: { shareId: link.shareId },
-        user: { id: userId.toString(), _id: userId },
+        user: { id: userId, _id: userId },
       });
       const res = createRes();
       const next = jest.fn();
       await canAccessSharedLink(req, res, next as unknown as NextFunction);
 
       expect(next).toHaveBeenCalled();
-      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id.toString());
+      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id);
     });
   });
 
@@ -233,7 +240,7 @@ describe('canAccessSharedLink', () => {
 
     test('returns 403 for authenticated user without ACL entry', async () => {
       const link = await createTestLink();
-      const otherUser = new Types.ObjectId();
+      const otherUser = newId();
 
       mockGetUserPrincipals.mockResolvedValue([
         { principalType: PrincipalType.USER, principalId: otherUser },
@@ -241,7 +248,7 @@ describe('canAccessSharedLink', () => {
 
       const req = createReq({
         params: { shareId: link.shareId },
-        user: { id: otherUser.toString(), _id: otherUser, role: 'USER' },
+        user: { id: otherUser, _id: otherUser, role: 'USER' },
       });
       const res = createRes();
       const next = jest.fn();
@@ -253,7 +260,7 @@ describe('canAccessSharedLink', () => {
 
     test('calls next() for authenticated user with ACL entry', async () => {
       const link = await createTestLink();
-      const viewer = new Types.ObjectId();
+      const viewer = newId();
       await grantUserViewer(link._id, viewer);
 
       mockGetUserPrincipals.mockResolvedValue([
@@ -262,14 +269,14 @@ describe('canAccessSharedLink', () => {
 
       const req = createReq({
         params: { shareId: link.shareId },
-        user: { id: viewer.toString(), _id: viewer, role: 'USER' },
+        user: { id: viewer, _id: viewer, role: 'USER' },
       });
       const res = createRes();
       const next = jest.fn();
       await canAccessSharedLink(req, res, next as unknown as NextFunction);
 
       expect(next).toHaveBeenCalled();
-      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id.toString());
+      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id);
     });
   });
 
@@ -285,12 +292,12 @@ describe('canAccessSharedLink', () => {
         await grantRoleViewer(tenantLink._id, 'USER');
         return tenantLink;
       });
-      const viewer = new Types.ObjectId();
+      const viewer = newId();
       mockPrincipalsWithRole(viewer);
 
       const req = createReq({
         params: { shareId: link.shareId },
-        user: { id: viewer.toString(), _id: viewer, role: 'USER', tenantId: 'tenant-b' },
+        user: { id: viewer, _id: viewer, role: 'USER', tenantId: 'tenant-b' },
       });
       const res = createRes();
       const next = jest.fn();
@@ -301,7 +308,7 @@ describe('canAccessSharedLink', () => {
       expect(next).not.toHaveBeenCalled();
       expect(res._status).toBe(403);
       expect(mockGetUserPrincipals).toHaveBeenCalledWith({
-        userId: viewer.toString(),
+        userId: viewer,
         role: null,
       });
     });
@@ -315,12 +322,12 @@ describe('canAccessSharedLink', () => {
         await grantRoleViewer(tenantLink._id, 'USER');
         return tenantLink;
       });
-      const viewer = new Types.ObjectId();
+      const viewer = newId();
       mockPrincipalsWithRole(viewer);
 
       const req = createReq({
         params: { shareId: link.shareId },
-        user: { id: viewer.toString(), _id: viewer, role: 'USER', tenantId: 'tenant-a' },
+        user: { id: viewer, _id: viewer, role: 'USER', tenantId: 'tenant-a' },
       });
       const res = createRes();
       const next = jest.fn();
@@ -329,9 +336,9 @@ describe('canAccessSharedLink', () => {
       );
 
       expect(next).toHaveBeenCalled();
-      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id.toString());
+      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id);
       expect(mockGetUserPrincipals).toHaveBeenCalledWith({
-        userId: viewer.toString(),
+        userId: viewer,
         role: 'USER',
       });
     });
@@ -347,21 +354,21 @@ describe('canAccessSharedLink', () => {
         await grantRoleViewer(tenantLink._id, 'USER');
         return tenantLink;
       });
-      const viewer = new Types.ObjectId();
+      const viewer = newId();
       mockPrincipalsWithRole(viewer);
 
       const req = createReq({
         params: { shareId: link.shareId },
-        user: { id: viewer.toString(), _id: viewer, role: 'USER', tenantId: 'tenant-a' },
+        user: { id: viewer, _id: viewer, role: 'USER', tenantId: 'tenant-a' },
       });
       const res = createRes();
       const next = jest.fn();
       await canAccessSharedLink(req, res, next as unknown as NextFunction);
 
       expect(next).toHaveBeenCalled();
-      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id.toString());
+      expect((req as unknown as Record<string, unknown>).shareResourceId).toBe(link._id);
       expect(mockGetUserPrincipals).toHaveBeenCalledWith({
-        userId: viewer.toString(),
+        userId: viewer,
         role: 'USER',
       });
     });
@@ -374,14 +381,14 @@ describe('canAccessSharedLink', () => {
       // rather than a 404 confirms the share was found cross-tenant but not authorized
       // — the fallback broadens the lookup, never the authorization.
       const link = await tenantStorage.run({ tenantId: 'tenant-a' }, () => createTestLink());
-      const viewer = new Types.ObjectId();
+      const viewer = newId();
       mockGetUserPrincipals.mockResolvedValue([
         { principalType: PrincipalType.USER, principalId: viewer },
       ]);
 
       const req = createReq({
         params: { shareId: link.shareId },
-        user: { id: viewer.toString(), _id: viewer, role: 'USER' },
+        user: { id: viewer, _id: viewer, role: 'USER' },
       });
       const res = createRes();
       const next = jest.fn();
@@ -392,103 +399,6 @@ describe('canAccessSharedLink', () => {
       expect(next).not.toHaveBeenCalled();
       expect(res._status).toBe(403);
       expect(res._status).not.toBe(404);
-    });
-  });
-
-  describe('legacy link auto-migration', () => {
-    async function createLegacyLink(isPublic: boolean) {
-      const link = await createTestLink();
-      // Inject isPublic directly into MongoDB to simulate a legacy document
-      await mongoose.connection
-        .db!.collection('sharedlinks')
-        .updateOne({ _id: link._id }, { $set: { isPublic } });
-      return link;
-    }
-
-    test('auto-migrates public legacy link and calls next()', async () => {
-      const link = await createLegacyLink(true);
-      process.env.ALLOW_SHARED_LINKS_PUBLIC = 'true';
-
-      const req = createReq({ params: { shareId: link.shareId } });
-      const res = createRes();
-      const next = jest.fn();
-      await canAccessSharedLink(req, res, next as unknown as NextFunction);
-
-      expect(next).toHaveBeenCalled();
-
-      const entries = await AclEntry.find({ resourceId: link._id }).lean();
-      const hasOwner = entries.some((e) => e.principalType === PrincipalType.USER);
-      const hasPublic = entries.some((e) => e.principalType === PrincipalType.PUBLIC);
-      expect(hasOwner).toBe(true);
-      expect(hasPublic).toBe(true);
-
-      const rawDoc = await mongoose.connection
-        .db!.collection('sharedlinks')
-        .findOne({ _id: link._id });
-      expect(rawDoc).not.toHaveProperty('isPublic');
-    });
-
-    test('does not re-create PUBLIC after owner removes it', async () => {
-      const link = await createLegacyLink(true);
-      process.env.ALLOW_SHARED_LINKS_PUBLIC = 'true';
-
-      const next1 = jest.fn();
-      const req1 = createReq({ params: { shareId: link.shareId } });
-      await canAccessSharedLink(req1, createRes(), next1 as unknown as NextFunction);
-
-      await AclEntry.deleteMany({
-        resourceId: link._id,
-        principalType: PrincipalType.PUBLIC,
-      });
-
-      const next2 = jest.fn();
-      const req2 = createReq({ params: { shareId: link.shareId } });
-      const res2 = createRes();
-      await canAccessSharedLink(req2, res2, next2 as unknown as NextFunction);
-
-      const publicEntries = await AclEntry.find({
-        resourceId: link._id,
-        principalType: PrincipalType.PUBLIC,
-      }).lean();
-      expect(publicEntries).toHaveLength(0);
-    });
-
-    test('auto-migrates legacy link with isPublic: false — no PUBLIC grant', async () => {
-      const link = await createLegacyLink(false);
-      const viewer = new Types.ObjectId();
-      await grantUserViewer(link._id, viewer);
-
-      mockGetUserPrincipals.mockResolvedValue([
-        { principalType: PrincipalType.USER, principalId: viewer },
-      ]);
-
-      const req = createReq({
-        params: { shareId: link.shareId },
-        user: { id: viewer.toString(), _id: viewer, role: 'USER' },
-      });
-      const res = createRes();
-      const next = jest.fn();
-      await canAccessSharedLink(req, res, next as unknown as NextFunction);
-
-      const publicEntries = await AclEntry.find({
-        resourceId: link._id,
-        principalType: PrincipalType.PUBLIC,
-      }).lean();
-      expect(publicEntries).toHaveLength(0);
-    });
-
-    test('returns 403 when auto-migration is disabled', async () => {
-      const link = await createLegacyLink(true);
-      process.env.SHARED_LINKS_AUTO_MIGRATE = 'false';
-
-      const req = createReq({ params: { shareId: link.shareId } });
-      const res = createRes();
-      const next = jest.fn();
-      await canAccessSharedLink(req, res, next as unknown as NextFunction);
-
-      expect(res._status).toBe(403);
-      expect(next).not.toHaveBeenCalled();
-      expect((res._json as Record<string, string>).message).toContain('migration');
     });
   });
 });

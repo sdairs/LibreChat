@@ -1,42 +1,29 @@
-const mongoose = require('mongoose');
-const { ResourceType, PrincipalType, PrincipalModel } = require('librechat-data-provider');
-const { SystemCapabilities } = require('@librechat/data-schemas');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { setDbForTests, SystemCapabilities } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
+const { ResourceType, PrincipalType, SystemRoles } = require('librechat-data-provider');
 const { canAccessMCPServerResource } = require('./canAccessMCPServerResource');
-const { User, Role, AclEntry, SystemGrant } = require('~/db/models');
-const { createMCPServer } = require('~/models');
+const { createMCPServer, grantPermission, grantCapability } = require('~/models');
 
 describe('canAccessMCPServerResource middleware', () => {
-  let mongoServer;
+  let t;
   let req, res, next;
-  let testUser;
+  let testUserId;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
+    t = await createTestDb();
+    setDbForTests(t.app);
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await mongoose.connection.dropDatabase();
-    await Role.create({
-      name: 'test-role',
-      permissions: {
-        MCP_SERVERS: {
-          USE: true,
-          CREATE: true,
-          SHARE: true,
-        },
-      },
-    });
+    await truncateAllTables(t);
 
-    // Create a test user
-    testUser = await User.create({
+    // Create a test user (real FK-backed row — mcp_servers.author / acl_entries.granted_by are FKs)
+    testUserId = await seedUser(t.db, {
       email: 'test@example.com',
       name: 'Test User',
       username: 'testuser',
@@ -44,7 +31,7 @@ describe('canAccessMCPServerResource middleware', () => {
     });
 
     req = {
-      user: { id: testUser._id, role: testUser.role },
+      user: { id: testUserId, role: 'test-role' },
       params: {},
     };
     res = {
@@ -100,19 +87,18 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp',
           title: 'Test MCP Server',
         },
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entry for the author (owner permissions)
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer._id,
-        permBits: 15, // All permissions (1+2+4+8)
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer._id,
+        15, // All permissions (1+2+4+8)
+        testUserId,
+      );
 
       req.params.serverName = mcpServer.serverName;
 
@@ -125,7 +111,7 @@ describe('canAccessMCPServerResource middleware', () => {
 
     test('should deny access when user is not the author and has no ACL entry', async () => {
       // Create an MCP server owned by a different user
-      const otherUser = await User.create({
+      const otherUserId = await seedUser(t.db, {
         email: 'other@example.com',
         name: 'Other User',
         username: 'otheruser',
@@ -138,19 +124,18 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp',
           title: 'Other User MCP Server',
         },
-        author: otherUser._id,
+        author: otherUserId,
       });
 
       // Create ACL entry for the other user (owner)
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: otherUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer._id,
-        permBits: 15, // All permissions
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        otherUserId,
+        ResourceType.MCPSERVER,
+        mcpServer._id,
+        15, // All permissions
+        otherUserId,
+      );
 
       req.params.serverName = mcpServer.serverName;
 
@@ -167,7 +152,7 @@ describe('canAccessMCPServerResource middleware', () => {
 
     test('should allow access when user has ACL entry with sufficient permissions', async () => {
       // Create an MCP server owned by a different user
-      const otherUser = await User.create({
+      const otherUserId = await seedUser(t.db, {
         email: 'other2@example.com',
         name: 'Other User 2',
         username: 'otheruser2',
@@ -180,19 +165,18 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp',
           title: 'Shared MCP Server',
         },
-        author: otherUser._id,
+        author: otherUserId,
       });
 
       // Create ACL entry granting view permission to test user
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer._id,
-        permBits: 1, // VIEW permission
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer._id,
+        1, // VIEW permission
+        otherUserId,
+      );
 
       req.params.serverName = mcpServer.serverName;
 
@@ -205,7 +189,7 @@ describe('canAccessMCPServerResource middleware', () => {
 
     test('should deny access when ACL permissions are insufficient', async () => {
       // Create an MCP server owned by a different user
-      const otherUser = await User.create({
+      const otherUserId = await seedUser(t.db, {
         email: 'other3@example.com',
         name: 'Other User 3',
         username: 'otheruser3',
@@ -218,19 +202,18 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp',
           title: 'Limited Access MCP Server',
         },
-        author: otherUser._id,
+        author: otherUserId,
       });
 
       // Create ACL entry granting only view permission
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer._id,
-        permBits: 1, // VIEW permission only
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer._id,
+        1, // VIEW permission only
+        otherUserId,
+      );
 
       req.params.serverName = mcpServer.serverName;
 
@@ -266,19 +249,18 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp',
           title: 'Custom Param MCP Server',
         },
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entry for the author
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer._id,
-        permBits: 15, // All permissions
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer._id,
+        15, // All permissions
+        testUserId,
+      );
 
       req.params.mcpId = mcpServer.serverName; // Using custom param name
 
@@ -303,19 +285,18 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp',
           title: 'Permission Test MCP Server',
         },
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entry with all permissions for the owner
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer._id,
-        permBits: 15, // All permissions (1+2+4+8)
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer._id,
+        15, // All permissions (1+2+4+8)
+        testUserId,
+      );
 
       req.params.serverName = mcpServer.serverName;
     });
@@ -360,19 +341,18 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp',
           title: 'Integration Test MCP Server',
         },
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entry for the author
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer._id,
-        permBits: 15, // All permissions
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer._id,
+        15, // All permissions
+        testUserId,
+      );
 
       req.params.serverName = mcpServer.serverName;
 
@@ -396,19 +376,18 @@ describe('canAccessMCPServerResource middleware', () => {
           title: 'CRUD Test MCP Server',
           description: 'Testing integration',
         },
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entry for the author
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer._id,
-        permBits: 15, // All permissions
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer._id,
+        15, // All permissions
+        testUserId,
+      );
 
       req.params.serverName = mcpServer.serverName;
 
@@ -443,19 +422,18 @@ describe('canAccessMCPServerResource middleware', () => {
           args: ['server.js'],
           title: 'Stdio MCP Server',
         },
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entry for the author
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer._id,
-        permBits: 15,
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer._id,
+        15,
+        testUserId,
+      );
 
       req.params.serverName = mcpServer.serverName;
 
@@ -513,10 +491,8 @@ describe('canAccessMCPServerResource middleware', () => {
     });
 
     test('should allow users with MANAGE_MCP_SERVERS capability to bypass permission checks', async () => {
-      const { SystemRoles } = require('librechat-data-provider');
-
       // Create an MCP server owned by another user
-      const otherUser = await User.create({
+      const otherUserId = await seedUser(t.db, {
         email: 'owner@example.com',
         name: 'Owner User',
         username: 'owneruser',
@@ -529,19 +505,18 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp',
           title: 'Admin Test MCP Server',
         },
-        author: otherUser._id,
+        author: otherUserId,
       });
 
       // Seed MANAGE_MCP_SERVERS capability for the ADMIN role
-      await SystemGrant.create({
+      await grantCapability({
         principalType: PrincipalType.ROLE,
         principalId: SystemRoles.ADMIN,
         capability: SystemCapabilities.MANAGE_MCP_SERVERS,
-        grantedAt: new Date(),
       });
 
       // Set user as admin
-      req.user = { id: testUser._id, role: SystemRoles.ADMIN };
+      req.user = { id: testUserId, role: SystemRoles.ADMIN };
       req.params.serverName = mcpServer.serverName;
 
       const middleware = canAccessMCPServerResource({ requiredPermission: 4 }); // DELETE permission
@@ -579,7 +554,7 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp1',
           title: 'Duplicate Title',
         },
-        author: testUser._id,
+        author: testUserId,
       });
 
       const mcpServer2 = await createMCPServer({
@@ -588,29 +563,27 @@ describe('canAccessMCPServerResource middleware', () => {
           url: 'https://example.com/mcp2',
           title: 'Duplicate Title',
         },
-        author: testUser._id,
+        author: testUserId,
       });
 
       // Create ACL entries for both
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer1._id,
-        permBits: 15,
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer1._id,
+        15,
+        testUserId,
+      );
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.MCPSERVER,
-        resourceId: mcpServer2._id,
-        permBits: 15,
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.MCPSERVER,
+        mcpServer2._id,
+        15,
+        testUserId,
+      );
 
       // Verify they have different serverNames
       expect(mcpServer1.serverName).toBe('duplicate-title');

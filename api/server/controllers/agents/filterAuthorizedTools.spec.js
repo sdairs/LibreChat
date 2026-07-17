@@ -1,8 +1,7 @@
-const mongoose = require('mongoose');
 const { v4: uuidv4 } = require('uuid');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 const { Constants, actionDelimiter } = require('librechat-data-provider');
-const { agentSchema } = require('@librechat/data-schemas');
-const { MongoMemoryServer } = require('mongodb-memory-server');
 
 const d = Constants.mcp_delimiter;
 
@@ -51,18 +50,6 @@ jest.mock('~/server/services/PermissionService', () => ({
   checkPermission: jest.fn().mockResolvedValue(true),
 }));
 
-jest.mock('~/models', () => {
-  const mongoose = require('mongoose');
-  const { createModels, createMethods } = require('@librechat/data-schemas');
-  createModels(mongoose);
-  const methods = createMethods(mongoose);
-  return {
-    ...methods,
-    getCategoriesWithCounts: jest.fn(),
-    deleteFileByFilter: jest.fn(),
-  };
-});
-
 jest.mock('~/cache', () => ({
   getLogStores: jest.fn(() => ({
     get: jest.fn(),
@@ -80,28 +67,37 @@ const {
 } = require('./v1');
 
 const { getMCPServersRegistry } = require('~/config');
+const { createAgent, updateAgent, getAgent } = require('~/models');
 
-let Agent;
+let t;
+
+/**
+ * Seeds an agent with two versions (V1 then V2) using the real DAL: createAgent produces the first
+ * version, updateAgent appends the second. Returns the client-facing agent id.
+ */
+const makeVersionedAgent = async (author, v1Tools, v2Tools) => {
+  const id = `agent_${uuidv4()}`;
+  await createAgent({ id, name: 'V1', provider: 'openai', model: 'gpt-4', author, tools: v1Tools });
+  await updateAgent({ id }, { name: 'V2', tools: v2Tools });
+  return id;
+};
+
+beforeAll(async () => {
+  t = await createTestDb();
+  setDbForTests(t.app);
+}, 20000);
+
+afterAll(async () => {
+  setDbForTests(undefined);
+  await t.drop();
+});
 
 describe('MCP Tool Authorization', () => {
-  let mongoServer;
   let mockReq;
   let mockRes;
 
-  beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
-    Agent = mongoose.models.Agent || mongoose.model('Agent', agentSchema);
-  }, 20000);
-
-  afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
-  });
-
   beforeEach(async () => {
-    await Agent.deleteMany({});
+    await truncateAllTables(t);
     jest.clearAllMocks();
 
     getMCPServersRegistry.mockImplementation(() => ({
@@ -115,7 +111,7 @@ describe('MCP Tool Authorization', () => {
 
     mockReq = {
       user: {
-        id: new mongoose.Types.ObjectId().toString(),
+        id: await seedUser(t.db),
         role: 'USER',
       },
       body: {},
@@ -487,7 +483,7 @@ describe('MCP Tool Authorization', () => {
 
       expect(mockRes.status).toHaveBeenCalledWith(201);
       const agent = mockRes.json.mock.calls[0][0];
-      const agentInDb = await Agent.findOne({ id: agent.id });
+      const agentInDb = await getAgent({ id: agent.id });
       expect(agentInDb.mcpServerNames).toContain('authorizedServer');
       expect(agentInDb.mcpServerNames).not.toContain('forbiddenServer');
     });
@@ -498,25 +494,14 @@ describe('MCP Tool Authorization', () => {
     let existingAgentAuthorId;
 
     beforeEach(async () => {
-      existingAgentAuthorId = new mongoose.Types.ObjectId();
-      const agent = await Agent.create({
+      existingAgentAuthorId = await seedUser(t.db);
+      const agent = await createAgent({
         id: `agent_${uuidv4()}`,
         name: 'Original Agent',
         provider: 'openai',
         model: 'gpt-4',
         author: existingAgentAuthorId,
         tools: ['web_search', `existingTool${d}authorizedServer`],
-        mcpServerNames: ['authorizedServer'],
-        versions: [
-          {
-            name: 'Original Agent',
-            provider: 'openai',
-            model: 'gpt-4',
-            tools: ['web_search', `existingTool${d}authorizedServer`],
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          },
-        ],
       });
       existingAgentId = agent.id;
     });
@@ -590,7 +575,7 @@ describe('MCP Tool Authorization', () => {
 
     test('should not strip shared agent MCP tools on unrelated editor changes after revocation', async () => {
       mockUserCanUseMCPServers.mockResolvedValue(false);
-      mockReq.user.id = new mongoose.Types.ObjectId().toString();
+      mockReq.user.id = await seedUser(t.db);
       mockReq.params.id = existingAgentId;
       mockReq.body = {
         name: 'Shared Rename After Revocation',
@@ -600,7 +585,7 @@ describe('MCP Tool Authorization', () => {
 
       expect(mockRes.json).toHaveBeenCalled();
       const updatedAgent = mockRes.json.mock.calls[0][0];
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(updatedAgent.tools).toContain(`existingTool${d}authorizedServer`);
       expect(updatedAgent.name).toBe('Shared Rename After Revocation');
       expect(agentInDb.tools).toContain(`existingTool${d}authorizedServer`);
@@ -609,7 +594,7 @@ describe('MCP Tool Authorization', () => {
 
     test('should not strip shared agent MCP tools on frontend-style full tools save after revocation', async () => {
       mockUserCanUseMCPServers.mockResolvedValue(false);
-      mockReq.user.id = new mongoose.Types.ObjectId().toString();
+      mockReq.user.id = await seedUser(t.db);
       mockReq.params.id = existingAgentId;
       mockReq.body = {
         name: 'Shared Full Save After Revocation',
@@ -620,7 +605,7 @@ describe('MCP Tool Authorization', () => {
 
       expect(mockRes.json).toHaveBeenCalled();
       const updatedAgent = mockRes.json.mock.calls[0][0];
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(updatedAgent.tools).toContain(`existingTool${d}authorizedServer`);
       expect(updatedAgent.name).toBe('Shared Full Save After Revocation');
       expect(agentInDb.tools).toContain(`existingTool${d}authorizedServer`);
@@ -630,7 +615,7 @@ describe('MCP Tool Authorization', () => {
 
     test('should reject new shared-agent MCP tools after revocation while retaining existing MCP tools', async () => {
       mockUserCanUseMCPServers.mockResolvedValue(false);
-      mockReq.user.id = new mongoose.Types.ObjectId().toString();
+      mockReq.user.id = await seedUser(t.db);
       mockReq.params.id = existingAgentId;
       mockReq.body = {
         tools: ['web_search', `existingTool${d}authorizedServer`, `newTool${d}anotherServer`],
@@ -640,7 +625,7 @@ describe('MCP Tool Authorization', () => {
 
       expect(mockRes.json).toHaveBeenCalled();
       const updatedAgent = mockRes.json.mock.calls[0][0];
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(updatedAgent.tools).toContain(`existingTool${d}authorizedServer`);
       expect(updatedAgent.tools).not.toContain(`newTool${d}anotherServer`);
       expect(agentInDb.tools).toContain(`existingTool${d}authorizedServer`);
@@ -654,9 +639,10 @@ describe('MCP Tool Authorization', () => {
       // genuine OpenAPI action tool (isActionTool === true). Losing
       // MCP_SERVERS.USE must not drop it — action use is unrelated to MCP.
       const actionTool = `sync_mcp_state${actionDelimiter}api---example---com`;
-      await Agent.updateOne(
+      await updateAgent(
         { id: existingAgentId },
-        { $set: { tools: ['web_search', actionTool] } },
+        { tools: ['web_search', actionTool] },
+        { skipVersioning: true },
       );
 
       mockUserCanUseMCPServers.mockResolvedValue(false);
@@ -671,7 +657,7 @@ describe('MCP Tool Authorization', () => {
 
       expect(mockRes.json).toHaveBeenCalled();
       const updatedAgent = mockRes.json.mock.calls[0][0];
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(updatedAgent.tools).toContain(actionTool);
       expect(updatedAgent.tools).toContain('web_search');
       expect(agentInDb.mcpServerNames).toEqual([]);
@@ -748,25 +734,14 @@ describe('MCP Tool Authorization', () => {
     let sourceAgentAuthorId;
 
     beforeEach(async () => {
-      sourceAgentAuthorId = new mongoose.Types.ObjectId();
-      const agent = await Agent.create({
+      sourceAgentAuthorId = await seedUser(t.db);
+      const agent = await createAgent({
         id: `agent_${uuidv4()}`,
         name: 'Source Agent',
         provider: 'openai',
         model: 'gpt-4',
         author: sourceAgentAuthorId,
         tools: ['web_search', `tool${d}authorizedServer`, `tool${d}forbiddenServer`],
-        mcpServerNames: ['authorizedServer', 'forbiddenServer'],
-        versions: [
-          {
-            name: 'Source Agent',
-            provider: 'openai',
-            model: 'gpt-4',
-            tools: ['web_search', `tool${d}authorizedServer`, `tool${d}forbiddenServer`],
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          },
-        ],
       });
       sourceAgentId = agent.id;
     });
@@ -788,7 +763,7 @@ describe('MCP Tool Authorization', () => {
       expect(newAgent.tools).toContain(`tool${d}authorizedServer`);
       expect(newAgent.tools).not.toContain(`tool${d}forbiddenServer`);
 
-      const agentInDb = await Agent.findOne({ id: newAgent.id });
+      const agentInDb = await getAgent({ id: newAgent.id });
       expect(agentInDb.mcpServerNames).toContain('authorizedServer');
       expect(agentInDb.mcpServerNames).not.toContain('forbiddenServer');
     });
@@ -816,37 +791,15 @@ describe('MCP Tool Authorization', () => {
     let existingAgentAuthorId;
 
     beforeEach(async () => {
-      existingAgentAuthorId = new mongoose.Types.ObjectId();
-      const agent = await Agent.create({
-        id: `agent_${uuidv4()}`,
-        name: 'Reverted Agent V2',
-        provider: 'openai',
-        model: 'gpt-4',
-        author: existingAgentAuthorId,
-        tools: ['web_search'],
-        versions: [
-          {
-            name: 'Reverted Agent V1',
-            provider: 'openai',
-            model: 'gpt-4',
-            tools: ['web_search', `oldTool${d}revokedServer`],
-            createdAt: new Date(Date.now() - 10000),
-            updatedAt: new Date(Date.now() - 10000),
-          },
-          {
-            name: 'Reverted Agent V2',
-            provider: 'openai',
-            model: 'gpt-4',
-            tools: ['web_search'],
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          },
-        ],
-      });
-      existingAgentId = agent.id;
+      existingAgentAuthorId = await seedUser(t.db);
     });
 
     test('should strip unauthorized MCP tools after reverting to a previous version', async () => {
+      existingAgentId = await makeVersionedAgent(
+        existingAgentAuthorId,
+        ['web_search', `oldTool${d}revokedServer`],
+        ['web_search'],
+      );
       mockGetAllServerConfigs.mockResolvedValue({
         authorizedServer: { type: 'sse' },
       });
@@ -862,15 +815,16 @@ describe('MCP Tool Authorization', () => {
       expect(result.tools).toContain('web_search');
       expect(result.tools).not.toContain(`oldTool${d}revokedServer`);
 
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(agentInDb.tools).toContain('web_search');
       expect(agentInDb.tools).not.toContain(`oldTool${d}revokedServer`);
     });
 
     test('should keep authorized MCP tools after revert', async () => {
-      await Agent.updateOne(
-        { id: existingAgentId },
-        { $set: { 'versions.0.tools': ['web_search', `tool${d}authorizedServer`] } },
+      existingAgentId = await makeVersionedAgent(
+        existingAgentAuthorId,
+        ['web_search', `tool${d}authorizedServer`],
+        ['web_search'],
       );
 
       mockReq.user.id = existingAgentAuthorId.toString();
@@ -886,17 +840,10 @@ describe('MCP Tool Authorization', () => {
     });
 
     test('should preserve version MCP tools when registry is unavailable on revert', async () => {
-      await Agent.updateOne(
-        { id: existingAgentId },
-        {
-          $set: {
-            'versions.0.tools': [
-              'web_search',
-              `validTool${d}authorizedServer`,
-              `otherTool${d}anotherServer`,
-            ],
-          },
-        },
+      existingAgentId = await makeVersionedAgent(
+        existingAgentAuthorId,
+        ['web_search', `validTool${d}authorizedServer`, `otherTool${d}anotherServer`],
+        ['web_search'],
       );
 
       getMCPServersRegistry.mockImplementation(() => {
@@ -915,7 +862,7 @@ describe('MCP Tool Authorization', () => {
       expect(result.tools).toContain(`validTool${d}authorizedServer`);
       expect(result.tools).toContain(`otherTool${d}anotherServer`);
 
-      const agentInDb = await Agent.findOne({ id: existingAgentId });
+      const agentInDb = await getAgent({ id: existingAgentId });
       expect(agentInDb.tools).toContain(`validTool${d}authorizedServer`);
       expect(agentInDb.tools).toContain(`otherTool${d}anotherServer`);
     });

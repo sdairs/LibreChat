@@ -1,15 +1,11 @@
-jest.mock('@librechat/data-schemas', () => ({
-  ...jest.requireActual('@librechat/data-schemas'),
-  logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn(), debug: jest.fn() },
-}));
-
-import mongoose, { Types, Model } from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import { createModels, createMethods } from '@librechat/data-schemas';
-import { PrincipalType, AccessRoleIds } from 'librechat-data-provider';
-import type { IAclEntry, ISharedLink } from '@librechat/data-schemas';
+import mongoose from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
+import { sql } from 'drizzle-orm';
+import { createMethods, setDbForTests, getInsertTenantId } from '@librechat/data-schemas';
+import { PrincipalType, ResourceType, AccessRoleIds } from 'librechat-data-provider';
+import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
+import type { IAclEntry } from '@librechat/data-schemas';
 import {
-  autoMigrateLegacyLink,
   grantCreationPermissions,
   ensureLinkPermissions,
   updateSharedLinkPermissionsExpiration,
@@ -18,179 +14,79 @@ import {
   deleteAllSharedLinksWithCleanup,
 } from './service';
 
-let mongoServer: MongoMemoryServer;
-let AclEntry: Model<IAclEntry>;
-let SharedLink: Model<ISharedLink>;
+// Mock only the logger; every other export (setDbForTests, createMethods, …) stays real so the
+// injected test DB and the method code share one module instance (p2-conventions §7).
+jest.mock('@librechat/data-schemas', () => ({
+  ...jest.requireActual('@librechat/data-schemas'),
+  logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn(), debug: jest.fn() },
+}));
+
+const newId = (): string => uuidv7();
+
+// The published `./testing` subpath ships no `.d.ts` for the opaque DB handle brand that
+// `setDbForTests` expects, so widen the injection at the one boundary (harness dist-types gap).
+const injectTestDb = setDbForTests as (handle: unknown) => void;
+
+let t: Awaited<ReturnType<typeof createTestDb>>;
+let dbMethods: ReturnType<typeof createMethods>;
+let userId: string;
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  createModels(mongoose);
-  const methods = createMethods(mongoose);
-  await methods.seedDefaultRoles();
-  AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
-  SharedLink = mongoose.models.SharedLink as Model<ISharedLink>;
+  t = await createTestDb();
+  injectTestDb(t.app);
+  dbMethods = createMethods(mongoose);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  injectTestDb(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await AclEntry.deleteMany({});
-  await SharedLink.deleteMany({});
+  await truncateAllTables(t);
+  await dbMethods.seedDefaultRoles();
+  userId = await seedUser(t.db);
 });
 
-const userId = new Types.ObjectId().toString();
-
-async function createTestLink(overrides: Partial<ISharedLink> = {}) {
-  return SharedLink.create({
-    shareId: `share-${Date.now()}-${Math.random()}`,
-    conversationId: 'convo1',
-    user: userId,
-    messages: [],
-    ...overrides,
-  });
+interface LinkOverrides {
+  conversationId?: string;
+  expiredAt?: Date | null;
+  user?: string | null;
 }
 
-describe('autoMigrateLegacyLink', () => {
-  async function createLegacyLink(isPublic: boolean) {
-    const link = await createTestLink();
-    await mongoose.connection
-      .db!.collection('sharedlinks')
-      .updateOne({ _id: link._id }, { $set: { isPublic } });
-    return link;
-  }
+async function createTestLink(
+  overrides: LinkOverrides = {},
+): Promise<{ _id: string; shareId: string; conversationId: string }> {
+  const id = newId();
+  const shareId = `share-${newId()}`;
+  const conversationId = overrides.conversationId ?? newId();
+  const user = overrides.user === undefined ? userId : overrides.user;
+  const expiredAt = overrides.expiredAt ?? null;
+  await t.db.execute(sql`
+    INSERT INTO shared_links (id, share_id, conversation_id, user_id, message_ids, expired_at, tenant_id)
+    VALUES (${id}, ${shareId}, ${conversationId}, ${user}, '{}'::uuid[], ${expiredAt}, ${getInsertTenantId()})
+  `);
+  return { _id: id, shareId, conversationId };
+}
 
-  async function createOwnerlessLegacyLink(isPublic: boolean) {
-    const link = await SharedLink.create({
-      shareId: `share-${Date.now()}-${Math.random()}`,
-      conversationId: 'convo1',
-      messages: [],
-    });
-    await mongoose.connection
-      .db!.collection('sharedlinks')
-      .updateOne({ _id: link._id }, { $set: { isPublic } });
-    return link;
-  }
+function aclEntriesFor(resourceId: string): Promise<IAclEntry[]> {
+  return dbMethods.findEntriesByResource(ResourceType.SHARED_LINK, resourceId);
+}
 
-  test('grants OWNER and PUBLIC VIEWER for public legacy link', async () => {
-    const link = await createLegacyLink(true);
-    await autoMigrateLegacyLink({
-      _id: link._id,
-      conversationId: link.conversationId,
-      user: userId,
-      shareId: link.shareId,
-      isPublic: true,
-    });
-
-    const entries = await AclEntry.find({ resourceId: link._id }).lean();
-    const hasOwner = entries.some((e) => e.principalType === PrincipalType.USER);
-    const hasPublic = entries.some((e) => e.principalType === PrincipalType.PUBLIC);
-    expect(hasOwner).toBe(true);
-    expect(hasPublic).toBe(true);
-  });
-
-  test('grants OWNER only for private legacy link (isPublic: false)', async () => {
-    const link = await createLegacyLink(false);
-    await autoMigrateLegacyLink({
-      _id: link._id,
-      conversationId: link.conversationId,
-      user: userId,
-      shareId: link.shareId,
-      isPublic: false,
-    });
-
-    const entries = await AclEntry.find({ resourceId: link._id }).lean();
-    const hasOwner = entries.some((e) => e.principalType === PrincipalType.USER);
-    const hasPublic = entries.some((e) => e.principalType === PrincipalType.PUBLIC);
-    expect(hasOwner).toBe(true);
-    expect(hasPublic).toBe(false);
-  });
-
-  test('grants PUBLIC VIEWER for ownerless public legacy link', async () => {
-    const link = await createOwnerlessLegacyLink(true);
-    await autoMigrateLegacyLink({
-      _id: link._id,
-      conversationId: link.conversationId,
-      shareId: link.shareId,
-      isPublic: true,
-    });
-
-    const entries = await AclEntry.find({ resourceId: link._id }).lean();
-    const hasOwner = entries.some((e) => e.principalType === PrincipalType.USER);
-    const hasPublic = entries.some((e) => e.principalType === PrincipalType.PUBLIC);
-    expect(hasOwner).toBe(false);
-    expect(hasPublic).toBe(true);
-  });
-
-  test('removes isPublic field from document', async () => {
-    const link = await createLegacyLink(true);
-    await autoMigrateLegacyLink({
-      _id: link._id,
-      conversationId: link.conversationId,
-      user: userId,
-      shareId: link.shareId,
-      isPublic: true,
-    });
-
-    const rawDoc = await mongoose.connection
-      .db!.collection('sharedlinks')
-      .findOne({ _id: link._id });
-    expect(rawDoc).not.toHaveProperty('isPublic');
-  });
-
-  test('preserves isPublic when grant fails, allowing retry on next access', async () => {
-    const link = await createLegacyLink(true);
-    const AccessRole = mongoose.models.AccessRole;
-    await AccessRole.deleteOne({ accessRoleId: AccessRoleIds.SHARED_LINK_OWNER });
-
-    try {
-      await autoMigrateLegacyLink({
-        _id: link._id,
-        conversationId: link.conversationId,
-        user: userId,
-        shareId: link.shareId,
-        isPublic: true,
-      });
-
-      const rawDoc = await mongoose.connection
-        .db!.collection('sharedlinks')
-        .findOne({ _id: link._id });
-      expect(rawDoc).toHaveProperty('isPublic');
-    } finally {
-      const methods = createMethods(mongoose);
-      await methods.seedDefaultRoles();
-    }
-  });
-
-  test('is idempotent — does not duplicate ACL entries on repeated calls', async () => {
-    const link = await createLegacyLink(true);
-    const args = {
-      _id: link._id,
-      conversationId: link.conversationId,
-      user: userId,
-      shareId: link.shareId,
-      isPublic: true,
-    };
-    await autoMigrateLegacyLink(args);
-    await autoMigrateLegacyLink(args);
-
-    const ownerEntries = await AclEntry.find({
-      resourceId: link._id,
-      principalType: PrincipalType.USER,
-    }).lean();
-    expect(ownerEntries).toHaveLength(1);
-  });
-});
+async function dropOwnerRole(): Promise<void> {
+  await t.db.execute(
+    sql`DELETE FROM access_roles WHERE access_role_id = ${AccessRoleIds.SHARED_LINK_OWNER}`,
+  );
+}
 
 describe('grantCreationPermissions', () => {
   test('creates OWNER and PUBLIC VIEWER AclEntries', async () => {
     const link = await createTestLink();
     await grantCreationPermissions(link._id, userId, true);
 
-    const entries = await AclEntry.find({ resourceId: link._id }).lean();
+    const entries = await aclEntriesFor(link._id);
     expect(entries).toHaveLength(2);
 
     const owner = entries.find((e) => e.principalType === PrincipalType.USER);
@@ -205,7 +101,7 @@ describe('grantCreationPermissions', () => {
     const link = await createTestLink();
     await grantCreationPermissions(link._id, userId, false);
 
-    const entries = await AclEntry.find({ resourceId: link._id }).lean();
+    const entries = await aclEntriesFor(link._id);
     expect(entries).toHaveLength(1);
     expect(entries[0].principalType).toBe(PrincipalType.USER);
   });
@@ -216,7 +112,7 @@ describe('grantCreationPermissions', () => {
 
     await grantCreationPermissions(link._id, userId, true, expiredAt);
 
-    const entries = await AclEntry.find({ resourceId: link._id }).lean();
+    const entries = await aclEntriesFor(link._id);
     expect(entries).toHaveLength(2);
     for (const entry of entries) {
       expect(entry.expiredAt?.toISOString()).toBe(expiredAt.toISOString());
@@ -225,19 +121,12 @@ describe('grantCreationPermissions', () => {
 
   test('deletes SharedLink when OWNER grant fails', async () => {
     const link = await createTestLink();
+    await dropOwnerRole();
 
-    try {
-      const AccessRole = mongoose.models.AccessRole;
-      await AccessRole.deleteOne({ accessRoleId: AccessRoleIds.SHARED_LINK_OWNER });
+    await expect(grantCreationPermissions(link._id, userId, true)).rejects.toThrow();
 
-      await expect(grantCreationPermissions(link._id, userId, true)).rejects.toThrow();
-
-      const linkAfter = await SharedLink.findById(link._id);
-      expect(linkAfter).toBeNull();
-    } finally {
-      const methods = createMethods(mongoose);
-      await methods.seedDefaultRoles();
-    }
+    const linkAfter = await dbMethods.getSharedLinkById(link._id);
+    expect(linkAfter).toBeNull();
   });
 });
 
@@ -245,12 +134,11 @@ describe('ensureLinkPermissions', () => {
   test('creates OWNER AclEntry for legacy link with no entries', async () => {
     const link = await createTestLink();
 
-    const beforeCount = await AclEntry.countDocuments({ resourceId: link._id });
-    expect(beforeCount).toBe(0);
+    expect(await aclEntriesFor(link._id)).toHaveLength(0);
 
     await ensureLinkPermissions(link._id, userId);
 
-    const entries = await AclEntry.find({ resourceId: link._id }).lean();
+    const entries = await aclEntriesFor(link._id);
     expect(entries).toHaveLength(1);
     expect(entries[0].principalType).toBe(PrincipalType.USER);
   });
@@ -261,24 +149,24 @@ describe('ensureLinkPermissions', () => {
     await ensureLinkPermissions(link._id, userId);
     await ensureLinkPermissions(link._id, userId);
 
-    const entries = await AclEntry.find({ resourceId: link._id }).lean();
+    const entries = await aclEntriesFor(link._id);
     expect(entries).toHaveLength(1);
+  });
+
+  test('is a no-op when the shared link does not exist', async () => {
+    const unknownId = newId();
+    await ensureLinkPermissions(unknownId, userId);
+    expect(await aclEntriesFor(unknownId)).toHaveLength(0);
   });
 
   test('does not delete the SharedLink on failure', async () => {
     const link = await createTestLink();
-    const AccessRole = mongoose.models.AccessRole;
-    await AccessRole.deleteOne({ accessRoleId: AccessRoleIds.SHARED_LINK_OWNER });
+    await dropOwnerRole();
 
-    try {
-      await ensureLinkPermissions(link._id, userId);
+    await ensureLinkPermissions(link._id, userId);
 
-      const linkAfter = await SharedLink.findById(link._id);
-      expect(linkAfter).not.toBeNull();
-    } finally {
-      const methods = createMethods(mongoose);
-      await methods.seedDefaultRoles();
-    }
+    const linkAfter = await dbMethods.getSharedLinkById(link._id);
+    expect(linkAfter).not.toBeNull();
   });
 });
 
@@ -290,7 +178,7 @@ describe('updateSharedLinkPermissionsExpiration', () => {
     const expiredAt = new Date(Date.now() + 60 * 60 * 1000);
     await updateSharedLinkPermissionsExpiration(link._id, expiredAt);
 
-    const expiringEntries = await AclEntry.find({ resourceId: link._id }).lean();
+    const expiringEntries = await aclEntriesFor(link._id);
     expect(expiringEntries).toHaveLength(2);
     for (const entry of expiringEntries) {
       expect(entry.expiredAt?.toISOString()).toBe(expiredAt.toISOString());
@@ -298,7 +186,8 @@ describe('updateSharedLinkPermissionsExpiration', () => {
 
     await updateSharedLinkPermissionsExpiration(link._id, null);
 
-    const retainedEntries = await AclEntry.find({ resourceId: link._id }).lean();
+    const retainedEntries = await aclEntriesFor(link._id);
+    expect(retainedEntries).toHaveLength(2);
     for (const entry of retainedEntries) {
       expect(entry).not.toHaveProperty('expiredAt');
     }
@@ -310,17 +199,17 @@ describe('deleteSharedLinkWithCleanup', () => {
     const link = await createTestLink();
     await grantCreationPermissions(link._id, userId, true);
 
-    const result = await deleteSharedLinkWithCleanup(userId, link.shareId!);
+    const result = await deleteSharedLinkWithCleanup(userId, link.shareId);
 
-    expect(result).toMatchObject({ success: true, shareId: link.shareId! });
-    expect(result!._id).toBe(link._id.toString());
+    expect(result).toMatchObject({ success: true, shareId: link.shareId });
+    expect(result!._id).toBe(link._id);
 
-    const linkAfter = await SharedLink.findById(link._id);
+    const linkAfter = await dbMethods.getSharedLinkById(link._id);
     expect(linkAfter).toBeNull();
 
     // ACL cleanup is async (fire-and-forget), wait briefly
-    await new Promise((r) => setTimeout(r, 100));
-    const aclAfter = await AclEntry.find({ resourceId: link._id }).lean();
+    await sleep(100);
+    const aclAfter = await aclEntriesFor(link._id);
     expect(aclAfter).toHaveLength(0);
   });
 
@@ -332,27 +221,29 @@ describe('deleteSharedLinkWithCleanup', () => {
 
 describe('deleteConvoSharedLinksWithCleanup', () => {
   test('deletes all links for conversation and cleans up ACLs', async () => {
-    const link1 = await createTestLink({ conversationId: 'convo-a' });
-    const link2 = await createTestLink({ conversationId: 'convo-a' });
+    const conversationId = newId();
+    const link1 = await createTestLink({ conversationId });
+    const link2 = await createTestLink({ conversationId });
     await grantCreationPermissions(link1._id, userId, true);
     await grantCreationPermissions(link2._id, userId, false);
 
-    const result = await deleteConvoSharedLinksWithCleanup(userId, 'convo-a');
+    const result = await deleteConvoSharedLinksWithCleanup(userId, conversationId);
 
     expect(result.deletedCount).toBe(2);
 
-    await new Promise((r) => setTimeout(r, 100));
-    const aclAfter = await AclEntry.find({
-      resourceId: { $in: [link1._id, link2._id] },
-    }).lean();
+    await sleep(100);
+    const aclAfter = await dbMethods.findEntriesByResources(ResourceType.SHARED_LINK, [
+      link1._id,
+      link2._id,
+    ]);
     expect(aclAfter).toHaveLength(0);
   });
 });
 
 describe('deleteAllSharedLinksWithCleanup', () => {
   test('deletes all user links and cleans up ACLs', async () => {
-    const link1 = await createTestLink({ conversationId: 'c1' });
-    const link2 = await createTestLink({ conversationId: 'c2' });
+    const link1 = await createTestLink();
+    const link2 = await createTestLink();
     await grantCreationPermissions(link1._id, userId, true);
     await grantCreationPermissions(link2._id, userId, true);
 
@@ -360,10 +251,11 @@ describe('deleteAllSharedLinksWithCleanup', () => {
 
     expect(result.deletedCount).toBe(2);
 
-    await new Promise((r) => setTimeout(r, 100));
-    const aclAfter = await AclEntry.find({
-      resourceId: { $in: [link1._id, link2._id] },
-    }).lean();
+    await sleep(100);
+    const aclAfter = await dbMethods.findEntriesByResources(ResourceType.SHARED_LINK, [
+      link1._id,
+      link2._id,
+    ]);
     expect(aclAfter).toHaveLength(0);
   });
 });

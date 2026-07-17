@@ -451,11 +451,8 @@ function toColumnValues(data: Partial<IUser>): Partial<typeof users.$inferInsert
   return values;
 }
 
-/** Factory function that takes mongoose instance and returns the methods */
-export function createUserMethods(
-  _mongoose: typeof import('mongoose'),
-  deps: UserMethodDeps = {},
-): {
+/** Factory function that returns the Postgres-backed user methods */
+export function createUserMethods(deps: UserMethodDeps = {}): {
   findUser: (
     searchCriteria: mongoose.FilterQuery<IUser>,
     fieldsToSelect?: string | string[] | null,

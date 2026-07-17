@@ -131,7 +131,7 @@ function capabilityCondition(capabilities: string[]): SQL {
 const GRANTS_DEFAULT_LIMIT = 50;
 const GRANTS_MAX_LIMIT = 200;
 
-export function createSystemGrantMethods(_mongoose: typeof import('mongoose')): {
+export function createSystemGrantMethods(): {
   grantCapability: (
     {
       principalType,

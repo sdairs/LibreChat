@@ -24,12 +24,8 @@ function toKeyDoc(row: KeyRow): Record<string, unknown> {
   });
 }
 
-/**
- * Factory function that takes the (now unused) mongoose instance and returns the key methods,
- * ported to Postgres. The `mongoose` param is retained for the frozen `createMethods` wiring and
- * is dropped by the final P2 cleanup agent.
- */
-export function createKeyMethods(_mongoose: typeof import('mongoose')): {
+/** Factory function that returns the Postgres-backed key methods. */
+export function createKeyMethods(): {
   getUserKey: (params: { userId: string; name: string }) => Promise<string>;
   updateUserKey: (params: {
     userId: string;

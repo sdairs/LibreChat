@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { sql } from 'drizzle-orm';
 
 import type { MCPOptions } from 'librechat-data-provider';
@@ -21,7 +20,7 @@ jest.mock('~/config/winston', () => ({
 const TENANT = 'tenant-mcp-spec';
 
 let testDb: TestDb;
-const methods = createMCPServerMethods(mongoose);
+const methods = createMCPServerMethods();
 
 const run = <T>(fn: () => Promise<T>): Promise<T> => tenantStorage.run({ tenantId: TENANT }, fn);
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));

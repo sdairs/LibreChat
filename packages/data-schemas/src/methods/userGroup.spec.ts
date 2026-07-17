@@ -90,7 +90,7 @@ async function groupByExternalId(idOnTheSource: string): Promise<GroupRow | unde
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createUserGroupMethods(mongoose);
+  methods = createUserGroupMethods();
 });
 
 afterAll(async () => {
@@ -509,7 +509,7 @@ describe('userGroup methods', () => {
     }
 
     function createCachedMethods(cache: ReturnType<typeof createFakeCache>) {
-      return createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
+      return createUserGroupMethods({ getCache: jest.fn(() => cache) });
     }
 
     const groupPrincipalIds = (
@@ -747,7 +747,7 @@ describe('userGroup methods', () => {
         }),
         set: jest.fn(async () => undefined),
       };
-      const cachedMethods = createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
+      const cachedMethods = createUserGroupMethods({ getCache: jest.fn(() => cache) });
       const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'dedup-ext-1' };
 
       const [first, second, third] = await Promise.all([
@@ -774,7 +774,7 @@ describe('userGroup methods', () => {
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 5000,
       };
-      const cachedMethods = createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
+      const cachedMethods = createUserGroupMethods({ getCache: jest.fn(() => cache) });
       const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'lock-ext-1' };
 
       const [first, second, third] = await Promise.all([
@@ -801,7 +801,7 @@ describe('userGroup methods', () => {
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 5000,
       };
-      const cachedMethods = createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
+      const cachedMethods = createUserGroupMethods({ getCache: jest.fn(() => cache) });
 
       const principals = await cachedMethods.getUserPrincipals({
         userId: user._id,
@@ -826,7 +826,7 @@ describe('userGroup methods', () => {
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 5000,
       };
-      const cachedMethods = createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
+      const cachedMethods = createUserGroupMethods({ getCache: jest.fn(() => cache) });
 
       const principals = await cachedMethods.getUserPrincipals({
         userId: user._id,
@@ -862,7 +862,7 @@ describe('userGroup methods', () => {
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 1000,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => lockedCache),
       });
       const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'stale-ext-1' };
@@ -905,7 +905,7 @@ describe('userGroup methods', () => {
           }),
         lockWaitMs: 1000,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => lockedCache),
       });
       const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'rejoin-ext-1' };
@@ -970,7 +970,7 @@ describe('userGroup methods', () => {
         lockWaitMs: 0,
         staleEvictionDelayMs: 200,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => lockedCache),
       });
       const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'second-ext-1' };
@@ -1000,7 +1000,7 @@ describe('userGroup methods', () => {
         lockWaitMs: 0,
         staleEvictionDelayMs: 200,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => crossProcessCache),
       });
 
@@ -1030,7 +1030,7 @@ describe('userGroup methods', () => {
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 5000,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => lockedCache),
       });
 

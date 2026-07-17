@@ -1,65 +1,55 @@
-const mongoose = require('mongoose');
-const {
-  ResourceType,
-  SystemRoles,
-  PrincipalType,
-  PrincipalModel,
-} = require('librechat-data-provider');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { v7: uuidv7 } = require('uuid');
+const { sql } = require('drizzle-orm');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
+const { ResourceType, SystemRoles, PrincipalType } = require('librechat-data-provider');
 const { canAccessAgentFromBody } = require('./canAccessAgentFromBody');
-const { User, Role, AclEntry } = require('~/db/models');
-const { createAgent } = require('~/models');
+const { createAgent, grantPermission } = require('~/models');
 
 describe('canAccessAgentFromBody middleware', () => {
-  let mongoServer;
+  let t;
   let req, res, next;
-  let testUser, otherUser;
+  let testUserId, otherUserId;
+
+  /** PG port of `Role.create({ name, permissions })` — inserts a `roles` row via the test handle. */
+  const seedRole = (name, permissions) =>
+    t.db.execute(
+      sql`INSERT INTO roles (id, name, permissions) VALUES (${uuidv7()}, ${name}, ${JSON.stringify(
+        permissions,
+      )}::jsonb)`,
+    );
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    await mongoose.connect(mongoServer.getUri());
+    t = await createTestDb();
+    setDbForTests(t.app);
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await mongoose.connection.dropDatabase();
+    await truncateAllTables(t);
 
-    await Role.create({
-      name: 'test-role',
-      permissions: {
-        AGENTS: { USE: true, CREATE: true, SHARE: true },
-        MULTI_CONVO: { USE: true },
-      },
+    await seedRole('test-role', {
+      AGENTS: { USE: true, CREATE: true, SHARE: true },
+      MULTI_CONVO: { USE: true },
     });
 
-    await Role.create({
-      name: 'no-multi-convo',
-      permissions: {
-        AGENTS: { USE: true, CREATE: true, SHARE: true },
-        MULTI_CONVO: { USE: false },
-      },
+    await seedRole('no-multi-convo', {
+      AGENTS: { USE: true, CREATE: true, SHARE: true },
+      MULTI_CONVO: { USE: false },
     });
 
-    await Role.create({
-      name: SystemRoles.ADMIN,
-      permissions: {
-        AGENTS: { USE: true, CREATE: true, SHARE: true },
-        MULTI_CONVO: { USE: true },
-      },
-    });
-
-    testUser = await User.create({
+    testUserId = await seedUser(t.db, {
       email: 'test@example.com',
       name: 'Test User',
       username: 'testuser',
       role: 'test-role',
     });
 
-    otherUser = await User.create({
+    otherUserId = await seedUser(t.db, {
       email: 'other@example.com',
       name: 'Other User',
       username: 'otheruser',
@@ -67,7 +57,7 @@ describe('canAccessAgentFromBody middleware', () => {
     });
 
     req = {
-      user: { id: testUser._id, role: testUser.role },
+      user: { id: testUserId, role: 'test-role' },
       params: {},
       body: {
         endpoint: 'agents',
@@ -172,7 +162,7 @@ describe('canAccessAgentFromBody middleware', () => {
     });
 
     test('returns 403 when user.role is missing', async () => {
-      req.user = { id: testUser._id };
+      req.user = { id: testUserId };
       req.body.addedConvo = { agent_id: 'agent_x', endpoint: 'agents', model: 'gpt-4' };
 
       const middleware = canAccessAgentFromBody({ requiredPermission: 1 });
@@ -232,18 +222,17 @@ describe('canAccessAgentFromBody middleware', () => {
         name: 'Private Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
       });
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: otherUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: addedAgent._id,
-        permBits: 15,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        otherUserId,
+        ResourceType.AGENT,
+        addedAgent._id,
+        15,
+        otherUserId,
+      );
     });
 
     test('returns 403 when requester has no ACL for the added agent', async () => {
@@ -276,15 +265,14 @@ describe('canAccessAgentFromBody middleware', () => {
     });
 
     test('proceeds when requester has ACL for the added agent', async () => {
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: addedAgent._id,
-        permBits: 1,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        addedAgent._id,
+        1,
+        otherUserId,
+      );
 
       req.body.addedConvo = { agent_id: addedAgent.id, endpoint: 'agents', model: 'gpt-4' };
 
@@ -296,15 +284,14 @@ describe('canAccessAgentFromBody middleware', () => {
     });
 
     test('denies when ACL permission bits are insufficient', async () => {
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: addedAgent._id,
-        permBits: 1,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        addedAgent._id,
+        1,
+        otherUserId,
+      );
 
       req.body.addedConvo = { agent_id: addedAgent.id, endpoint: 'agents', model: 'gpt-4' };
 
@@ -316,15 +303,14 @@ describe('canAccessAgentFromBody middleware', () => {
     });
 
     test('caches resolved agent on req.resolvedAddedAgent', async () => {
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: addedAgent._id,
-        permBits: 1,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        addedAgent._id,
+        1,
+        otherUserId,
+      );
 
       req.body.addedConvo = { agent_id: addedAgent.id, endpoint: 'agents', model: 'gpt-4' };
 
@@ -358,50 +344,47 @@ describe('canAccessAgentFromBody middleware', () => {
         name: 'Primary Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: testUser._id,
+        author: testUserId,
       });
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: primaryAgent._id,
-        permBits: 15,
-        grantedBy: testUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        primaryAgent._id,
+        15,
+        testUserId,
+      );
 
       addedAgent = await createAgent({
         id: `agent_added_${Date.now()}`,
         name: 'Added Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
       });
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: otherUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: addedAgent._id,
-        permBits: 15,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        otherUserId,
+        ResourceType.AGENT,
+        addedAgent._id,
+        15,
+        otherUserId,
+      );
 
       req.body.agent_id = primaryAgent.id;
     });
 
     test('both checks pass when user has ACL for both agents', async () => {
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: addedAgent._id,
-        permBits: 1,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        addedAgent._id,
+        1,
+        otherUserId,
+      );
 
       req.body.addedConvo = { agent_id: addedAgent.id, endpoint: 'agents', model: 'gpt-4' };
 
@@ -429,18 +412,17 @@ describe('canAccessAgentFromBody middleware', () => {
         name: 'Foreign Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
       });
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: otherUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: foreignAgent._id,
-        permBits: 15,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        otherUserId,
+        ResourceType.AGENT,
+        foreignAgent._id,
+        15,
+        otherUserId,
+      );
 
       req.body.agent_id = foreignAgent.id;
       req.body.addedConvo = { agent_id: addedAgent.id, endpoint: 'agents', model: 'gpt-4' };
@@ -462,18 +444,17 @@ describe('canAccessAgentFromBody middleware', () => {
         name: 'Added Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
       });
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: otherUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: addedAgent._id,
-        permBits: 15,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        otherUserId,
+        ResourceType.AGENT,
+        addedAgent._id,
+        15,
+        otherUserId,
+      );
     });
 
     test('runs full addedConvo ACL check even when primary is ephemeral', async () => {
@@ -487,15 +468,14 @@ describe('canAccessAgentFromBody middleware', () => {
     });
 
     test('proceeds when user has ACL for added agent (ephemeral primary)', async () => {
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: addedAgent._id,
-        permBits: 1,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        addedAgent._id,
+        1,
+        otherUserId,
+      );
 
       req.body.addedConvo = { agent_id: addedAgent.id, endpoint: 'agents', model: 'gpt-4' };
 

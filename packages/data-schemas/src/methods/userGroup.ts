@@ -354,10 +354,7 @@ function buildGroupUpdate(update: Record<string, unknown>): PgUpdateSetSource<ty
   return set;
 }
 
-export function createUserGroupMethods(
-  _mongoose: typeof import('mongoose'),
-  deps: UserGroupDeps = {},
-): {
+export function createUserGroupMethods(deps: UserGroupDeps = {}): {
   findGroupById: (
     groupId: string | Types.ObjectId,
     projection?: Record<string, 0 | 1>,

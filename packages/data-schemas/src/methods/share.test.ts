@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { nanoid } from 'nanoid';
 import { eq } from 'drizzle-orm';
 import { Constants } from 'librechat-data-provider';
@@ -37,7 +36,7 @@ let msgClock = 0;
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  shareMethods = createShareMethods(mongoose);
+  shareMethods = createShareMethods();
 });
 
 afterAll(async () => {

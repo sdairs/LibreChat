@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 
 import type { TestDb } from '~/testing';
@@ -26,7 +25,7 @@ const otherAgentId = 'agent_partition_b';
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createMemoryMethods(mongoose);
+  methods = createMemoryMethods();
 });
 
 afterAll(async () => {

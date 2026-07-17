@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { and, eq } from 'drizzle-orm';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 
@@ -45,7 +44,7 @@ const principalRows = (principalType: PrincipalType, principalId: string): Promi
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createSystemGrantMethods(mongoose);
+  methods = createSystemGrantMethods();
 });
 
 afterAll(async () => {

@@ -92,9 +92,9 @@ beforeAll(async () => {
       );
   };
 
-  const { getSoleOwnedResourceIds } = createAclEntryMethods(mongoose);
+  const { getSoleOwnedResourceIds } = createAclEntryMethods();
 
-  methods = createAgentMethods(mongoose, {
+  methods = createAgentMethods({
     removeAllPermissions,
     getActions,
     getSoleOwnedResourceIds,
@@ -129,7 +129,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await truncateAllTables(t);
   existingSkillIds.clear();
-  filterSkillsMock.mockImplementation(async (_m: unknown, ids: string[]) =>
+  filterSkillsMock.mockImplementation(async (ids: string[]) =>
     ids.filter((id) => existingSkillIds.has(id)),
   );
   getActions.mockResolvedValue([]);

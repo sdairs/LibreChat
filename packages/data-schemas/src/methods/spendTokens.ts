@@ -13,13 +13,10 @@ export interface SpendTxData {
   valueKey?: string;
 }
 
-export function createSpendTokensMethods(
-  _mongoose: typeof import('mongoose'),
-  transactionMethods: {
-    createTransaction: (txData: TxData) => Promise<TransactionResult | undefined>;
-    createStructuredTransaction: (txData: TxData) => Promise<TransactionResult | undefined>;
-  },
-): {
+export function createSpendTokensMethods(transactionMethods: {
+  createTransaction: (txData: TxData) => Promise<TransactionResult | undefined>;
+  createStructuredTransaction: (txData: TxData) => Promise<TransactionResult | undefined>;
+}): {
   spendTokens: (
     txData: SpendTxData,
     tokenUsage: { promptTokens?: number; completionTokens?: number },

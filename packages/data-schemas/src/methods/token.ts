@@ -86,12 +86,8 @@ function identifierCondition(value: string | RegExp | null): SQL {
   return eq(tokens.identifier, value);
 }
 
-/**
- * Factory function that takes the (now unused) mongoose instance and returns the token methods,
- * ported to Postgres. The `mongoose` param is retained for the frozen `createMethods` wiring and
- * is dropped by the final P2 cleanup agent.
- */
-export function createTokenMethods(_mongoose: typeof import('mongoose')): {
+/** Factory function that returns the Postgres-backed token methods. */
+export function createTokenMethods(): {
   findToken: (query: TokenQuery, options?: QueryOptions) => Promise<IToken | null>;
   createToken: (tokenData: TokenCreateData) => Promise<IToken>;
   updateToken: (query: TokenQuery, updateData: TokenUpdateData) => Promise<IToken | null>;

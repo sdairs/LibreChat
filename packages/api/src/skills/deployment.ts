@@ -344,13 +344,12 @@ export function mergeDeploymentSkillIds(ids: Array<SkillId>): Types.ObjectId[] {
   const seen = new Set<string>();
   const merged: Types.ObjectId[] = [];
   for (const id of [...ids, ...registry.ids()]) {
-    const oid = typeof id === 'string' ? new Types.ObjectId(id) : id;
-    const key = oid.toString();
+    const key = id.toString();
     if (seen.has(key)) {
       continue;
     }
     seen.add(key);
-    merged.push(oid);
+    merged.push(id as Types.ObjectId);
   }
   return merged;
 }

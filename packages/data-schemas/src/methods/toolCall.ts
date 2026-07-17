@@ -87,7 +87,7 @@ function mapUpdateColumns(data: Partial<IToolCallData>): Partial<ToolCallInsert>
   return cols;
 }
 
-export function createToolCallMethods(_mongoose: typeof import('mongoose')): {
+export function createToolCallMethods(): {
   createToolCall: (toolCallData: IToolCallData) => Promise<IToolCallData>;
   updateToolCall: (id: string, updateData: Partial<IToolCallData>) => Promise<IToolCallData | null>;
   deleteToolCalls: (userId: string, conversationId?: string) => Promise<DeleteResultSummary>;

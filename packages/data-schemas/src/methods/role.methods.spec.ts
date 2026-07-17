@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 import {
   AUTH_USER_DOC_BY_ID_PREFIX,
@@ -68,7 +67,7 @@ async function insertUser(overrides: {
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createRoleMethods(mongoose, { getCache: mockGetCache });
+  methods = createRoleMethods({ getCache: mockGetCache });
 });
 
 afterAll(async () => {

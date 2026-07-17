@@ -313,7 +313,7 @@ interface AclUpdateSpec {
   $setOnInsert?: Partial<AclEntry>;
 }
 
-export function createAclEntryMethods(_mongoose: typeof import('mongoose')): {
+export function createAclEntryMethods(): {
   findEntriesByPrincipal: (
     principalType: string,
     principalId: string | Types.ObjectId,

@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 import { EModelEndpoint, RetentionMode } from 'librechat-data-provider';
 
@@ -57,7 +56,7 @@ const deleteMessages = jest.fn().mockResolvedValue({ acknowledged: true, deleted
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createConversationMethods(mongoose, { getMessages, deleteMessages });
+  methods = createConversationMethods({ getMessages, deleteMessages });
 });
 
 afterAll(async () => {
@@ -242,7 +241,7 @@ describe('Conversation Operations', () => {
         isArchived: true,
       });
 
-      expect(refreshStatsMock).toHaveBeenCalledWith(mongoose, userId, chatProjectId);
+      expect(refreshStatsMock).toHaveBeenCalledWith(userId, chatProjectId);
     });
 
     it('bulkSaveConvos keeps owned project ids and strips orphan ones', async () => {
@@ -271,7 +270,7 @@ describe('Conversation Operations', () => {
 
       expect(ownedConvo?.chatProjectId).toBe(ownedId);
       expect(orphanConvo?.chatProjectId).toBeNull();
-      expect(refreshStatsMock).toHaveBeenCalledWith(mongoose, userId, ownedId);
+      expect(refreshStatsMock).toHaveBeenCalledWith(userId, ownedId);
     });
 
     it('refreshes both projects when a save moves a conversation between them', async () => {
@@ -292,8 +291,8 @@ describe('Conversation Operations', () => {
         chatProjectId: projectBId,
       });
 
-      expect(refreshStatsMock).toHaveBeenCalledWith(mongoose, userId, projectAId);
-      expect(refreshStatsMock).toHaveBeenCalledWith(mongoose, userId, projectBId);
+      expect(refreshStatsMock).toHaveBeenCalledWith(userId, projectAId);
+      expect(refreshStatsMock).toHaveBeenCalledWith(userId, projectBId);
     });
 
     it('bulkSaveConvos refreshes the project a conversation leaves', async () => {
@@ -317,8 +316,8 @@ describe('Conversation Operations', () => {
         },
       ]);
 
-      expect(refreshStatsMock).toHaveBeenCalledWith(mongoose, userId, projectAId);
-      expect(refreshStatsMock).toHaveBeenCalledWith(mongoose, userId, projectBId);
+      expect(refreshStatsMock).toHaveBeenCalledWith(userId, projectAId);
+      expect(refreshStatsMock).toHaveBeenCalledWith(userId, projectBId);
     });
 
     it('should not create a conversation when noUpsert is true and conversation does not exist', async () => {
@@ -861,7 +860,7 @@ describe('Conversation Operations', () => {
 
       await deleteConvos(userId, { conversationId: convoId });
 
-      expect(decrementTagCountsMock).toHaveBeenCalledWith(mongoose, userId, ['work', 'personal']);
+      expect(decrementTagCountsMock).toHaveBeenCalledWith(userId, ['work', 'personal']);
     });
 
     it('decrements a shared tag once per deleted conversation when clearing all', async () => {
@@ -870,7 +869,7 @@ describe('Conversation Operations', () => {
 
       await deleteConvos(userId, {});
 
-      expect(decrementTagCountsMock).toHaveBeenCalledWith(mongoose, userId, ['work', 'work']);
+      expect(decrementTagCountsMock).toHaveBeenCalledWith(userId, ['work', 'work']);
     });
 
     it('does not double-decrement duplicate tag entries within one conversation', async () => {
@@ -883,7 +882,7 @@ describe('Conversation Operations', () => {
 
       await deleteConvos(userId, { conversationId: convoId });
 
-      expect(decrementTagCountsMock).toHaveBeenCalledWith(mongoose, userId, ['work']);
+      expect(decrementTagCountsMock).toHaveBeenCalledWith(userId, ['work']);
     });
 
     it('does not delete or decrement tags for another user', async () => {
@@ -924,7 +923,7 @@ describe('Conversation Operations', () => {
       expect(result.deletedCount).toBe(1);
       expect(result.conversationIds).toEqual([convoId]);
       expect(result.messages.deletedCount).toBe(0);
-      expect(decrementTagCountsMock).toHaveBeenCalledWith(mongoose, userId, ['work']);
+      expect(decrementTagCountsMock).toHaveBeenCalledWith(userId, ['work']);
       expect(await selectConvo(convoId)).toBeUndefined();
     });
   });

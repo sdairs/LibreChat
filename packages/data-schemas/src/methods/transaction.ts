@@ -169,13 +169,10 @@ function mapBalanceUpdateColumns(fields?: IBalanceUpdate): Partial<typeof balanc
   return cols;
 }
 
-export function createTransactionMethods(
-  _mongoose: typeof import('mongoose'),
-  txMethods: {
-    getMultiplier: (params: MultiplierParams) => number;
-    getCacheMultiplier: (params: CacheMultiplierParams) => number | null;
-  },
-): {
+export function createTransactionMethods(txMethods: {
+  getMultiplier: (params: MultiplierParams) => number;
+  getCacheMultiplier: (params: CacheMultiplierParams) => number | null;
+}): {
   updateBalance: ({
     user,
     incrementValue,

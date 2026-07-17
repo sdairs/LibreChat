@@ -11,7 +11,7 @@ import logger from '~/config/winston';
 const API_KEY_PREFIX = 'sk-';
 const API_KEY_LENGTH = 32;
 
-export function createAgentApiKeyMethods(_mongoose: typeof import('mongoose')): {
+export function createAgentApiKeyMethods(): {
   createAgentApiKey: (data: AgentApiKeyCreateData) => Promise<AgentApiKeyCreateResult>;
   validateAgentApiKey: (apiKey: string) => Promise<{ userId: string; keyId: string } | null>;
   listAgentApiKeys: (userId: string | Types.ObjectId) => Promise<AgentApiKeyListItem[]>;

@@ -1,14 +1,14 @@
-const mongoose = require('mongoose');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 const {
   ResourceType,
   PermissionBits,
   PrincipalType,
-  PrincipalModel,
   MAX_SUBAGENT_DEPTH,
   MAX_SUBAGENT_GRAPH_NODES,
   Constants,
 } = require('librechat-data-provider');
-const { MongoMemoryServer } = require('mongodb-memory-server');
 
 const mockInitializeAgent = jest.fn();
 const mockValidateAgentModel = jest.fn();
@@ -71,8 +71,7 @@ jest.mock('~/cache', () => ({
 const { initializeClient } = require('./initialize');
 const { getSkillToolDeps } = require('./skillDeps');
 const { logger } = require('@librechat/data-schemas');
-const { User, AclEntry } = require('~/db/models');
-const { createAgent, createSkill } = require('~/models');
+const { createAgent, createSkill, grantPermission } = require('~/models');
 
 jest.spyOn(logger, 'warn').mockImplementation(() => {});
 
@@ -80,38 +79,41 @@ const PRIMARY_ID = 'agent_primary';
 const TARGET_ID = 'agent_target';
 const AUTHORIZED_ID = 'agent_authorized';
 
+let t;
+
+beforeAll(async () => {
+  t = await createTestDb();
+  setDbForTests(t.app);
+}, 20000);
+
+afterAll(async () => {
+  setDbForTests(undefined);
+  await t.drop();
+});
+
+/** Grants the test user a permission bit on a resource (replaces raw `AclEntry.create`). */
+const grantUser = (userId, resourceType, resourceId, permBits) =>
+  grantPermission(PrincipalType.USER, userId, resourceType, resourceId, permBits, userId);
+
 describe('initializeClient — processAgent ACL gate', () => {
-  let mongoServer;
-  let testUser;
-
-  beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    await mongoose.connect(mongoServer.getUri());
-  });
-
-  afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
-  });
+  let testUserId;
+  let authorId;
 
   beforeEach(async () => {
-    await mongoose.connection.dropDatabase();
+    await truncateAllTables(t);
     jest.clearAllMocks();
     agentClientArgs = undefined;
 
-    testUser = await User.create({
-      email: 'test@example.com',
-      name: 'Test User',
-      username: 'testuser',
-      role: 'USER',
-    });
+    testUserId = await seedUser(t.db, { name: 'Test User', role: 'USER' });
+    /** A distinct author so agents are not implicitly accessible to the test user. */
+    authorId = await seedUser(t.db, { name: 'Agent Author' });
 
     mockValidateAgentModel.mockResolvedValue({ isValid: true });
   });
 
   const makeReq = () => ({
-    user: { id: testUser._id.toString(), role: 'USER' },
-    body: { conversationId: 'conv_1', files: [] },
+    user: { id: testUserId, role: 'USER' },
+    body: { conversationId: uuidv7(), files: [] },
     config: { endpoints: {} },
     _resumableStreamId: null,
   });
@@ -146,7 +148,7 @@ describe('initializeClient — processAgent ACL gate', () => {
       name: 'Target Agent',
       provider: 'openai',
       model: 'gpt-4',
-      author: new mongoose.Types.ObjectId(),
+      author: authorId,
       tools: [],
     });
 
@@ -170,19 +172,11 @@ describe('initializeClient — processAgent ACL gate', () => {
       name: 'Authorized Agent',
       provider: 'openai',
       model: 'gpt-4',
-      author: new mongoose.Types.ObjectId(),
+      author: authorId,
       tools: [],
     });
 
-    await AclEntry.create({
-      principalType: PrincipalType.USER,
-      principalId: testUser._id,
-      principalModel: PrincipalModel.USER,
-      resourceType: ResourceType.AGENT,
-      resourceId: authorizedAgent._id,
-      permBits: PermissionBits.VIEW,
-      grantedBy: testUser._id,
-    });
+    await grantUser(testUserId, ResourceType.AGENT, authorizedAgent._id, PermissionBits.VIEW);
 
     const edges = [{ from: PRIMARY_ID, to: AUTHORIZED_ID, edgeType: 'handoff' }];
     const requestAttachment = { file_id: 'request_file', filename: 'request.txt' };
@@ -234,18 +228,10 @@ describe('initializeClient — processAgent ACL gate', () => {
       name: 'shared-view-only',
       description: 'Use for read-only sharing.',
       body: '# Shared view-only skill\n',
-      author: new mongoose.Types.ObjectId(),
+      author: authorId,
       authorName: 'Skill Owner',
     });
-    await AclEntry.create({
-      principalType: PrincipalType.USER,
-      principalId: testUser._id,
-      principalModel: PrincipalModel.USER,
-      resourceType: ResourceType.SKILL,
-      resourceId: skill._id,
-      permBits: PermissionBits.VIEW,
-      grantedBy: testUser._id,
-    });
+    await grantUser(testUserId, ResourceType.SKILL, skill._id, PermissionBits.VIEW);
 
     const endpointOption = makeEndpointOption();
     endpointOption.agent = Promise.resolve({
@@ -321,54 +307,33 @@ describe('initializeClient — subagent loading', () => {
   const DUPLICATE_SUBAGENT_ID = 'agent_subagent_dup';
   const HANDOFF_AND_SUB_ID = 'agent_handoff_and_sub';
 
-  let mongoServer;
-  let testUser;
-
-  beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    await mongoose.connect(mongoServer.getUri());
-  });
-
-  afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
-  });
+  let testUserId;
+  let authorId;
 
   beforeEach(async () => {
-    await mongoose.connection.dropDatabase();
+    await truncateAllTables(t);
     jest.clearAllMocks();
     agentClientArgs = undefined;
     capturedToolExecuteOptions = undefined;
     mockLoadToolsForExecution.mockReset();
     mockLoadToolsForExecution.mockResolvedValue({ loadedTools: [] });
 
-    testUser = await User.create({
-      email: 'subagent@example.com',
-      name: 'Subagent User',
-      username: 'subuser',
-      role: 'USER',
-    });
+    testUserId = await seedUser(t.db, { name: 'Subagent User', role: 'USER' });
+    /** A distinct author so agents are not implicitly accessible to the test user. */
+    authorId = await seedUser(t.db, { name: 'Agent Author' });
 
     mockValidateAgentModel.mockResolvedValue({ isValid: true });
   });
 
   /** Grant the test user VIEW on an agent so processAgent loads it. */
   const grantView = async (agentDoc) => {
-    await AclEntry.create({
-      principalType: PrincipalType.USER,
-      principalId: testUser._id,
-      principalModel: PrincipalModel.USER,
-      resourceType: ResourceType.AGENT,
-      resourceId: agentDoc._id,
-      permBits: PermissionBits.VIEW,
-      grantedBy: testUser._id,
-    });
+    await grantUser(testUserId, ResourceType.AGENT, agentDoc._id, PermissionBits.VIEW);
   };
 
   /** Build a request with the `subagents` capability enabled. */
   const makeSubagentReq = () => ({
-    user: { id: testUser._id.toString(), role: 'USER' },
-    body: { conversationId: 'conv_sub', files: [] },
+    user: { id: testUserId, role: 'USER' },
+    body: { conversationId: uuidv7(), files: [] },
     config: {
       endpoints: {
         agents: {
@@ -430,7 +395,7 @@ describe('initializeClient — subagent loading', () => {
       name: id,
       provider: 'openai',
       model: 'gpt-4',
-      author: new mongoose.Types.ObjectId(),
+      author: authorId,
       tools: [],
     });
     await grantView(agent);
@@ -443,7 +408,7 @@ describe('initializeClient — subagent loading', () => {
       name: 'Explicit Subagent',
       provider: 'openai',
       model: 'gpt-4',
-      author: new mongoose.Types.ObjectId(),
+      author: authorId,
       tools: ['web'],
     });
     await grantView(subAgent);
@@ -500,7 +465,7 @@ describe('initializeClient — subagent loading', () => {
       name: 'Explicit Subagent',
       provider: 'openai',
       model: 'gpt-4',
-      author: new mongoose.Types.ObjectId(),
+      author: authorId,
       tools: ['web'],
     });
     await grantView(subAgent);
@@ -587,7 +552,7 @@ describe('initializeClient — subagent loading', () => {
       name: 'Dup Subagent',
       provider: 'openai',
       model: 'gpt-4',
-      author: new mongoose.Types.ObjectId(),
+      author: authorId,
       tools: [],
     });
     await grantView(subAgent);
@@ -769,7 +734,7 @@ describe('initializeClient — subagent loading', () => {
       name: 'Shared Agent',
       provider: 'openai',
       model: 'gpt-4',
-      author: new mongoose.Types.ObjectId(),
+      author: authorId,
       tools: [],
     });
     await grantView(shared);
@@ -838,7 +803,7 @@ describe('initializeClient — subagent loading', () => {
       name: 'Handoff Agent',
       provider: 'openai',
       model: 'gpt-4',
-      author: new mongoose.Types.ObjectId(),
+      author: authorId,
       tools: [],
     });
     await grantView(authorized);

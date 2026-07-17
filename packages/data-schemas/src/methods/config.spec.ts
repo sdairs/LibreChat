@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { PrincipalType, PrincipalModel } from 'librechat-data-provider';
 
 import type { TestDb } from '~/testing';
@@ -19,7 +18,7 @@ async function configCount(): Promise<number> {
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createConfigMethods(mongoose);
+  methods = createConfigMethods();
 });
 
 afterAll(async () => {

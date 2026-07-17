@@ -838,10 +838,7 @@ function resolveAlwaysApplyFromInput(
  * would silently drop a valid id (and an emptied allowlist means the full
  * catalog — the opposite of the configured scope).
  */
-export async function filterExistingSkillIds(
-  _mongoose: typeof import('mongoose'),
-  skillIds: string[],
-): Promise<string[]> {
+export async function filterExistingSkillIds(skillIds: string[]): Promise<string[]> {
   const candidates = [...new Set(skillIds.filter(isUuidString).map((id) => id.toLowerCase()))];
   if (candidates.length === 0) {
     return [];
@@ -878,10 +875,7 @@ export function validateAlwaysApplyInBody(body: string | undefined): ValidationI
   return [];
 }
 
-export function createSkillMethods(
-  _mongoose: typeof import('mongoose'),
-  deps: SkillDeps,
-): {
+export function createSkillMethods(deps: SkillDeps): {
   createSkill: (data: CreateSkillInput) => Promise<CreateSkillResult>;
   getSkillById: (id: string | Types.ObjectId) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
   getSkillByName: (
@@ -1911,7 +1905,7 @@ export function createSkillMethods(
     getSkillFileByPath,
     updateSkillFileContent,
     updateSkillFileCodeEnvIds,
-    filterExistingSkillIds: (skillIds: string[]) => filterExistingSkillIds(_mongoose, skillIds),
+    filterExistingSkillIds: (skillIds: string[]) => filterExistingSkillIds(skillIds),
   };
 }
 

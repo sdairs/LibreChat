@@ -14,23 +14,33 @@ import { pluginAuths } from '../db/schema';
 
 type PluginAuthRow = typeof pluginAuths.$inferSelect;
 
-/** Maps a `plugin_auths` row to the lean `IPluginAuth` contract (`id` → `_id`, nulls dropped). */
-function toPluginAuthDoc(row: PluginAuthRow): IPluginAuth {
-  const doc = {
-    _id: row.id,
-    authField: row.authField,
-    value: row.value,
-    userId: row.userId,
-    pluginKey: row.pluginKey,
-    tenantId: row.tenantId,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  };
-  return stripNulls(doc) as unknown as IPluginAuth;
+/**
+ * Boundary cast mirroring mongoose `.lean<T>()`: a PG row mapped to the lean-doc shape is presented
+ * as the frozen `IPluginAuth` contract (a mongoose `Document` subtype at the type level; a plain
+ * object with a string `_id` at runtime, which is exactly what the frozen surface consumers read).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
 }
 
-// Factory function that takes mongoose instance and returns the methods
-export function createPluginAuthMethods(_mongoose: typeof import('mongoose')): {
+/** Maps a `plugin_auths` row to the lean `IPluginAuth` contract (`id` → `_id`, nulls dropped). */
+function toPluginAuthDoc(row: PluginAuthRow): IPluginAuth {
+  return toLean<IPluginAuth>(
+    stripNulls({
+      _id: row.id,
+      authField: row.authField,
+      value: row.value,
+      userId: row.userId,
+      pluginKey: row.pluginKey,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
+}
+
+// Factory function that returns the Postgres-backed plugin auth methods
+export function createPluginAuthMethods(): {
   findOnePluginAuth: ({
     userId,
     authField,

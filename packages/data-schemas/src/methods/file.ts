@@ -295,7 +295,7 @@ function projectDoc(doc: IMongoFile, selectFields?: SelectProjection | string | 
   if (entries.length === 0) {
     return doc;
   }
-  const record = doc as unknown as Record<string, unknown>;
+  const record = toLean<Record<string, unknown>>(doc);
   const includes = entries.filter(([, v]) => v === 1).map(([k]) => k);
   if (includes.length > 0) {
     const kept: Record<string, unknown> = {};
@@ -336,7 +336,7 @@ function applyOwnerScope(conds: SQL[], ownerScope?: FileOwnerScope): void {
 }
 
 /** Factory function that returns the Postgres-backed file methods. */
-export function createFileMethods(_mongoose: typeof import('mongoose')): {
+export function createFileMethods(): {
   findFileById: (file_id: string, options?: FilterQuery<IMongoFile>) => Promise<IMongoFile | null>;
   getFiles: (
     filter: FilterQuery<IMongoFile>,

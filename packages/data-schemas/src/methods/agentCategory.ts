@@ -31,7 +31,7 @@ function toCategoryDoc(row: AgentCategoryRow): IAgentCategory {
   );
 }
 
-export function createAgentCategoryMethods(_mongoose: typeof import('mongoose')): {
+export function createAgentCategoryMethods(): {
   getActiveCategories: () => Promise<IAgentCategory[]>;
   getCategoriesWithCounts: () => Promise<(IAgentCategory & { agentCount: number })[]>;
   getValidCategoryValues: () => Promise<string[]>;

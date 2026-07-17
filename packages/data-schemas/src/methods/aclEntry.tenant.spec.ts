@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { PrincipalType, PrincipalModel, PermissionBits } from 'librechat-data-provider';
 
 import type { TestDb } from '~/testing';
@@ -45,7 +44,7 @@ async function seedAcl(
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createAclEntryMethods(mongoose);
+  methods = createAclEntryMethods();
 });
 
 afterAll(async () => {

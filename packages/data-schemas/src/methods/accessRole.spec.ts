@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { AccessRoleIds, ResourceType, PermissionBits } from 'librechat-data-provider';
 
 import type * as t from '~/types';
@@ -15,7 +14,7 @@ let methods: ReturnType<typeof createAccessRoleMethods>;
 beforeAll(async () => {
   testDb = await createTestDb();
   setDbForTests(testDb.app);
-  methods = createAccessRoleMethods(mongoose);
+  methods = createAccessRoleMethods();
 });
 
 afterAll(async () => {

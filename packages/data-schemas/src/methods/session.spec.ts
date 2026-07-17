@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 
 import type { TestDb } from '../testing/db';
@@ -20,7 +19,7 @@ const TENANT = 'tenant-session-spec';
 const run = <T>(fn: () => Promise<T>): Promise<T> => tenantStorage.run({ tenantId: TENANT }, fn);
 
 let t: TestDb;
-const methods = createSessionMethods(mongoose);
+const methods = createSessionMethods();
 const newUser = () => seedUser(getDb());
 
 beforeAll(async () => {

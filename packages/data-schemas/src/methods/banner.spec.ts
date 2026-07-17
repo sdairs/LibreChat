@@ -1,5 +1,3 @@
-import mongoose from 'mongoose';
-
 import type { TestDb } from '../testing';
 import type { IUser } from '~/types';
 
@@ -8,7 +6,7 @@ import { setDbForTests, getInsertTenantId } from '../db';
 import { createBannerMethods } from './banner';
 import { banners } from '../db/schema';
 
-const { getBanner } = createBannerMethods(mongoose);
+const { getBanner } = createBannerMethods();
 
 const user = { id: 'someone' } as unknown as IUser;
 

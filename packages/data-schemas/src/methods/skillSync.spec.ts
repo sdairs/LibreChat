@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { and, eq } from 'drizzle-orm';
 
 import type { TestDb } from '~/testing';
@@ -24,7 +23,7 @@ const asSystem = <T>(fn: () => Promise<T>): Promise<T> => runAsSystem(fn);
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createSkillSyncMethods(mongoose);
+  methods = createSkillSyncMethods();
 });
 
 afterAll(async () => {

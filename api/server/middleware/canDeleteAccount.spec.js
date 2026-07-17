@@ -1,7 +1,7 @@
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests, SystemCapabilities } = require('@librechat/data-schemas');
+const { createTestDb, truncateAllTables } = require('@librechat/data-schemas/testing');
 const { SystemRoles, PrincipalType } = require('librechat-data-provider');
-const { SystemCapabilities } = require('@librechat/data-schemas');
 
 jest.mock('@librechat/data-schemas', () => ({
   ...jest.requireActual('@librechat/data-schemas'),
@@ -15,23 +15,25 @@ jest.mock('~/cache', () => ({
   })),
 }));
 
-const { User, SystemGrant } = require('~/db/models');
+const db = require('~/models');
 const canDeleteAccount = require('./canDeleteAccount');
 
-let mongoServer;
+const newId = () => uuidv7();
+
+let t;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(t);
   delete process.env.ALLOW_ACCOUNT_DELETION;
 });
 
@@ -46,7 +48,7 @@ describe('canDeleteAccount', () => {
     it('calls next without hitting the DB', async () => {
       process.env.ALLOW_ACCOUNT_DELETION = 'true';
       const next = jest.fn();
-      const req = { user: { id: 'user-1', role: SystemRoles.USER } };
+      const req = { user: { id: newId(), role: SystemRoles.USER } };
 
       await canDeleteAccount(req, makeRes(), next);
 
@@ -56,12 +58,12 @@ describe('canDeleteAccount', () => {
     it('skips capability check entirely when deletion is allowed', async () => {
       process.env.ALLOW_ACCOUNT_DELETION = 'true';
       const next = jest.fn();
-      const req = { user: { id: 'user-1', role: SystemRoles.USER } };
+      const req = { user: { id: newId(), role: SystemRoles.USER } };
 
       await canDeleteAccount(req, makeRes(), next);
 
       expect(next).toHaveBeenCalled();
-      const grantCount = await SystemGrant.countDocuments();
+      const grantCount = await db.countGrants();
       expect(grantCount).toBe(0);
     });
   });
@@ -72,23 +74,14 @@ describe('canDeleteAccount', () => {
     });
 
     it('allows admin with ACCESS_ADMIN grant (real DB check)', async () => {
-      const admin = await User.create({
-        name: 'Admin',
-        email: 'admin@test.com',
-        password: 'password123',
-        provider: 'local',
-        role: SystemRoles.ADMIN,
-      });
-
-      await SystemGrant.create({
+      await db.grantCapability({
         principalType: PrincipalType.ROLE,
         principalId: SystemRoles.ADMIN,
         capability: SystemCapabilities.ACCESS_ADMIN,
-        grantedAt: new Date(),
       });
 
       const next = jest.fn();
-      const req = { user: { id: admin._id.toString(), role: SystemRoles.ADMIN } };
+      const req = { user: { id: newId(), role: SystemRoles.ADMIN } };
 
       await canDeleteAccount(req, makeRes(), next);
 
@@ -96,17 +89,9 @@ describe('canDeleteAccount', () => {
     });
 
     it('blocks regular user without ACCESS_ADMIN grant', async () => {
-      const user = await User.create({
-        name: 'Regular',
-        email: 'user@test.com',
-        password: 'password123',
-        provider: 'local',
-        role: SystemRoles.USER,
-      });
-
       const next = jest.fn();
       const res = makeRes();
-      const req = { user: { id: user._id.toString(), role: SystemRoles.USER } };
+      const req = { user: { id: newId(), role: SystemRoles.USER } };
 
       await canDeleteAccount(req, res, next);
 
@@ -115,17 +100,9 @@ describe('canDeleteAccount', () => {
     });
 
     it('blocks admin role WITHOUT the ACCESS_ADMIN grant', async () => {
-      const admin = await User.create({
-        name: 'Admin No Grant',
-        email: 'admin2@test.com',
-        password: 'password123',
-        provider: 'local',
-        role: SystemRoles.ADMIN,
-      });
-
       const next = jest.fn();
       const res = makeRes();
-      const req = { user: { id: admin._id.toString(), role: SystemRoles.ADMIN } };
+      const req = { user: { id: newId(), role: SystemRoles.ADMIN } };
 
       await canDeleteAccount(req, res, next);
 
@@ -134,23 +111,16 @@ describe('canDeleteAccount', () => {
     });
 
     it('allows user-level grant (not just role-level)', async () => {
-      const user = await User.create({
-        name: 'Privileged User',
-        email: 'priv@test.com',
-        password: 'password123',
-        provider: 'local',
-        role: SystemRoles.USER,
-      });
+      const userId = newId();
 
-      await SystemGrant.create({
+      await db.grantCapability({
         principalType: PrincipalType.USER,
-        principalId: user._id,
+        principalId: userId,
         capability: SystemCapabilities.ACCESS_ADMIN,
-        grantedAt: new Date(),
       });
 
       const next = jest.fn();
-      const req = { user: { id: user._id.toString(), role: SystemRoles.USER } };
+      const req = { user: { id: userId, role: SystemRoles.USER } };
 
       await canDeleteAccount(req, makeRes(), next);
 

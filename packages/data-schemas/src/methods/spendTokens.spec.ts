@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { and, asc, eq } from 'drizzle-orm';
 
 import type { SQL } from 'drizzle-orm';
@@ -79,17 +78,17 @@ describe('spendTokens', () => {
     t = await createTestDb();
     setDbForTests(t.app);
 
-    const txMethods = createTxMethods(mongoose, { matchModelName, findMatchingPattern });
+    const txMethods = createTxMethods({ matchModelName, findMatchingPattern });
     getCacheMultiplier = txMethods.getCacheMultiplier;
 
-    const transactionMethods = createTransactionMethods(mongoose, {
+    const transactionMethods = createTransactionMethods({
       getMultiplier: txMethods.getMultiplier,
       getCacheMultiplier: txMethods.getCacheMultiplier,
     });
     createTransaction = transactionMethods.createTransaction;
     createAutoRefillTransaction = transactionMethods.createAutoRefillTransaction;
 
-    const spendMethods = createSpendTokensMethods(mongoose, {
+    const spendMethods = createSpendTokensMethods({
       createTransaction: transactionMethods.createTransaction,
       createStructuredTransaction: transactionMethods.createStructuredTransaction,
     });

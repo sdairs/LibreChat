@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 import { AUTH_USER_DOC_BY_ID_PREFIX, CacheKeys } from 'librechat-data-provider';
 
@@ -38,7 +37,7 @@ function enableAuthUserDocCache() {
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createUserMethods(mongoose);
+  methods = createUserMethods();
 });
 
 afterAll(async () => {
@@ -324,7 +323,7 @@ describe('User Methods - Database Tests', () => {
         delete: jest.fn().mockResolvedValue(true),
       };
       const getCache = jest.fn().mockReturnValue(cache);
-      const methodsWithCache = createUserMethods(mongoose, { getCache });
+      const methodsWithCache = createUserMethods({ getCache });
 
       await methodsWithCache.updateUser(id, { name: 'Updated Cached Auth User' });
 
@@ -348,7 +347,7 @@ describe('User Methods - Database Tests', () => {
         delete: jest.fn().mockResolvedValue(true),
       };
       const getCache = jest.fn().mockReturnValue(cache);
-      const methodsWithCache = createUserMethods(mongoose, { getCache });
+      const methodsWithCache = createUserMethods({ getCache });
 
       await methodsWithCache.deleteUserById(id);
 
@@ -468,7 +467,7 @@ describe('User Methods - Database Tests', () => {
         delete: jest.fn().mockResolvedValue(true),
       };
       const getCache = jest.fn().mockReturnValue(cache);
-      const methodsWithCache = createUserMethods(mongoose, { getCache });
+      const methodsWithCache = createUserMethods({ getCache });
 
       await methodsWithCache.acceptTerms(id);
 
@@ -714,7 +713,7 @@ describe('User Methods - Database Tests', () => {
         delete: jest.fn().mockResolvedValue(true),
       };
       const getCache = jest.fn().mockReturnValue(cache);
-      const methodsWithCache = createUserMethods(mongoose, { getCache });
+      const methodsWithCache = createUserMethods({ getCache });
 
       await methodsWithCache.toggleUserMemories(id, false);
 

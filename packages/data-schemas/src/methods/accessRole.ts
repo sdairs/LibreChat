@@ -67,7 +67,7 @@ function toInsertValues(data: Partial<IAccessRole>): typeof accessRoles.$inferIn
   };
 }
 
-export function createAccessRoleMethods(_mongoose: typeof import('mongoose')): {
+export function createAccessRoleMethods(): {
   createRole: (roleData: Partial<IAccessRole>) => Promise<IAccessRole>;
   updateRole: (
     accessRoleId: string | Types.ObjectId,

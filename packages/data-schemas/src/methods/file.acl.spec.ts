@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { ResourceType, PrincipalType, PermissionBits } from 'librechat-data-provider';
 
 import type { TestDb } from '~/testing';
@@ -24,8 +23,8 @@ describe('File Access Control', () => {
   beforeAll(async () => {
     t = await createTestDb();
     setDbForTests(t.app);
-    fileMethods = createFileMethods(mongoose);
-    aclMethods = createAclEntryMethods(mongoose);
+    fileMethods = createFileMethods();
+    aclMethods = createAclEntryMethods();
   });
 
   afterAll(async () => {

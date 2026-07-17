@@ -1,3 +1,12 @@
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
+const {
+  ResourceType,
+  AccessRoleIds,
+  PrincipalType,
+  PermissionBits,
+} = require('librechat-data-provider');
+
 const mockGetMCPManager = jest.fn();
 const mockInvalidateCachedTools = jest.fn();
 
@@ -16,153 +25,87 @@ jest.mock('~/server/services/Config', () => ({
   getMCPServerTools: jest.fn(),
 }));
 
-const mongoose = require('mongoose');
-const { mcpServerSchema } = require('@librechat/data-schemas');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const {
-  ResourceType,
-  AccessRoleIds,
-  PrincipalType,
-  PermissionBits,
-} = require('librechat-data-provider');
 const permissionService = require('~/server/services/PermissionService');
+const models = require('~/models');
+const { seedDefaultRoles, createMCPServer, findMCPServerByObjectId, findEntriesByResources } =
+  models;
 const { deleteUserMcpServers } = require('~/server/controllers/UserController');
-const { AclEntry, AccessRole } = require('~/db/models');
-
-let MCPServer;
 
 describe('deleteUserMcpServers', () => {
-  let mongoServer;
+  let t;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    MCPServer = mongoose.models.MCPServer || mongoose.model('MCPServer', mcpServerSchema);
-    await mongoose.connect(mongoUri);
-
-    await AccessRole.create({
-      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
-      name: 'MCP Server Owner',
-      resourceType: ResourceType.MCPSERVER,
-      permBits:
-        PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
-    });
-
-    await AccessRole.create({
-      accessRoleId: AccessRoleIds.MCPSERVER_VIEWER,
-      name: 'MCP Server Viewer',
-      resourceType: ResourceType.MCPSERVER,
-      permBits: PermissionBits.VIEW,
-    });
+    t = await createTestDb();
+    setDbForTests(t.app);
   }, 20000);
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await MCPServer.deleteMany({});
-    await AclEntry.deleteMany({});
+    await truncateAllTables(t);
+    await seedDefaultRoles();
     jest.clearAllMocks();
   });
 
+  /** Creates an MCP server authored by `userId` and grants that user OWNER unless `grant` is false. */
+  const createServer = async ({ userId, title, grant = true, grantedBy }) => {
+    const server = await createMCPServer({ config: { title }, author: userId });
+    if (grant) {
+      await permissionService.grantPermission({
+        principalType: PrincipalType.USER,
+        principalId: userId,
+        resourceType: ResourceType.MCPSERVER,
+        resourceId: server._id,
+        accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
+        grantedBy: grantedBy ?? userId,
+      });
+    }
+    return server;
+  };
+
   test('should delete solely-owned MCP servers and their ACL entries', async () => {
-    const userId = new mongoose.Types.ObjectId();
-
-    const server = await MCPServer.create({
-      serverName: 'sole-owned-server',
-      config: { title: 'Test Server' },
-      author: userId,
-    });
-
-    await permissionService.grantPermission({
-      principalType: PrincipalType.USER,
-      principalId: userId,
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: server._id,
-      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
-      grantedBy: userId,
-    });
+    const userId = await seedUser(t.db);
+    const server = await createServer({ userId, title: 'Test Server' });
 
     mockGetMCPManager.mockReturnValue({
       disconnectUserConnection: jest.fn().mockResolvedValue(undefined),
     });
 
-    await deleteUserMcpServers(userId.toString());
+    await deleteUserMcpServers(userId);
 
-    expect(await MCPServer.findById(server._id)).toBeNull();
+    expect(await findMCPServerByObjectId(server._id)).toBeNull();
 
-    const aclEntries = await AclEntry.find({
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: server._id,
-    });
+    const aclEntries = await findEntriesByResources(ResourceType.MCPSERVER, [server._id]);
     expect(aclEntries).toHaveLength(0);
   });
 
   test('should disconnect MCP sessions and invalidate tool cache before deletion', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const mockDisconnect = jest.fn().mockResolvedValue(undefined);
 
-    const server = await MCPServer.create({
-      serverName: 'session-server',
-      config: { title: 'Session Server' },
-      author: userId,
-    });
-
-    await permissionService.grantPermission({
-      principalType: PrincipalType.USER,
-      principalId: userId,
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: server._id,
-      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
-      grantedBy: userId,
-    });
+    const server = await createServer({ userId, title: 'Session Server' });
 
     mockGetMCPManager.mockReturnValue({ disconnectUserConnection: mockDisconnect });
 
-    await deleteUserMcpServers(userId.toString());
+    await deleteUserMcpServers(userId);
 
-    expect(mockDisconnect).toHaveBeenCalledWith(userId.toString(), 'session-server');
+    expect(mockDisconnect).toHaveBeenCalledWith(userId, server.serverName);
     expect(mockInvalidateCachedTools).toHaveBeenCalledWith({
-      userId: userId.toString(),
-      serverName: 'session-server',
+      userId,
+      serverName: server.serverName,
     });
   });
 
   test('should preserve multi-owned MCP servers', async () => {
-    const deletingUserId = new mongoose.Types.ObjectId();
-    const otherOwnerId = new mongoose.Types.ObjectId();
+    const deletingUserId = await seedUser(t.db);
+    const otherOwnerId = await seedUser(t.db);
 
-    const soleServer = await MCPServer.create({
-      serverName: 'sole-server',
-      config: { title: 'Sole Server' },
-      author: deletingUserId,
-    });
+    const soleServer = await createServer({ userId: deletingUserId, title: 'Sole Server' });
 
-    const multiServer = await MCPServer.create({
-      serverName: 'multi-server',
-      config: { title: 'Multi Server' },
-      author: deletingUserId,
-    });
-
-    await permissionService.grantPermission({
-      principalType: PrincipalType.USER,
-      principalId: deletingUserId,
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: soleServer._id,
-      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
-      grantedBy: deletingUserId,
-    });
-
-    await permissionService.grantPermission({
-      principalType: PrincipalType.USER,
-      principalId: deletingUserId,
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: multiServer._id,
-      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
-      grantedBy: deletingUserId,
-    });
+    const multiServer = await createServer({ userId: deletingUserId, title: 'Multi Server' });
     await permissionService.grantPermission({
       principalType: PrincipalType.USER,
       principalId: otherOwnerId,
@@ -176,144 +119,92 @@ describe('deleteUserMcpServers', () => {
       disconnectUserConnection: jest.fn().mockResolvedValue(undefined),
     });
 
-    await deleteUserMcpServers(deletingUserId.toString());
+    await deleteUserMcpServers(deletingUserId);
 
-    expect(await MCPServer.findById(soleServer._id)).toBeNull();
-    expect(await MCPServer.findById(multiServer._id)).not.toBeNull();
+    expect(await findMCPServerByObjectId(soleServer._id)).toBeNull();
+    expect(await findMCPServerByObjectId(multiServer._id)).not.toBeNull();
 
-    const soleAcl = await AclEntry.find({
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: soleServer._id,
-    });
+    const soleAcl = await findEntriesByResources(ResourceType.MCPSERVER, [soleServer._id]);
     expect(soleAcl).toHaveLength(0);
 
-    const multiAclOther = await AclEntry.find({
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: multiServer._id,
-      principalId: otherOwnerId,
-    });
+    const multiEntries = await findEntriesByResources(ResourceType.MCPSERVER, [multiServer._id]);
+
+    const multiAclOther = multiEntries.filter((e) => e.principalId === otherOwnerId);
     expect(multiAclOther).toHaveLength(1);
     expect(multiAclOther[0].permBits & PermissionBits.DELETE).toBeTruthy();
 
-    const multiAclDeleting = await AclEntry.find({
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: multiServer._id,
-      principalId: deletingUserId,
-    });
+    const multiAclDeleting = multiEntries.filter((e) => e.principalId === deletingUserId);
     expect(multiAclDeleting).toHaveLength(1);
   });
 
   test('should be a no-op when user has no owned MCP servers', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
+    const otherUserId = await seedUser(t.db);
+    const server = await createServer({ userId: otherUserId, title: 'Other Server' });
 
-    const otherUserId = new mongoose.Types.ObjectId();
-    const server = await MCPServer.create({
-      serverName: 'other-server',
-      config: { title: 'Other Server' },
-      author: otherUserId,
-    });
+    await deleteUserMcpServers(userId);
 
-    await permissionService.grantPermission({
-      principalType: PrincipalType.USER,
-      principalId: otherUserId,
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: server._id,
-      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
-      grantedBy: otherUserId,
-    });
-
-    await deleteUserMcpServers(userId.toString());
-
-    expect(await MCPServer.findById(server._id)).not.toBeNull();
+    expect(await findMCPServerByObjectId(server._id)).not.toBeNull();
     expect(mockGetMCPManager).not.toHaveBeenCalled();
   });
 
-  test('should handle gracefully when MCPServer model is not registered', async () => {
-    const originalModel = mongoose.models.MCPServer;
-    delete mongoose.models.MCPServer;
+  test('should swallow errors when a resource lookup fails', async () => {
+    const userId = await seedUser(t.db);
+
+    const spy = jest
+      .spyOn(models, 'getSoleOwnedResourceIds')
+      .mockRejectedValueOnce(new Error('lookup failed'));
 
     try {
-      const userId = new mongoose.Types.ObjectId();
-      await expect(deleteUserMcpServers(userId.toString())).resolves.toBeUndefined();
+      await expect(deleteUserMcpServers(userId)).resolves.toBeUndefined();
     } finally {
-      mongoose.models.MCPServer = originalModel;
+      spy.mockRestore();
     }
   });
 
   test('should handle gracefully when MCPManager is not available', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
 
-    const server = await MCPServer.create({
-      serverName: 'no-manager-server',
-      config: { title: 'No Manager Server' },
-      author: userId,
-    });
-
-    await permissionService.grantPermission({
-      principalType: PrincipalType.USER,
-      principalId: userId,
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: server._id,
-      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
-      grantedBy: userId,
-    });
+    const server = await createServer({ userId, title: 'No Manager Server' });
 
     mockGetMCPManager.mockReturnValue(null);
 
-    await deleteUserMcpServers(userId.toString());
+    await deleteUserMcpServers(userId);
 
-    expect(await MCPServer.findById(server._id)).toBeNull();
+    expect(await findMCPServerByObjectId(server._id)).toBeNull();
   });
 
   test('should delete legacy MCP servers that have author but no ACL entries', async () => {
-    const legacyUserId = new mongoose.Types.ObjectId();
+    const legacyUserId = await seedUser(t.db);
 
-    const legacyServer = await MCPServer.create({
-      serverName: 'legacy-server',
-      config: { title: 'Legacy Server' },
-      author: legacyUserId,
+    const legacyServer = await createServer({
+      userId: legacyUserId,
+      title: 'Legacy Server',
+      grant: false,
     });
 
     mockGetMCPManager.mockReturnValue({
       disconnectUserConnection: jest.fn().mockResolvedValue(undefined),
     });
 
-    await deleteUserMcpServers(legacyUserId.toString());
+    await deleteUserMcpServers(legacyUserId);
 
-    expect(await MCPServer.findById(legacyServer._id)).toBeNull();
+    expect(await findMCPServerByObjectId(legacyServer._id)).toBeNull();
   });
 
   test('should delete both ACL-owned and legacy servers in one call', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
 
-    const aclServer = await MCPServer.create({
-      serverName: 'acl-server',
-      config: { title: 'ACL Server' },
-      author: userId,
-    });
-
-    await permissionService.grantPermission({
-      principalType: PrincipalType.USER,
-      principalId: userId,
-      resourceType: ResourceType.MCPSERVER,
-      resourceId: aclServer._id,
-      accessRoleId: AccessRoleIds.MCPSERVER_OWNER,
-      grantedBy: userId,
-    });
-
-    const legacyServer = await MCPServer.create({
-      serverName: 'legacy-mixed-server',
-      config: { title: 'Legacy Mixed' },
-      author: userId,
-    });
+    const aclServer = await createServer({ userId, title: 'ACL Server' });
+    const legacyServer = await createServer({ userId, title: 'Legacy Mixed', grant: false });
 
     mockGetMCPManager.mockReturnValue({
       disconnectUserConnection: jest.fn().mockResolvedValue(undefined),
     });
 
-    await deleteUserMcpServers(userId.toString());
+    await deleteUserMcpServers(userId);
 
-    expect(await MCPServer.findById(aclServer._id)).toBeNull();
-    expect(await MCPServer.findById(legacyServer._id)).toBeNull();
+    expect(await findMCPServerByObjectId(aclServer._id)).toBeNull();
+    expect(await findMCPServerByObjectId(legacyServer._id)).toBeNull();
   });
 });
