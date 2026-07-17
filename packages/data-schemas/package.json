@@ -39,8 +39,15 @@
     "test": "jest --coverage --watch",
     "test:ci": "jest --coverage --ci",
     "verify": "npm run test:ci",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
     "b:clean": "bun run rimraf dist",
     "b:build": "bun run b:clean && bun run tsdown"
+  },
+  "dependencies": {
+    "drizzle-orm": "^0.45.2",
+    "pg": "^8.22.0",
+    "uuid": "^11.1.1"
   },
   "repository": {
     "type": "git",
@@ -53,6 +60,8 @@
   },
   "homepage": "https://librechat.ai",
   "devDependencies": {
+    "@types/pg": "^8.20.0",
+    "drizzle-kit": "^0.31.10",
     "@rollup/plugin-alias": "^5.1.0",
     "@rollup/plugin-commonjs": "^29.0.0",
     "@rollup/plugin-json": "^6.1.0",

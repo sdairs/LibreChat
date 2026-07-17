@@ -4,7 +4,11 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "declaration": true,
-    "isolatedDeclarations": true,
+    // Drizzle table builders infer ~130-line structural types that cannot be hand-annotated,
+    // so isolatedDeclarations is off for the package. The published .d.ts surface is still
+    // isolated-declaration-safe: tsdown/oxc runs its own isolated-declarations pass over the
+    // build entry graph (src/index.ts, src/admin/capabilities.ts), which excludes src/db/**.
+    "isolatedDeclarations": false,
     "noEmit": true,
     "strict": true,
     "esModuleInterop": true,
