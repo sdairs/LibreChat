@@ -95,7 +95,9 @@ export function createTenantDb(pool: Pool): TenantDb {
     const client = await rawConnect();
     try {
       await ensureGuc(client as CachedClient, desired, bump);
-      const run = client.query as (...a: unknown[]) => Promise<QueryResult<QueryResultRow>>;
+      const run = client.query.bind(client) as (
+        ...a: unknown[]
+      ) => Promise<QueryResult<QueryResultRow>>;
       return await run(...args);
     } finally {
       client.release();
