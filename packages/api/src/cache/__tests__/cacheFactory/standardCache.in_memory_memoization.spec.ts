@@ -1,19 +1,5 @@
 import { CacheKeys, Time } from 'librechat-data-provider';
 
-jest.mock('@keyv/redis', () => ({
-  default: jest.fn(),
-}));
-
-jest.mock('../../redisClients', () => ({
-  keyvRedisClient: null,
-  ioredisClient: null,
-}));
-
-jest.mock('../../redisUtils', () => ({
-  batchDeleteKeys: jest.fn(),
-  scanKeys: jest.fn(),
-}));
-
 jest.mock('@librechat/data-schemas', () => ({
   logger: {
     error: jest.fn(),
@@ -28,13 +14,6 @@ describe('standardCache - in-memory memoization', () => {
   });
 
   async function loadFactory() {
-    jest.doMock('../../cacheConfig', () => ({
-      cacheConfig: {
-        FORCED_IN_MEMORY_CACHE_NAMESPACES: [],
-        REDIS_KEY_PREFIX: '',
-        GLOBAL_PREFIX_SEPARATOR: '>>',
-      },
-    }));
     return import('../../cacheFactory');
   }
 

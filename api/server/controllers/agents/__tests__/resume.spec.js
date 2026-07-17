@@ -571,7 +571,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       // try/finally — a store error here must still release the slot or a retry of the
       // still-paused approval gets spuriously 429'd until the counter TTL expires.
       mockGenerationJobManager.getJob.mockResolvedValue(makeToolApprovalJob());
-      mockGenerationJobManager.approvals.resolve.mockRejectedValue(new Error('redis down'));
+      mockGenerationJobManager.approvals.resolve.mockRejectedValue(new Error('store error'));
       const res = await post(approveBody());
       expect(res.status).toBe(500);
       expect(mockDecrementPendingRequest).toHaveBeenCalledWith(USER_ID);

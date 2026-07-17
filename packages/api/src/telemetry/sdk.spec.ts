@@ -25,7 +25,6 @@ const mockHttpInstrumentation = jest.fn((options?: HttpInstrumentationOptions) =
   name: 'http',
   options,
 }));
-const mockIORedisInstrumentation = jest.fn(() => ({ name: 'ioredis' }));
 const mockMongoDBInstrumentation = jest.fn(() => ({ name: 'mongodb' }));
 const mockMongooseInstrumentation = jest.fn(() => ({ name: 'mongoose' }));
 const mockUndiciInstrumentation = jest.fn((options?: UndiciInstrumentationOptions) => ({
@@ -54,14 +53,6 @@ jest.mock(
   '@opentelemetry/instrumentation-http',
   () => ({
     HttpInstrumentation: mockHttpInstrumentation,
-  }),
-  { virtual: true },
-);
-
-jest.mock(
-  '@opentelemetry/instrumentation-ioredis',
-  () => ({
-    IORedisInstrumentation: mockIORedisInstrumentation,
   }),
   { virtual: true },
 );
@@ -191,21 +182,6 @@ describe('telemetry SDK lifecycle', () => {
     expect(mockExpressInstrumentation).toHaveBeenCalledTimes(1);
     expect(mockMongoDBInstrumentation).toHaveBeenCalledTimes(1);
     expect(mockMongooseInstrumentation).toHaveBeenCalledTimes(1);
-    expect(mockIORedisInstrumentation).not.toHaveBeenCalled();
-    expect(mockUndiciInstrumentation).toHaveBeenCalledTimes(1);
-  });
-
-  it('enables ioredis instrumentation when explicitly configured', () => {
-    initializeTelemetry({
-      OTEL_IOREDIS_TRACING_ENABLED: 'true',
-      OTEL_TRACING_ENABLED: 'true',
-    });
-
-    expect(mockMongooseInstrumentation).toHaveBeenCalledTimes(1);
-    expect(mockHttpInstrumentation).toHaveBeenCalledTimes(1);
-    expect(mockExpressInstrumentation).toHaveBeenCalledTimes(1);
-    expect(mockMongoDBInstrumentation).toHaveBeenCalledTimes(1);
-    expect(mockIORedisInstrumentation).toHaveBeenCalledTimes(1);
     expect(mockUndiciInstrumentation).toHaveBeenCalledTimes(1);
   });
 

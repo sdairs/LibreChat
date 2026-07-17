@@ -137,13 +137,6 @@ guard against media destinations the collector cannot route traces to.
 {{- end }}
 
 {{/*
-Bundled Redis URI used when the Redis subchart is enabled.
-*/}}
-{{- define "librechat.bundledRedisURI" -}}
-{{- printf "redis://%s-master.%s.svc.cluster.local:6379" (include "common.names.fullname" .Subcharts.redis) (.Release.Namespace | lower) -}}
-{{- end }}
-
-{{/*
 RAG Selector labels
 */}}
 {{- define "rag.selectorLabels" -}}

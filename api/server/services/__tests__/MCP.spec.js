@@ -168,9 +168,9 @@ describe('resolveAllMcpConfigs', () => {
   it('propagates getAllServerConfigs failures', async () => {
     getAppConfig.mockResolvedValue({ mcpConfig: {} });
     mockRegistry.ensureConfigServers.mockResolvedValue({});
-    mockRegistry.getAllServerConfigs.mockRejectedValue(new Error('redis down'));
+    mockRegistry.getAllServerConfigs.mockRejectedValue(new Error('registry down'));
 
-    await expect(resolveAllMcpConfigs('u1', { id: 'u1' })).rejects.toThrow('redis down');
+    await expect(resolveAllMcpConfigs('u1', { id: 'u1' })).rejects.toThrow('registry down');
   });
 
   it('propagates getAppConfig failures', async () => {

@@ -1,10 +1,9 @@
-const { isEnabled } = require('@librechat/api');
 const { Constants, ViolationTypes, Time } = require('librechat-data-provider');
 const denyRequest = require('~/server/middleware/denyRequest');
 const { logViolation, getLogStores } = require('~/cache');
 const { searchConversation } = require('~/models');
 
-const { USE_REDIS, CONVO_ACCESS_VIOLATION_SCORE: score = 0 } = process.env ?? {};
+const { CONVO_ACCESS_VIOLATION_SCORE: score = 0 } = process.env ?? {};
 
 /**
  * Helper function to get conversationId from different request body structures.
@@ -41,7 +40,7 @@ const validateConvoAccess = async (req, res, next) => {
 
   const userId = req.user?.id ?? req.user?._id ?? '';
   const type = ViolationTypes.CONVO_ACCESS;
-  const key = `${isEnabled(USE_REDIS) ? namespace : ''}:${userId}:${conversationId}`;
+  const key = `:${userId}:${conversationId}`;
 
   try {
     if (cache) {

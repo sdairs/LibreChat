@@ -10,14 +10,6 @@ const { findUser } = require('~/models');
 const banCache = new Keyv({ store: keyvMongo, namespace: ViolationTypes.BAN, ttl: 0 });
 const message = 'Your account has been temporarily banned due to violations of our service.';
 
-/** @returns {string} Cache key for ban lookups, prefixed for Redis or raw for MongoDB */
-const getBanCacheKey = (prefix, value, useRedis) => {
-  if (!value) {
-    return '';
-  }
-  return useRedis ? `ban_cache:${prefix}:${value}` : value;
-};
-
 /**
  * Respond to the request if the user is banned.
  *
@@ -71,9 +63,8 @@ const checkBan = async (req, res, next = () => {}) => {
       return next();
     }
 
-    const useRedis = isEnabled(process.env.USE_REDIS);
-    const ipKey = getBanCacheKey('ip', req.ip, useRedis);
-    const userKey = getBanCacheKey('user', userId, useRedis);
+    const ipKey = req.ip || '';
+    const userKey = userId || '';
 
     const [cachedIPBan, cachedUserBan] = await Promise.all([
       ipKey ? banCache.get(ipKey) : undefined,

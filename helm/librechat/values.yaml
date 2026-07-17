@@ -314,9 +314,10 @@ langfuseFanout:
       name: ""
       key: METRICS_SECRET
   redis:
-    # Redis stores short-lived Langfuse media upload plans so multiple gateway
-    # replicas can handle create/upload requests. If empty and redis.enabled is
-    # true, the chart derives the bundled Redis service URI.
+    # The Langfuse fanout sidecar uses its own external Redis to store short-lived
+    # media upload plans so multiple gateway replicas can handle create/upload
+    # requests. This is self-contained to the sidecar and unrelated to the
+    # application data stack. Required when langfuseFanout.enabled=true.
     uri: ""
     username: ""
     passwordSecret:
@@ -390,10 +391,3 @@ meilisearch:
   auth:
     # Use an existing Kubernetes secret for the MEILI_MASTER_KEY
     existingMasterKeySecret: "librechat-credentials-env"
-
-# Redis Parameters
-redis:
-  enabled: false
-  architecture: standalone
-  auth:
-    enabled: false

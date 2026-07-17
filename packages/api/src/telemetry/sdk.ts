@@ -3,7 +3,6 @@ import { NodeSDK } from '@opentelemetry/sdk-node';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
 import { UndiciInstrumentation } from '@opentelemetry/instrumentation-undici';
-import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis';
 import { ExpressInstrumentation } from '@opentelemetry/instrumentation-express';
 import { MongoDBInstrumentation } from '@opentelemetry/instrumentation-mongodb';
 import { MongooseInstrumentation } from '@opentelemetry/instrumentation-mongoose';
@@ -322,10 +321,6 @@ function createSdk(config: TelemetryConfig): NodeSDK {
       startSpanHook: (request: UndiciRequestInfo) => getSanitizedUndiciUrlAttributes(request),
     }),
   ];
-
-  if (config.ioredisTracingEnabled) {
-    instrumentations.push(new IORedisInstrumentation());
-  }
 
   const sdkConfig: Partial<NodeSDKConfiguration> = {
     resource: resourceFromAttributes(getResourceAttributes(config)),

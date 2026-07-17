@@ -165,7 +165,7 @@ class ModelEndHandler {
             seq: this.collectedUsage.length,
           });
         } catch (err) {
-          /** Best-effort telemetry: a failed emit (closed SSE, Redis publish
+          /** Best-effort telemetry: a failed emit (closed SSE, transport
            *  error) must not abort the handler before the thought-signature
            *  capture below, or resumed tool-call requests lose that metadata */
           logger.warn('[ModelEndHandler] Failed to emit token usage', err);
@@ -217,7 +217,7 @@ function checkIfLastAgent(last_agent_id, langgraph_node) {
 
 /**
  * Helper to emit events either to res (standard mode) or to job emitter (resumable mode).
- * In Redis mode, awaits the emit to guarantee event ordering (critical for streaming deltas).
+ * In resumable mode, awaits the emit to guarantee event ordering (critical for streaming deltas).
  * @param {ServerResponse} res - The server response object
  * @param {string | null} streamId - The stream ID for resumable mode, or null for standard mode
  * @param {Object} eventData - The event data to send
@@ -619,7 +619,7 @@ function getDefaultHandlers({
         ) {
           /** Capture the latest visible snapshot (last-wins) and how many usage
            *  events preceded it BEFORE awaiting the emit. `emitEvent` can yield
-           *  (resumable SSE / Redis publish); with parallel runs active this
+           *  (resumable SSE emit); with parallel runs active this
            *  call's own primary usage could land in `usageEmitSink` during that
            *  yield, pushing `latestUsageIndex` past the very event that proves the
            *  snapshot completed — the save path would then slice it away and drop

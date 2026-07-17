@@ -1,11 +1,8 @@
 {{- if .Values.langfuseFanout.enabled }}
 {{- include "librechat.langfuseFanout.validateDestinationKeys" . }}
 {{- $redisURI := .Values.langfuseFanout.redis.uri }}
-{{- if and (not $redisURI) .Values.redis.enabled }}
-{{- $redisURI = include "librechat.bundledRedisURI" . }}
-{{- end }}
 {{- if not $redisURI }}
-{{- fail "langfuseFanout.redis.uri is required when langfuseFanout.enabled=true unless redis.enabled=true" }}
+{{- fail "langfuseFanout.redis.uri is required when langfuseFanout.enabled=true (provide an external Redis for the fanout sidecar)" }}
 {{- end }}
 {{- $publicURL := .Values.langfuseFanout.publicUrl }}
 {{- if not $publicURL }}

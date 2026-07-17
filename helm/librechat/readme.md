@@ -82,8 +82,9 @@ and removal of LibreChat-only routing attributes before export.
 
 The fanout gateway stores one-time media upload plans in Redis so media create
 and byte-upload requests can land on different gateway replicas. Set
-`langfuseFanout.redis.uri` for an external Redis service, or enable the bundled
-Redis chart with `redis.enabled=true` and let the chart derive the internal URI.
+`langfuseFanout.redis.uri` to point at an external Redis service dedicated to the
+fanout sidecar (this is self-contained to the sidecar and unrelated to the
+application data stack, which uses Postgres and ClickHouse).
 Scale the gateway manually with `langfuseFanout.replicaCount`; the chart does
 not create a fanout HPA.
 The internal collector receiver is bound to `127.0.0.1:4319` by default because

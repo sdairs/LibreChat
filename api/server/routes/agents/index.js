@@ -319,7 +319,7 @@ router.post('/chat/abort', configMiddleware, async (req, res) => {
 
     logger.debug(`[AgentStream] Job found, aborting: ${jobStreamId}`);
     // Re-attach a paused ask_user_question's args to the abort content BEFORE
-    // abortJob emits the final SSE. Redis reconstructs abort content from the
+    // abortJob emits the final SSE. The job store reconstructs abort content from the
     // chunk log, which never saw the pause-time stamp applied to the in-process
     // contentParts — stamping inside abortJob (not after) means the LIVE client
     // gets the question too, not just the saved message on reload.

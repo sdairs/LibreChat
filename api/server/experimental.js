@@ -3,7 +3,6 @@ const fs = require('fs');
 const path = require('path');
 require('module-alias')({ base: path.resolve(__dirname, '..') });
 const cluster = require('cluster');
-const Redis = require('ioredis');
 const cors = require('cors');
 const axios = require('axios');
 const express = require('express');
@@ -66,80 +65,6 @@ const wrapLogMessage = (msg) => {
 };
 
 /**
- * Flushes the Redis cache on startup
- * This ensures a clean state for testing multi-pod MCP connection issues
- */
-const flushRedisCache = async () => {
-  /** Skip cache flush if Redis is not enabled */
-  if (!isEnabled(process.env.USE_REDIS)) {
-    logger.info('Redis is not enabled, skipping cache flush');
-    return;
-  }
-
-  const redisConfig = {
-    host: process.env.REDIS_HOST || 'localhost',
-    port: process.env.REDIS_PORT || 6379,
-  };
-
-  if (process.env.REDIS_PASSWORD) {
-    redisConfig.password = process.env.REDIS_PASSWORD;
-  }
-
-  /** Handle Redis Cluster configuration */
-  if (isEnabled(process.env.USE_REDIS_CLUSTER) || process.env.REDIS_URI?.includes(',')) {
-    logger.info('Detected Redis Cluster configuration');
-    const uris = process.env.REDIS_URI?.split(',').map((uri) => {
-      const url = new URL(uri.trim());
-      return {
-        host: url.hostname,
-        port: parseInt(url.port || '6379', 10),
-      };
-    });
-    const redis = new Redis.Cluster(uris, {
-      redisOptions: {
-        password: process.env.REDIS_PASSWORD,
-      },
-    });
-
-    try {
-      logger.info('Attempting to connect to Redis Cluster...');
-      await redis.ping();
-      logger.info('Connected to Redis Cluster. Executing flushall...');
-      const result = await Promise.race([
-        redis.flushall(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Flush timeout')), 10000)),
-      ]);
-      logger.info('Redis Cluster cache flushed successfully', { result });
-    } catch (err) {
-      logger.error('Error while flushing Redis Cluster cache:', err);
-      throw err;
-    } finally {
-      redis.disconnect();
-    }
-    return;
-  }
-
-  /** Handle single Redis instance */
-  const redis = new Redis(redisConfig);
-
-  try {
-    logger.info('Attempting to connect to Redis...');
-    await redis.ping();
-    logger.info('Connected to Redis. Executing flushall...');
-    const result = await Promise.race([
-      redis.flushall(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Flush timeout')), 5000)),
-    ]);
-    logger.info('Redis cache flushed successfully', { result });
-  } catch (err) {
-    logger.error('Error while flushing Redis cache:', err);
-    throw err;
-  } finally {
-    redis.disconnect();
-  }
-};
-
-/**
  * Master process
  * Manages worker processes and handles graceful shutdowns
  */
@@ -174,18 +99,10 @@ if (cluster.isMaster) {
     retentionSweepWorker.send({ type: 'file-retention-sweep-worker' });
   };
 
-  /** Flush Redis cache before starting workers */
-  flushRedisCache()
-    .then(() => {
-      logger.info('Cache flushed, forking workers...');
-      for (let i = 0; i < workers; i++) {
-        cluster.fork();
-      }
-    })
-    .catch((err) => {
-      logger.error('Unable to flush Redis cache, not forking workers:', err);
-      process.exit(1);
-    });
+  logger.info('Forking workers...');
+  for (let i = 0; i < workers; i++) {
+    cluster.fork();
+  }
 
   /** Track worker lifecycle */
   cluster.on('online', (worker) => {

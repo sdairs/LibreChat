@@ -123,7 +123,7 @@
 #    volumes:
 #      - ./ollama:/root/.ollama
 
-# # ADD LITELLM BASIC - NEED TO CONFIGURE litellm-config.yaml, ONLY NEED ENV TO ENABLE REDIS FOR CACHING OR LANGFUSE FOR MONITORING
+# # ADD LITELLM BASIC - NEED TO CONFIGURE litellm-config.yaml, ONLY NEED ENV TO ENABLE LANGFUSE FOR MONITORING
 #  litellm:
 #    image: ghcr.io/berriai/litellm:main-latest
 #    volumes:
@@ -135,24 +135,9 @@
 #    environment:
 #      OPENAI_API_KEY: none ## needs to be set if ollama's openai api compatibility is used
 #      GOOGLE_APPLICATION_CREDENTIALS: /app/application_default_credentials.json ## only if using Google Vertex
-#      REDIS_HOST: redis
-#      REDIS_PORT: 6379
-#      REDIS_PASSWORD: RedisChangeMe
 #      LANGFUSE_PUBLIC_KEY: pk-lf-RandomStringFromLangfuseWebInterface
 #      LANGFUSE_SECRET_KEY: sk-lf-RandomStringFromLangfuseWebInterface
 #      LANGFUSE_HOST: http://langfuse-server:3000
-
-# # ADD LITELLM CACHING
-#  redis:
-#    image: redis:7-alpine
-#    command:
-#    - sh
-#    - -c # this is to evaluate the $REDIS_PASSWORD from the env
-#    - redis-server --appendonly yes --requirepass $$REDIS_PASSWORD ## $$ because of docker-compose
-#    environment:
-#      REDIS_PASSWORD: RedisChangeMe
-#    volumes:
-#    - ./redis:/data
 
 # # ADD LITELLM MONITORING
 #  langfuse-server:

@@ -343,7 +343,7 @@ describe('Agent Abort Endpoint', () => {
         });
 
         // abortJob applies the transform; capture it and echo the transformed
-        // content back as the result, mirroring the real (Redis) reconstruction
+        // content back as the result, mirroring the real reconstruction
         // where the ask tool_call arrives with empty args.
         let capturedTransform;
         mockGenerationJobManager.abortJob.mockImplementation(async (_streamId, options) => {

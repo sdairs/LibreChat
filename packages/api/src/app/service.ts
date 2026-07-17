@@ -269,11 +269,8 @@ export function createAppConfigService(deps: AppConfigServiceDeps): {
     const namespace = cacheKeys.APP_CONFIG;
     const overrideSegment = tenantId ? `_OVERRIDE_:${tenantId}:` : '_OVERRIDE_:';
 
-    // In-memory store — enumerate keys directly.
-    // APP_CONFIG defaults to FORCED_IN_MEMORY_CACHE_NAMESPACES, so this is the
-    // standard path. Redis SCAN is intentionally avoided here — it can cause 60s+
-    // stalls under concurrent load (see #12410). When APP_CONFIG is Redis-backed
-    // and store.keys() is unavailable, overrides expire naturally via TTL.
+    // In-memory store — enumerate keys directly. When the store does not support
+    // key enumeration, overrides expire naturally via TTL.
     const store = (cache as CacheStore).opts?.store;
     if (store && typeof store.keys === 'function') {
       // Keyv stores keys with a namespace prefix (e.g. "APP_CONFIG:_OVERRIDE_:...").
@@ -298,9 +295,7 @@ export function createAppConfigService(deps: AppConfigServiceDeps): {
 
     logger.warn(
       '[clearOverrideCache] Cache store does not support key enumeration. ' +
-        'Override caches will expire naturally via TTL (%dms). ' +
-        'This is expected when APP_CONFIG is Redis-backed — Redis SCAN is avoided ' +
-        'for performance reasons (see #12410).',
+        'Override caches will expire naturally via TTL (%dms).',
       overrideCacheTtl,
     );
   }

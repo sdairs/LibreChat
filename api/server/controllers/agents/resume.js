@@ -225,7 +225,7 @@ async function finalizeResumedTurn({ req, client, job, streamId, conversationId,
     return;
   }
   // Prefer the resumed run's live content: it's complete (seeded with the pre-pause
-  // content) and avoids a Redis re-read that can race appendChunk writes still in
+  // content) and avoids a store re-read that can race appendChunk writes still in
   // flight. Fall back to the aggregated store content only when the live array is empty.
   const liveContent = Array.isArray(client?.contentParts) ? client.contentParts : [];
   const rawContent =
@@ -523,7 +523,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
   // re-execute tools and double-bill.
   //
   // The claim runs AFTER the slot increment above but BEFORE the run's own try/finally
-  // that releases it, so a store/Redis error here (unlike the clean `!claimed` branch)
+  // that releases it, so a store error here (unlike the clean `!claimed` branch)
   // would leak the concurrency slot until the counter TTL expires — spuriously 429'ing
   // the user when they retry the still-paused approval. Release the slot on that path too.
   let claimed;
