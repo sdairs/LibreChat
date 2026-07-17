@@ -25,19 +25,6 @@ if (SKIP_INTEGRATION_TESTS) {
   console.warn('ANTHROPIC_API_KEY not found - skipping integration tests');
 }
 
-jest.mock('meilisearch', () => ({
-  MeiliSearch: jest.fn().mockImplementation(() => ({
-    getIndex: jest.fn().mockRejectedValue(new Error('mocked')),
-    index: jest.fn().mockReturnValue({
-      getRawInfo: jest.fn().mockResolvedValue({ primaryKey: 'id' }),
-      updateSettings: jest.fn().mockResolvedValue({}),
-      addDocuments: jest.fn().mockResolvedValue({}),
-      updateDocuments: jest.fn().mockResolvedValue({}),
-      deleteDocument: jest.fn().mockResolvedValue({}),
-    }),
-  })),
-}));
-
 jest.mock('~/server/services/Config', () => ({
   loadCustomConfig: jest.fn(() => Promise.resolve({})),
   getAppConfig: jest.fn().mockResolvedValue({

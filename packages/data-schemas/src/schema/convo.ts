@@ -8,17 +8,14 @@ const convoSchema: Schema<IConversation> = new Schema(
       type: String,
       required: true,
       index: true,
-      meiliIndex: true,
     },
     title: {
       type: String,
       default: 'New Chat',
-      meiliIndex: true,
     },
     user: {
       type: String,
       index: true,
-      meiliIndex: true,
     },
     messages: [{ type: Schema.Types.ObjectId, ref: 'Message' }],
     isTemporary: {
@@ -32,7 +29,6 @@ const convoSchema: Schema<IConversation> = new Schema(
     tags: {
       type: [String],
       default: [],
-      meiliIndex: true,
     },
     chatProjectId: {
       type: String,
@@ -63,7 +59,5 @@ convoSchema.index({ user: 1, chatProjectId: 1, updatedAt: -1, _id: -1 });
 convoSchema.index({ user: 1, chatProjectId: 1, createdAt: -1, _id: -1 });
 
 convoSchema.index({ user: 1, isTemporary: 1, expiredAt: 1 });
-// index for MeiliSearch sync operations
-convoSchema.index({ _meiliIndex: 1, isTemporary: 1, expiredAt: 1 });
 
 export default convoSchema;

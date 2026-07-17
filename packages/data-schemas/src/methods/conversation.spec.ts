@@ -12,10 +12,10 @@ import { tenantStorage, runAsSystem } from '~/config/tenantContext';
 import { chatProjects, conversations } from '~/db/schema';
 import { refreshChatProjectStatsForUser } from './chatProject';
 import {
-  removeConversationsFromSearch,
+  purgeConversationsFromSearch,
   searchConversationsIndex,
   syncConversationToSearch,
-} from '~/models/plugins/mongoMeili';
+} from '~/clickhouse';
 import { decrementTagCounts } from './conversationTag';
 
 jest.mock('~/config/winston', () => ({
@@ -34,16 +34,16 @@ jest.mock('./chatProject', () => ({
 jest.mock('./conversationTag', () => ({
   decrementTagCounts: jest.fn().mockResolvedValue(undefined),
 }));
-jest.mock('~/models/plugins/mongoMeili', () => ({
+jest.mock('~/clickhouse', () => ({
   syncConversationToSearch: jest.fn().mockResolvedValue(undefined),
-  removeConversationsFromSearch: jest.fn().mockResolvedValue(undefined),
+  purgeConversationsFromSearch: jest.fn().mockResolvedValue(undefined),
   searchConversationsIndex: jest.fn().mockResolvedValue([]),
 }));
 
 const refreshStatsMock = refreshChatProjectStatsForUser as jest.Mock;
 const decrementTagCountsMock = decrementTagCounts as jest.Mock;
 const syncConvoMock = syncConversationToSearch as jest.Mock;
-const removeConvosMock = removeConversationsFromSearch as jest.Mock;
+const purgeConvosMock = purgeConversationsFromSearch as jest.Mock;
 const searchConvosMock = searchConversationsIndex as jest.Mock;
 
 let t: TestDb;
@@ -840,7 +840,7 @@ describe('Conversation Operations', () => {
         conversationIds: [mockConversationData.conversationId],
         user: userId,
       });
-      expect(removeConvosMock).toHaveBeenCalledWith([mockConversationData.conversationId]);
+      expect(purgeConvosMock).toHaveBeenCalledWith([mockConversationData.conversationId]);
       expect(await selectConvo(mockConversationData.conversationId)).toBeUndefined();
     });
 
@@ -1128,7 +1128,7 @@ describe('Conversation Operations', () => {
 
       const result = await getConvosByCursor(userId, { search: 'matched' });
 
-      expect(searchConvosMock).toHaveBeenCalledWith('matched', { filter: `user = "${userId}"` });
+      expect(searchConvosMock).toHaveBeenCalledWith('matched', { user: userId });
       expect(result.conversations).toHaveLength(1);
       expect(result.conversations[0].conversationId).toBe(matching.conversationId);
     });

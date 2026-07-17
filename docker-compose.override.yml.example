@@ -6,7 +6,7 @@
 # SAVE THIS FILE AS 'docker-compose.override.yaml'
 # AND USE THE 'docker compose build' & 'docker compose up -d' COMMANDS AS YOU WOULD NORMALLY DO
 
-# WARNING: YOU CAN ONLY SPECIFY EVERY SERVICE NAME ONCE (api, mongodb, meilisearch, ...)
+# WARNING: YOU CAN ONLY SPECIFY EVERY SERVICE NAME ONCE (api, mongodb, clickhouse, ...)
 # IF YOU WANT TO OVERRIDE MULTIPLE SETTINGS IN ONE SERVICE YOU WILL HAVE TO EDIT ACCORDINGLY
 
 # EXAMPLE: if you want to use the config file and the latest numbered release docker image the result will be:
@@ -92,15 +92,15 @@
 #     ports:
 #       - 27018:27017
 
-# # DISABLE MEILISEARCH
-#   meilisearch:
+# # DISABLE CLICKHOUSE
+#   clickhouse:
 #     profiles:
 #       - donotstart
 
-# # EXPOSE MEILISEARCH PORTS - DO NOT USE THE DEFAULT VALUE FOR THE MASTER KEY IF YOU DO THIS
-#   meilisearch:
+# # EXPOSE CLICKHOUSE PORTS - USE CAREFULLY, THIS MAKES YOUR SEARCH STORE REACHABLE FROM OUTSIDE DOCKER
+#   clickhouse:
 #     ports:
-#       - 7700:7700
+#       - 8123:8123
 
 # # USE RAG API IMAGE WITH LOCAL EMBEDDINGS SUPPORT
 #  rag_api:

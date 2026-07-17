@@ -40,7 +40,6 @@ export default [
       'packages/data-schemas/dist/**/*',
       'packages/data-schemas/misc/**/*',
       'data-node/**/*',
-      'meili_data/**/*',
       '**/node_modules/**/*',
       '.devcontainer/**/*',
     ],

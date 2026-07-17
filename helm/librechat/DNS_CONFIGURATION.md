@@ -182,5 +182,5 @@ dnsConfig:         # Top level, not under any section
 
 - Kubernetes 1.19+
 - Compatible with all LibreChat deployment modes
-- Works with both MongoDB and Meilisearch enabled/disabled
+- Works with both MongoDB and ClickHouse enabled/disabled
 - No additional permissions required

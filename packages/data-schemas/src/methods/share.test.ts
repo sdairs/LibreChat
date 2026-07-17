@@ -6,7 +6,7 @@ import type { TestDb } from '~/testing';
 import type { IMessage, SharedFileSnapshot } from '~/types';
 
 import { createShareMethods, anonymizeSharedContent, type ShareMethods } from './share';
-import { searchConversationsIndex } from '~/models/plugins/mongoMeili';
+import { searchConversationsIndex } from '~/clickhouse';
 import { createTestDb, seedUser, truncateAllTables } from '~/testing';
 import { getInsertTenantId, newId, setDbForTests } from '~/db';
 import { conversations, files, messages, sharedLinks } from '~/db/schema';
@@ -18,7 +18,7 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-jest.mock('~/models/plugins/mongoMeili', () => ({
+jest.mock('~/clickhouse', () => ({
   searchConversationsIndex: jest.fn().mockResolvedValue([]),
 }));
 
@@ -714,9 +714,7 @@ describe('Share Methods', () => {
 
       expect(result.links).toHaveLength(1);
       expect(result.links[0].title).toBe('Matching Share');
-      expect(searchConvosMock).toHaveBeenCalledWith('search term', {
-        filter: `user = "${userId}"`,
-      });
+      expect(searchConvosMock).toHaveBeenCalledWith('search term', { user: userId });
     });
 
     test('should handle empty results', async () => {

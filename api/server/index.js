@@ -13,7 +13,11 @@ const {
   logger,
   runAsSystem,
   tenantStorage,
+  searchEnabled,
+  ensureSearchSchema,
+  reconcileSearchIndexes,
   startExpiredSweeper,
+  onSearchExpired,
 } = require('@librechat/data-schemas');
 const {
   isEnabled,
@@ -35,7 +39,7 @@ const {
   setupGracefulShutdown,
   updateInterfacePermissions,
 } = require('@librechat/api');
-const { connectDb, indexSync } = require('~/db');
+const { connectDb } = require('~/db');
 const {
   updateAccessPermissions,
   sweepOrphanedPreviews,
@@ -116,9 +120,22 @@ const startServer = async () => {
   await connectDb();
 
   logger.info('Connected to MongoDB');
-  indexSync().catch((err) => {
-    logger.error('[indexSync] Background sync failed:', err);
-  });
+  // ClickHouse search index (P5): ensure the derived search schema exists, run a startup
+  // reconciliation pass (empty CH ⇒ full backfill), then reconcile on an interval to self-heal
+  // any dual-write gaps that accrue over a long-lived process. Single instance, so a plain
+  // unref'd timer needs no distributed lock. No-ops when search is disabled.
+  if (searchEnabled()) {
+    await ensureSearchSchema();
+    reconcileSearchIndexes().catch((err) => {
+      logger.error('[reconcile] startup search reconciliation failed:', err);
+    });
+    const reconcileMs = Number(process.env.SEARCH_RECONCILE_INTERVAL_MS) || 600000;
+    setInterval(() => {
+      reconcileSearchIndexes().catch((err) => {
+        logger.error('[reconcile] search reconciliation failed:', err);
+      });
+    }, reconcileMs).unref();
+  }
 
   app.disable('x-powered-by');
   app.set('trust proxy', trusted_proxy);
@@ -145,10 +162,11 @@ const startServer = async () => {
   startExpiredFileSweep({ appConfig, loadAppConfig: getAppConfig });
   // App-level TTL sweeper (P4): one batched deleteExpired() pass across the Postgres tables that
   // used to carry Mongo TTL indexes, on a jittered ~60s interval. Single instance, so an in-proc
-  // timer needs no distributed lock. The onSearchExpired seam is a NO-OP until P5 wires ClickHouse
-  // search tombstones. Only runs when Postgres is configured.
+  // timer needs no distributed lock. The onSearchExpired seam (P5) purges the ClickHouse search
+  // index for expired conversations/messages; it no-ops when search is disabled. Only runs when
+  // Postgres is configured.
   if (process.env.DATABASE_URL) {
-    startExpiredSweeper();
+    startExpiredSweeper({ onSearchExpired });
   }
   // Register any programmatic tool-approval policy hooks declared in
   // `endpoints.agents.toolApproval.hooks`. Honor the `enabled` kill switch: when tool
@@ -385,11 +403,8 @@ startServer().catch((err) => {
   process.exit(1);
 });
 
-let messageCount = 0;
 process.on('uncaughtException', (err) => {
-  if (!err.message.includes('fetch failed')) {
-    logger.error('There was an uncaught error:', err);
-  }
+  logger.error('There was an uncaught error:', err);
 
   if (err.message && err.message?.toLowerCase()?.includes('abort')) {
     logger.warn('There was an uncatchable abort error.');
@@ -400,15 +415,6 @@ process.on('uncaughtException', (err) => {
     logger.warn(
       '\n\n`GoogleGenerativeAI` errors cannot be caught due to an upstream issue, see: https://github.com/google-gemini/generative-ai-js/issues/303',
     );
-    return;
-  }
-
-  if (err.message.includes('fetch failed')) {
-    if (messageCount === 0) {
-      logger.warn('Meilisearch error, search will be disabled');
-      messageCount++;
-    }
-
     return;
   }
 

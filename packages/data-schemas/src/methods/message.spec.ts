@@ -129,7 +129,7 @@ describe('Message Operations', () => {
       const savedMessage = await findRow(mockMessageData.messageId);
       expect(savedMessage).toBeTruthy();
       expect(savedMessage?.text).toBe('Hello, world!');
-      /** `search_text` is app-computed at save (mongoMeili flattening parity). */
+      /** `search_text` is app-computed at save (search flattening parity). */
       expect(savedMessage?.searchText).toBe('Hello, world!');
     });
 

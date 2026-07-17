@@ -364,6 +364,15 @@ jobs:
           name: build-data-schemas
           path: packages/data-schemas/dist
 
+      # The suite's ClickHouse jest harness spawns an ephemeral `clickhouse server` per run; the
+      # static binary must be on PATH. (A pre-running server can instead be supplied via the
+      # CLICKHOUSE_TEST_URL env, in which case this step is unnecessary.)
+      - name: Install ClickHouse binary
+        run: |
+          curl -fsSL https://clickhouse.com/ | sh
+          sudo mv ./clickhouse /usr/local/bin/clickhouse
+          clickhouse --version
+
       - name: Run unit tests
         run: cd packages/data-schemas && npm run test:ci
 

@@ -1,17 +1,17 @@
 import { and, asc, desc, eq, gt, inArray, lt, sql } from 'drizzle-orm';
 import { parseTextParts, RetentionMode } from 'librechat-data-provider';
 
-import type { SearchParams } from 'meilisearch';
 import type { SQL } from 'drizzle-orm';
 import type { AnyPgColumn, PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import type { AppConfig, BulkWriteSummary, DeleteResultSummary, IMessage } from '~/types';
-import type { SearchSyncDoc } from '~/models/plugins/mongoMeili';
+import type { SearchIndexOptions, SearchSyncDoc } from '~/clickhouse';
 
 import {
-  syncMessagesToSearch,
   searchMessagesIndex,
+  syncMessagesToSearch,
   removeMessagesFromSearch,
-} from '~/models/plugins/mongoMeili';
+  purgeConversationsFromSearch,
+} from '~/clickhouse';
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { createFallbackRetentionDate } from '~/utils/retention';
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
@@ -130,13 +130,15 @@ function toSearchDoc(row: MessageRow): SearchSyncDoc {
     unfinished: row.unfinished,
     isTemporary: row.isTemporary,
     expiredAt: row.expiredAt,
+    tenantId: row.tenantId,
+    updatedAt: row.updatedAt,
   };
 }
 
 /**
- * Derives the self-contained `search_text` projection the way `mongoMeili.preprocessForIndex`
- * does: flatten content parts (steered words included) when `content` is an array, else the
- * plain `text`. Returns `undefined` when neither field is part of the write (leave column as-is).
+ * Derives the self-contained `search_text` projection: flatten content parts (steered words
+ * included) when `content` is an array, else the plain `text`. Returns `undefined` when neither
+ * field is part of the write (leave column as-is).
  */
 function deriveSearchText(params: Partial<IMessage>): string | null | undefined {
   const content: unknown = params.content;
@@ -381,7 +383,7 @@ export interface MessageMethods {
   ): Promise<{ messages: IMessage[]; nextCursor: string | null }>;
   searchMessages(
     query: string,
-    searchOptions: Record<string, unknown>,
+    searchOptions: SearchIndexOptions,
     hydrate?: boolean,
   ): Promise<unknown>;
   deleteMessages(filter: MessageDeleteFilter): Promise<DeleteResultSummary>;
@@ -552,14 +554,16 @@ export function createMessageMethods(): MessageMethods {
       }
       set.updatedAt = sql`excluded.updated_at`;
 
-      const result = await getDb()
+      const rows = await getDb()
         .insert(messages)
         .values(values)
         .onConflictDoUpdate({
           target: [messages.messageId, messages.userId, messages.tenantId],
           set,
-        });
-      const affected = result.rowCount ?? 0;
+        })
+        .returning();
+      await syncMessagesToSearch(rows.map(toSearchDoc));
+      const affected = rows.length;
       return { ...empty, upsertedCount: affected, modifiedCount: affected };
     } catch (err) {
       logger.error('Error saving messages in bulk:', err);
@@ -612,16 +616,24 @@ export function createMessageMethods(): MessageMethods {
     }
   }
 
-  /** Updates the text (and derived search text) of a message. */
+  /**
+   * Updates the text (and derived search text) of a message, then dual-writes the new body to
+   * search. Closes the P2 gap where the mongoose-era `post('updateOne')` hook synced but the ported
+   * bare UPDATE did not.
+   */
   async function updateMessageText(
     userId: string,
     { messageId, text }: { messageId: string; text: string },
   ): Promise<void> {
     try {
-      await getDb()
+      const [row] = await getDb()
         .update(messages)
         .set({ text, searchText: text })
-        .where(and(eq(messages.messageId, messageId), eq(messages.userId, userId)));
+        .where(and(eq(messages.messageId, messageId), eq(messages.userId, userId)))
+        .returning();
+      if (row) {
+        await syncMessagesToSearch([toSearchDoc(row)]);
+      }
     } catch (err) {
       logger.error('Error updating message text:', err);
       throw err;
@@ -703,9 +715,13 @@ export function createMessageMethods(): MessageMethods {
             gt(messages.createdAt, anchor.createdAt),
           ),
         )
-        .returning({ messageId: messages.messageId });
+        .returning({
+          messageId: messages.messageId,
+          conversationId: messages.conversationId,
+          userId: messages.userId,
+        });
 
-      await removeMessagesFromSearch(deleted.map((m) => m.messageId));
+      await removeMessagesFromSearch(deleted);
       return { acknowledged: true, deletedCount: deleted.length };
     } catch (err) {
       logger.error('Error deleting messages:', err);
@@ -770,15 +786,42 @@ export function createMessageMethods(): MessageMethods {
     }
   }
 
-  /** Deletes messages matching a filter; `RETURNING message_id` feeds the search removal (§5). */
+  /**
+   * Deletes messages matching a filter and mirrors the removal into `messages_search` (§3.3 split):
+   * a whole-conversation delete (only `conversationId(s)`, no `messageId`/`unfinished` narrowing)
+   * purges `messages_search` by `conversation_id` (the sanctioned bulk lightweight DELETE); every
+   * other filter tombstones the exact rows via their `RETURNING` keys (`messageId, conversationId,
+   * userId`). Ownership rule: this method purges only `messages_search`, never `convos_search`.
+   */
   async function deleteMessages(filter: MessageDeleteFilter): Promise<DeleteResultSummary> {
     try {
+      const conversationIds =
+        filter.conversationIds ?? (filter.conversationId != null ? [filter.conversationId] : []);
+      const conversationScoped =
+        conversationIds.length > 0 &&
+        filter.messageId == null &&
+        filter.unfinished == null &&
+        !filter.nullOrEmptyConversationId;
+
       const conds = deleteConditions(filter);
+      if (conversationScoped) {
+        const deleted = await getDb()
+          .delete(messages)
+          .where(conds.length ? and(...conds) : undefined)
+          .returning({ messageId: messages.messageId });
+        await purgeConversationsFromSearch(conversationIds, { messagesOnly: true });
+        return { acknowledged: true, deletedCount: deleted.length };
+      }
+
       const deleted = await getDb()
         .delete(messages)
         .where(conds.length ? and(...conds) : undefined)
-        .returning({ messageId: messages.messageId });
-      await removeMessagesFromSearch(deleted.map((m) => m.messageId));
+        .returning({
+          messageId: messages.messageId,
+          conversationId: messages.conversationId,
+          userId: messages.userId,
+        });
+      await removeMessagesFromSearch(deleted);
       return { acknowledged: true, deletedCount: deleted.length };
     } catch (err) {
       logger.error('Error deleting messages:', err);
@@ -840,10 +883,10 @@ export function createMessageMethods(): MessageMethods {
    */
   async function searchMessages(
     query: string,
-    searchOptions: Record<string, unknown>,
+    searchOptions: SearchIndexOptions,
     _hydrate?: boolean,
   ): Promise<unknown> {
-    const messageIds = await searchMessagesIndex(query, searchOptions as SearchParams);
+    const messageIds = await searchMessagesIndex(query, searchOptions);
     if (messageIds.length === 0) {
       return { hits: [], nextCursor: null };
     }

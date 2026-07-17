@@ -18,14 +18,14 @@ import type { AnyPgColumn, PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import type { TConversation } from 'librechat-data-provider';
 import type { AppConfig, BulkWriteSummary, DeleteResultSummary, IConversation } from '~/types';
-import type { SearchSyncDoc } from '~/models/plugins/mongoMeili';
+import type { SearchSyncDoc } from '~/clickhouse';
 import type { MessageMethods } from './message';
 
 import {
-  removeConversationsFromSearch,
   searchConversationsIndex,
   syncConversationToSearch,
-} from '~/models/plugins/mongoMeili';
+  purgeConversationsFromSearch,
+} from '~/clickhouse';
 import {
   refreshChatProjectStatsForUser,
   updateChatProjectLastConversationForUser,
@@ -210,11 +210,14 @@ function toConversationDoc(row: ConversationRow): IConversation {
 /** Builds the store-agnostic search-sync doc from a persisted conversation row. */
 function toConversationSearchDoc(row: ConversationRow): SearchSyncDoc {
   return {
-    ...mapConvoRow(row),
     conversationId: row.conversationId,
+    user: row.userId,
     title: row.title,
+    tags: row.tags ?? undefined,
     isTemporary: row.isTemporary,
     expiredAt: row.expiredAt,
+    tenantId: row.tenantId,
+    updatedAt: row.updatedAt,
   };
 }
 
@@ -873,8 +876,15 @@ export function createConversationMethods(
         target: [conversations.conversationId, conversations.userId, conversations.tenantId],
         set: updateSet,
       })
-      .returning({ wasUpdated: sql<boolean>`xmax::text::bigint <> 0` });
-    return rows[0]?.wasUpdated === false;
+      .returning({
+        ...getTableColumns(conversations),
+        wasUpdated: sql<boolean>`xmax::text::bigint <> 0`,
+      });
+    const [row] = rows;
+    if (row) {
+      await syncConversationToSearch(toConversationSearchDoc(row));
+    }
+    return row?.wasUpdated === false;
   }
 
   async function getConvosByCursor(
@@ -925,10 +935,10 @@ export function createConversationMethods(
     if (search) {
       let matchingIds: string[];
       try {
-        matchingIds = await searchConversationsIndex(search, { filter: `user = "${user}"` });
+        matchingIds = await searchConversationsIndex(search, { user });
       } catch (error) {
         logger.error('[getConvosByCursor] Error during search', error);
-        throw new Error('Error during meiliSearch');
+        throw new Error('Error during search');
       }
       if (!matchingIds.length) {
         return { conversations: [], nextCursor: null };
@@ -1148,7 +1158,12 @@ export function createConversationMethods(
         }
       }
 
-      await removeConversationsFromSearch(conversationIds);
+      /**
+       * Ownership rule (§3.3): purge only `convos_search` here; the paired `deleteMessages` call
+       * below purges `messages_search` — never both tables from one method (prevents double
+       * lightweight DELETEs on the same conversation ids).
+       */
+      await purgeConversationsFromSearch(conversationIds);
       await decrementTagCounts(user, tagDecrements);
 
       let deleteMessagesResult: DeleteResultSummary = { acknowledged: false, deletedCount: 0 };

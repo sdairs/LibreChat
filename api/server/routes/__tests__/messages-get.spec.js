@@ -75,7 +75,6 @@ jest.mock('~/db/models', () => ({
   Message: {
     findOne: jest.fn(),
     find: jest.fn(),
-    meiliSearch: jest.fn(),
   },
 }));
 

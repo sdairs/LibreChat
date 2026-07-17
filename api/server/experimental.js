@@ -9,7 +9,14 @@ const express = require('express');
 const passport = require('passport');
 const compression = require('compression');
 const cookieParser = require('cookie-parser');
-const { logger, runAsSystem, tenantStorage } = require('@librechat/data-schemas');
+const {
+  logger,
+  runAsSystem,
+  tenantStorage,
+  searchEnabled,
+  ensureSearchSchema,
+  reconcileSearchIndexes,
+} = require('@librechat/data-schemas');
 const mongoSanitize = require('express-mongo-sanitize');
 const {
   isEnabled,
@@ -25,7 +32,7 @@ const {
   maybeInjectQueryDevtoolsBootstrap,
   preAuthTenantMiddleware,
 } = require('@librechat/api');
-const { connectDb, indexSync } = require('~/db');
+const { connectDb } = require('~/db');
 const initializeOAuthReconnectManager = require('./services/initializeOAuthReconnectManager');
 const { capabilityContextMiddleware } = require('./middleware/roles/capabilities');
 const createValidateImageRequest = require('./middleware/validateImageRequest');
@@ -199,10 +206,19 @@ if (cluster.isMaster) {
     await connectDb();
     logger.info(`Worker ${process.pid}: Connected to MongoDB`);
 
-    /** Background index sync (non-blocking) */
-    indexSync().catch((err) => {
-      logger.error(`[Worker ${process.pid}][indexSync] Background sync failed:`, err);
-    });
+    /** ClickHouse search index (P5): ensure schema, startup reconciliation pass, then interval. */
+    if (searchEnabled()) {
+      await ensureSearchSchema();
+      reconcileSearchIndexes().catch((err) => {
+        logger.error(`[Worker ${process.pid}][reconcile] startup reconciliation failed:`, err);
+      });
+      const reconcileMs = Number(process.env.SEARCH_RECONCILE_INTERVAL_MS) || 600000;
+      setInterval(() => {
+        reconcileSearchIndexes().catch((err) => {
+          logger.error(`[Worker ${process.pid}][reconcile] search reconciliation failed:`, err);
+        });
+      }, reconcileMs).unref();
+    }
 
     app.disable('x-powered-by');
     app.set('trust proxy', trusted_proxy);
@@ -427,11 +443,8 @@ if (cluster.isMaster) {
  * Uncaught exception handler
  * Filters out known non-critical errors
  */
-let messageCount = 0;
 process.on('uncaughtException', (err) => {
-  if (!err.message.includes('fetch failed')) {
-    logger.error('There was an uncaught error:', err);
-  }
+  logger.error('There was an uncaught error:', err);
 
   if (err.message && err.message?.toLowerCase()?.includes('abort')) {
     logger.warn('There was an uncatchable abort error.');
@@ -442,14 +455,6 @@ process.on('uncaughtException', (err) => {
     logger.warn(
       '\n\n`GoogleGenerativeAI` errors cannot be caught due to an upstream issue, see: https://github.com/google-gemini/generative-ai-js/issues/303',
     );
-    return;
-  }
-
-  if (err.message.includes('fetch failed')) {
-    if (messageCount === 0) {
-      logger.warn('Meilisearch error, search will be disabled');
-      messageCount++;
-    }
     return;
   }
 

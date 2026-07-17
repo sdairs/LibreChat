@@ -6,7 +6,7 @@ import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
 import type * as t from '~/types';
 
-import { searchConversationsIndex } from '~/models/plugins/mongoMeili';
+import { searchConversationsIndex } from '~/clickhouse';
 import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
 import { aclEntries, conversations, files, messages, sharedLinks } from '~/db/schema';
 import logger from '~/config/winston';
@@ -751,15 +751,13 @@ export function createShareMethods(): {
 
       if (search && search.trim()) {
         try {
-          const conversationIds = await searchConversationsIndex(search, {
-            filter: `user = "${user}"`,
-          });
+          const conversationIds = await searchConversationsIndex(search, { user });
           if (!conversationIds.length) {
             return { links: [], nextCursor: undefined, hasNextPage: false };
           }
           conds.push(inArray(sharedLinks.conversationId, conversationIds));
         } catch (searchError) {
-          logger.error('[getSharedLinks] Meilisearch error', {
+          logger.error('[getSharedLinks] Error during search', {
             error: searchError instanceof Error ? searchError.message : 'Unknown error',
             user,
           });
@@ -814,6 +812,12 @@ export function createShareMethods(): {
   async function deleteAllSharedLinks(
     user: string,
   ): Promise<t.DeleteAllSharesResult & { deletedIds: string[] }> {
+    // `shared_links.user_id` is a uuid column, so a non-uuid owner id can own no rows.
+    // Feeding one to the `= $1` predicate fails the server-side uuid cast (SQLSTATE 22P02)
+    // rather than matching nothing, so short-circuit to an empty result instead of throwing.
+    if (!user || !UUID_REGEX.test(user)) {
+      return { message: 'All shared links deleted successfully', deletedCount: 0, deletedIds: [] };
+    }
     try {
       const deleted = await getDb()
         .delete(sharedLinks)
