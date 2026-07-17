@@ -6,7 +6,6 @@ import {
   jsonb,
   pgTable,
   text,
-  timestamp,
   unique,
   uniqueIndex,
   uuid,
@@ -14,10 +13,8 @@ import {
 
 import type { TConversation, TPreset } from 'librechat-data-provider';
 
-import { pk, tenantIdColumn, tenantPolicy, timestamps } from './base';
+import { pk, tenantIdColumn, tenantPolicy, timestamps, tstz } from './base';
 import { users } from './auth';
-
-const tstz = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
 
 /**
  * Chat projects grouping conversations. Cursor triples order by name, created_at, and

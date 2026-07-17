@@ -7,14 +7,11 @@ import {
   jsonb,
   pgTable,
   text,
-  timestamp,
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 
-import { pk, tenantIdColumn, tenantPolicy, timestamps } from './base';
-
-const tstz = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
+import { pk, tenantIdColumn, tenantPolicy, timestamps, tstz } from './base';
 
 /** Application users. OAuth provider ids and 2FA secrets live here; secrets are hidden columns. */
 export const users = pgTable(
@@ -48,9 +45,15 @@ export const users = pgTable(
     expiresAt: tstz('expires_at'),
     termsAccepted: boolean('terms_accepted').notNull().default(false),
     termsAcceptedAt: tstz('terms_accepted_at'),
-    personalization: jsonb('personalization').notNull().default(sql`'{}'::jsonb`),
-    favorites: jsonb('favorites').notNull().default(sql`'[]'::jsonb`),
-    skillStates: jsonb('skill_states').notNull().default(sql`'{}'::jsonb`),
+    personalization: jsonb('personalization')
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    favorites: jsonb('favorites')
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    skillStates: jsonb('skill_states')
+      .notNull()
+      .default(sql`'{}'::jsonb`),
     idOnTheSource: text('id_on_the_source'),
     tenantId: tenantIdColumn(),
     ...timestamps(),

@@ -11,10 +11,8 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 
-import { pk, tenantIdColumn, tenantPolicy, timestamps } from './base';
+import { pk, tenantIdColumn, tenantPolicy, timestamps, tstz } from './base';
 import { users } from './auth';
-
-const tstz = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
 
 /**
  * Generic key/value store (keyv backend, P3). Composite PK `(namespace, key)`, no uuid id.

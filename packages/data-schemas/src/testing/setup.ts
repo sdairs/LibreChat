@@ -41,7 +41,6 @@ interface PgTestState {
 }
 
 declare global {
-  // eslint-disable-next-line no-var
   var __LIBRECHAT_PG_TEST__: PgTestState | undefined;
 }
 

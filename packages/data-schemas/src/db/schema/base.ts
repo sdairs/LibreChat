@@ -12,6 +12,11 @@ import type {
 import { APP_ROLE } from '../config';
 import { newId } from '../ids';
 
+/** `timestamptz(3)` column builder shared across schema files (nullable/default applied by caller). */
+export function tstz<TName extends string>(name: TName): PgTimestampBuilderInitial<TName> {
+  return timestamp(name, { withTimezone: true, precision: 3 });
+}
+
 /** `id uuid PRIMARY KEY` with an app-side uuidv7 default. */
 export function pk(): HasRuntimeDefault<
   HasDefault<IsPrimaryKey<NotNull<PgUUIDBuilderInitial<'id'>>>>

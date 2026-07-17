@@ -56,3 +56,12 @@ export {
 } from './config/tenantContext';
 export type { TenantContext } from './config/tenantContext';
 export { dropSupersededTenantIndexes, dropSupersededPromptGroupIndexes } from './migrations';
+export {
+  getDb,
+  closeDb,
+  inTransaction,
+  setDbForTests,
+  withTransaction,
+  getInsertTenantId,
+} from './db/public';
+export type { DbClient } from './db/public';

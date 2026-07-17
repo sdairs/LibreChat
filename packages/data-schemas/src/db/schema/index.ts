@@ -7,14 +7,7 @@ export {
   tokens,
   users,
 } from './auth';
-export {
-  accessRoles,
-  aclEntries,
-  configs,
-  groups,
-  roles,
-  systemGrants,
-} from './access';
+export { accessRoles, aclEntries, configs, groups, roles, systemGrants } from './access';
 export {
   chatProjects,
   conversationTags,

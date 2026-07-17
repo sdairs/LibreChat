@@ -27,6 +27,18 @@
         "types": "./dist/capabilities.d.cts",
         "default": "./dist/admin/capabilities.cjs"
       }
+    },
+    "./testing": {
+      "import": "./dist/testing/index.mjs",
+      "require": "./dist/testing/index.cjs"
+    },
+    "./testing/setup": {
+      "import": "./dist/testing/setup.mjs",
+      "require": "./dist/testing/setup.cjs"
+    },
+    "./testing/teardown": {
+      "import": "./dist/testing/teardown.mjs",
+      "require": "./dist/testing/teardown.cjs"
     }
   },
   "files": [

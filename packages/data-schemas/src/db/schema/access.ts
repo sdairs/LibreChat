@@ -6,15 +6,12 @@ import {
   jsonb,
   pgTable,
   text,
-  timestamp,
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 
-import { pk, tenantIdColumn, tenantPolicy, timestamps } from './base';
+import { pk, tenantIdColumn, tenantPolicy, timestamps, tstz } from './base';
 import { users } from './auth';
-
-const tstz = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
 
 /** Permission roles (USER/ADMIN etc). `permissions` is read/written wholesale as JSONB. */
 export const roles = pgTable(
@@ -23,11 +20,16 @@ export const roles = pgTable(
     id: pk(),
     name: text('name').notNull(),
     description: text('description').notNull().default(''),
-    permissions: jsonb('permissions').notNull().default(sql`'{}'::jsonb`),
+    permissions: jsonb('permissions')
+      .notNull()
+      .default(sql`'{}'::jsonb`),
     tenantId: tenantIdColumn(),
     ...timestamps(),
   },
-  (table) => [uniqueIndex('roles_name_tenant_id_key').on(table.name, table.tenantId), tenantPolicy()],
+  (table) => [
+    uniqueIndex('roles_name_tenant_id_key').on(table.name, table.tenantId),
+    tenantPolicy(),
+  ],
 ).enableRLS();
 
 /** Named ACL permission-bit bundles per resource type (e.g. `agent_viewer`). Seeded ON CONFLICT DO NOTHING. */
@@ -181,7 +183,9 @@ export const configs = pgTable(
     principalId: text('principal_id').notNull(),
     principalModel: text('principal_model').notNull(),
     priority: integer('priority').notNull(),
-    overrides: jsonb('overrides').notNull().default(sql`'{}'::jsonb`),
+    overrides: jsonb('overrides')
+      .notNull()
+      .default(sql`'{}'::jsonb`),
     tombstones: text('tombstones')
       .array()
       .notNull()

@@ -1,13 +1,17 @@
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import type { IBalance } from '..';
-import type { ITransaction } from '~/schema/transaction';
+import { and, asc, eq } from 'drizzle-orm';
+
+import type { SQL } from 'drizzle-orm';
+import type { TestDb } from '~/testing';
 import type { TxData } from './transaction';
+
 import { createTxMethods, tokenValues, premiumTokenValues, defaultRate } from './tx';
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
 import { matchModelName, findMatchingPattern } from './test-helpers';
 import { createSpendTokensMethods } from './spendTokens';
 import { createTransactionMethods } from './transaction';
-import { createModels } from '~/models';
+import { balances, transactions } from '~/db/schema';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -16,9 +20,7 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-let mongoServer: InstanceType<typeof MongoMemoryServer>;
-let Balance: mongoose.Model<IBalance>;
-let Transaction: mongoose.Model<ITransaction>;
+let t: TestDb;
 let spendTokens: ReturnType<typeof createSpendTokensMethods>['spendTokens'];
 let spendStructuredTokens: ReturnType<typeof createSpendTokensMethods>['spendStructuredTokens'];
 let createTransaction: ReturnType<typeof createTransactionMethods>['createTransaction'];
@@ -28,18 +30,52 @@ let createStructuredTransaction: ReturnType<
 let getMultiplier: ReturnType<typeof createTxMethods>['getMultiplier'];
 let getCacheMultiplier: ReturnType<typeof createTxMethods>['getCacheMultiplier'];
 
+/** Seeds a real (FK-satisfying) balance row for `userId`. */
+async function createBalance(userId: string, tokenCredits: number): Promise<void> {
+  await t.db.insert(balances).values({ userId, tokenCredits, tenantId: getInsertTenantId() });
+}
+
+/** Reads the single balance row for `userId` (or `undefined`). */
+async function getBalanceRow(userId: string): Promise<typeof balances.$inferSelect | undefined> {
+  const [row] = await t.db.select().from(balances).where(eq(balances.userId, userId)).limit(1);
+  return row;
+}
+
+/** Queries ledger rows for a user, optionally scoped and ordered — the PG port of `Transaction.find`. */
+async function findTxns(
+  filter: { user?: string; model?: string; conversationId?: string; context?: string },
+  orderBy?: 'tokenType' | 'createdAt',
+): Promise<Array<typeof transactions.$inferSelect>> {
+  const conditions: SQL[] = [];
+  if (filter.user !== undefined) {
+    conditions.push(eq(transactions.userId, filter.user));
+  }
+  if (filter.model !== undefined) {
+    conditions.push(eq(transactions.model, filter.model));
+  }
+  if (filter.conversationId !== undefined) {
+    conditions.push(eq(transactions.conversationId, filter.conversationId));
+  }
+  if (filter.context !== undefined) {
+    conditions.push(eq(transactions.context, filter.context));
+  }
+  const base = t.db
+    .select()
+    .from(transactions)
+    .where(conditions.length ? and(...conditions) : undefined);
+  if (orderBy === 'tokenType') {
+    return base.orderBy(asc(transactions.tokenType));
+  }
+  if (orderBy === 'createdAt') {
+    return base.orderBy(asc(transactions.createdAt));
+  }
+  return base;
+}
+
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
+  t = await createTestDb();
+  setDbForTests(t.app);
 
-  // Register models
-  const models = createModels(mongoose);
-  Object.assign(mongoose.models, models);
-
-  Balance = mongoose.models.Balance;
-  Transaction = mongoose.models.Transaction;
-
-  // Create methods from factories (following the chain in methods/index.ts)
   const txMethods = createTxMethods(mongoose, { matchModelName, findMatchingPattern });
   getMultiplier = txMethods.getMultiplier;
   getCacheMultiplier = txMethods.getCacheMultiplier;
@@ -57,30 +93,27 @@ beforeAll(async () => {
   });
   spendTokens = spendMethods.spendTokens;
   spendStructuredTokens = spendMethods.spendStructuredTokens;
-
-  await mongoose.connect(mongoUri);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(t);
 });
 
 describe('Regular Token Spending Tests', () => {
   test('Balance should decrease when spending tokens with spendTokens', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000; // $10.00
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -92,11 +125,9 @@ describe('Regular Token Spending Tests', () => {
       completionTokens: 50,
     };
 
-    // Act
     await spendTokens(txData, tokenUsage);
 
-    // Assert
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     const promptMultiplier = getMultiplier({ model, tokenType: 'prompt' });
     const completionMultiplier = getMultiplier({ model, tokenType: 'completion' });
     const expectedTotalCost = 100 * promptMultiplier + 50 * completionMultiplier;
@@ -106,15 +137,14 @@ describe('Regular Token Spending Tests', () => {
   });
 
   test('spendTokens should handle zero completion tokens', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -126,26 +156,23 @@ describe('Regular Token Spending Tests', () => {
       completionTokens: 0,
     };
 
-    // Act
     await spendTokens(txData, tokenUsage);
 
-    // Assert
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     const promptMultiplier = getMultiplier({ model, tokenType: 'prompt' });
     const expectedCost = 100 * promptMultiplier;
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('spendTokens should handle undefined token counts', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -154,23 +181,22 @@ describe('Regular Token Spending Tests', () => {
 
     const tokenUsage = {};
 
-    // Act
     const result = await spendTokens(txData, tokenUsage);
 
-    // Assert: No transaction should be created
+    // No transaction should be created; spendTokens resolves with no value.
     expect(result).toBeUndefined();
+    expect(await findTxns({ user: userId })).toHaveLength(0);
   });
 
   test('spendTokens should handle only prompt tokens', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -179,26 +205,23 @@ describe('Regular Token Spending Tests', () => {
 
     const tokenUsage = { promptTokens: 100 };
 
-    // Act
     await spendTokens(txData, tokenUsage);
 
-    // Assert
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     const promptMultiplier = getMultiplier({ model, tokenType: 'prompt' });
     const expectedCost = 100 * promptMultiplier;
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('spendTokens should not update balance when balance feature is disabled', async () => {
-    // Arrange: Balance config is now passed directly in txData
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -210,26 +233,23 @@ describe('Regular Token Spending Tests', () => {
       completionTokens: 50,
     };
 
-    // Act
     await spendTokens(txData, tokenUsage);
 
-    // Assert: Balance should remain unchanged.
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(updatedBalance?.tokenCredits).toBe(initialBalance);
   });
 });
 
 describe('Structured Token Spending Tests', () => {
   test('Balance should decrease and rawAmount should be set when spending a large number of structured tokens', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 17613154.55; // $17.61
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-3-5-sonnet';
     const txData = {
       user: userId,
-      conversationId: 'c23a18da-706c-470a-ac28-ec87ed065199',
+      conversationId: newId(),
       model,
       context: 'message',
       endpointTokenConfig: null,
@@ -250,10 +270,8 @@ describe('Structured Token Spending Tests', () => {
     const writeMultiplier = getCacheMultiplier({ model, cacheType: 'write' }) ?? promptMultiplier;
     const readMultiplier = getCacheMultiplier({ model, cacheType: 'read' }) ?? promptMultiplier;
 
-    // Act
     const result = await spendStructuredTokens(txData, tokenUsage);
 
-    // Calculate expected costs.
     const expectedPromptCost =
       tokenUsage.promptTokens.input * promptMultiplier +
       tokenUsage.promptTokens.write * writeMultiplier +
@@ -262,7 +280,6 @@ describe('Structured Token Spending Tests', () => {
     const expectedTotalCost = expectedPromptCost + expectedCompletionCost;
     const expectedBalance = initialBalance - expectedTotalCost;
 
-    // Assert
     expect(result?.completion?.balance).toBeLessThan(initialBalance);
     const allowedDifference = 100;
     expect(Math.abs((result?.completion?.balance ?? 0) - expectedBalance)).toBeLessThan(
@@ -278,15 +295,14 @@ describe('Structured Token Spending Tests', () => {
   });
 
   test('should handle zero completion tokens in structured spending', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 17613154.55;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-3-5-sonnet';
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model,
       context: 'message',
       balance: { enabled: true },
@@ -301,25 +317,22 @@ describe('Structured Token Spending Tests', () => {
       completionTokens: 0,
     };
 
-    // Act
     const result = await spendStructuredTokens(txData, tokenUsage);
 
-    // Assert
     expect(result.prompt).toBeDefined();
     expect(result.completion).toBeUndefined();
     expect(result?.prompt?.prompt).toBeLessThan(0);
   });
 
   test('should handle only prompt tokens in structured spending', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 17613154.55;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-3-5-sonnet';
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model,
       context: 'message',
       balance: { enabled: true },
@@ -333,25 +346,22 @@ describe('Structured Token Spending Tests', () => {
       },
     };
 
-    // Act
     const result = await spendStructuredTokens(txData, tokenUsage);
 
-    // Assert
     expect(result.prompt).toBeDefined();
     expect(result.completion).toBeUndefined();
     expect(result?.prompt?.prompt).toBeLessThan(0);
   });
 
   test('should handle undefined token counts in structured spending', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 17613154.55;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-3-5-sonnet';
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model,
       context: 'message',
       balance: { enabled: true },
@@ -359,10 +369,8 @@ describe('Structured Token Spending Tests', () => {
 
     const tokenUsage = {};
 
-    // Act
     const result = await spendStructuredTokens(txData, tokenUsage);
 
-    // Assert
     expect(result).toEqual({
       prompt: undefined,
       completion: undefined,
@@ -370,15 +378,14 @@ describe('Structured Token Spending Tests', () => {
   });
 
   test('should handle incomplete context for completion tokens', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 17613154.55;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-3-5-sonnet';
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model,
       context: 'incomplete',
       balance: { enabled: true },
@@ -393,10 +400,8 @@ describe('Structured Token Spending Tests', () => {
       completionTokens: 50,
     };
 
-    // Act
     const result = await spendStructuredTokens(txData, tokenUsage);
 
-    // Assert:
     // (Assuming a multiplier for completion of 15 and a cancel rate of 1.15 as noted in the original test.)
     expect(result?.completion?.completion).toBeCloseTo(-50 * 15 * 1.15, 0);
   });
@@ -404,15 +409,14 @@ describe('Structured Token Spending Tests', () => {
 
 describe('NaN Handling Tests', () => {
   test('should skip transaction creation when rawAmount is NaN', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData: TxData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -421,27 +425,25 @@ describe('NaN Handling Tests', () => {
       balance: { enabled: true },
     };
 
-    // Act
     const result = await createTransaction(txData);
 
-    // Assert: No transaction should be created and balance remains unchanged.
+    // No transaction should be created and balance remains unchanged.
     expect(result).toBeUndefined();
-    const balance = await Balance.findOne({ user: userId });
+    const balance = await getBalanceRow(userId);
     expect(balance?.tokenCredits).toBe(initialBalance);
   });
 });
 
 describe('Transactions Config Tests', () => {
   test('createTransaction should not save when transactions.enabled is false', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData: TxData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -450,27 +452,24 @@ describe('Transactions Config Tests', () => {
       transactions: { enabled: false },
     };
 
-    // Act
     const result = await createTransaction(txData);
 
-    // Assert: No transaction should be created
     expect(result).toBeUndefined();
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(0);
-    const balance = await Balance.findOne({ user: userId });
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(0);
+    const balance = await getBalanceRow(userId);
     expect(balance?.tokenCredits).toBe(initialBalance);
   });
 
   test('createTransaction should save when transactions.enabled is true', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData: TxData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -480,27 +479,24 @@ describe('Transactions Config Tests', () => {
       balance: { enabled: true },
     };
 
-    // Act
     const result = await createTransaction(txData);
 
-    // Assert: Transaction should be created
     expect(result).toBeDefined();
     expect(result?.balance).toBeLessThan(initialBalance);
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(1);
-    expect(transactions[0].rawAmount).toBe(-100);
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(1);
+    expect(txns[0].rawAmount).toBe(-100);
   });
 
   test('createTransaction should save when balance.enabled is true even if transactions config is missing', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData: TxData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -510,26 +506,23 @@ describe('Transactions Config Tests', () => {
       // No transactions config provided
     };
 
-    // Act
     const result = await createTransaction(txData);
 
-    // Assert: Transaction should be created (backward compatibility)
     expect(result).toBeDefined();
     expect(result?.balance).toBeLessThan(initialBalance);
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(1);
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(1);
   });
 
   test('createTransaction should save transaction but not update balance when balance is disabled but transactions enabled', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const txData: TxData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -539,28 +532,25 @@ describe('Transactions Config Tests', () => {
       balance: { enabled: false },
     };
 
-    // Act
     const result = await createTransaction(txData);
 
-    // Assert: Transaction should be created but balance unchanged
     expect(result).toBeUndefined();
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(1);
-    expect(transactions[0].rawAmount).toBe(-100);
-    const balance = await Balance.findOne({ user: userId });
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(1);
+    expect(txns[0].rawAmount).toBe(-100);
+    const balance = await getBalanceRow(userId);
     expect(balance?.tokenCredits).toBe(initialBalance);
   });
 
   test('createStructuredTransaction should not save when transactions.enabled is false', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-3-5-sonnet';
     const txData: TxData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'message',
       tokenType: 'prompt',
@@ -570,27 +560,24 @@ describe('Transactions Config Tests', () => {
       transactions: { enabled: false },
     };
 
-    // Act
     const result = await createStructuredTransaction(txData);
 
-    // Assert: No transaction should be created
     expect(result).toBeUndefined();
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(0);
-    const balance = await Balance.findOne({ user: userId });
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(0);
+    const balance = await getBalanceRow(userId);
     expect(balance?.tokenCredits).toBe(initialBalance);
   });
 
   test('createStructuredTransaction should save transaction but not update balance when balance is disabled but transactions enabled', async () => {
-    // Arrange
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-3-5-sonnet';
     const txData: TxData = {
       user: userId,
-      conversationId: 'test-conversation-id',
+      conversationId: newId(),
       model,
       context: 'message',
       tokenType: 'prompt',
@@ -601,17 +588,15 @@ describe('Transactions Config Tests', () => {
       balance: { enabled: false },
     };
 
-    // Act
     const result = await createStructuredTransaction(txData);
 
-    // Assert: Transaction should be created but balance unchanged
     expect(result).toBeUndefined();
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(1);
-    expect(transactions[0].inputTokens).toBe(-10);
-    expect(transactions[0].writeTokens).toBe(-100);
-    expect(transactions[0].readTokens).toBe(-5);
-    const balance = await Balance.findOne({ user: userId });
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(1);
+    expect(txns[0].inputTokens).toBe(-10);
+    expect(txns[0].writeTokens).toBe(-100);
+    expect(txns[0].readTokens).toBe(-5);
+    const balance = await getBalanceRow(userId);
     expect(balance?.tokenCredits).toBe(initialBalance);
   });
 });
@@ -648,16 +633,16 @@ describe('Partial endpointTokenConfig fallback', () => {
 
 describe('calculateTokenValue Edge Cases', () => {
   test('should derive multiplier from model when valueKey is not provided', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-4';
     const promptTokens = 1000;
 
     const result = await createTransaction({
       user: userId,
-      conversationId: 'test-no-valuekey',
+      conversationId: newId(),
       model,
       tokenType: 'prompt',
       rawAmount: -promptTokens,
@@ -668,19 +653,19 @@ describe('calculateTokenValue Edge Cases', () => {
     const expectedRate = getMultiplier({ model, tokenType: 'prompt' });
     expect(result?.rate).toBe(expectedRate);
 
-    const tx = await Transaction.findOne({ user: userId });
+    const [tx] = await findTxns({ user: userId });
     expect(tx?.tokenValue).toBe(-promptTokens * expectedRate);
     expect(tx?.rate).toBe(expectedRate);
   });
 
   test('should derive valueKey and apply correct rate for an unknown model with tokenType', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     await createTransaction({
       user: userId,
-      conversationId: 'test-unknown-model',
+      conversationId: newId(),
       model: 'some-unrecognized-model-xyz',
       tokenType: 'prompt',
       rawAmount: -500,
@@ -688,23 +673,23 @@ describe('calculateTokenValue Edge Cases', () => {
       balance: { enabled: true },
     });
 
-    const tx = await Transaction.findOne({ user: userId });
+    const [tx] = await findTxns({ user: userId });
     expect(tx?.rate).toBeDefined();
-    expect(tx?.rate).toBeGreaterThan(0);
+    expect(tx?.rate ?? 0).toBeGreaterThan(0);
     expect(tx?.tokenValue).toBe((tx?.rawAmount ?? 0) * (tx?.rate ?? 0));
   });
 
   test('should correctly apply model-derived multiplier without valueKey for completion', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-opus-4-6';
     const completionTokens = 500;
 
     const result = await createTransaction({
       user: userId,
-      conversationId: 'test-completion-no-valuekey',
+      conversationId: newId(),
       model,
       tokenType: 'completion',
       rawAmount: -completionTokens,
@@ -716,7 +701,7 @@ describe('calculateTokenValue Edge Cases', () => {
     expect(expectedRate).toBe(tokenValues[model].completion);
     expect(result?.rate).toBe(expectedRate);
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(
       initialBalance - completionTokens * expectedRate,
       0,
@@ -726,9 +711,9 @@ describe('calculateTokenValue Edge Cases', () => {
 
 describe('Premium Token Pricing Integration Tests', () => {
   test('spendTokens should apply standard pricing when prompt tokens are below premium threshold', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1';
     const promptTokens = 100000;
@@ -736,7 +721,7 @@ describe('Premium Token Pricing Integration Tests', () => {
 
     const txData = {
       user: userId,
-      conversationId: 'test-premium-below',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -750,14 +735,14 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCost =
       promptTokens * standardPromptRate + completionTokens * standardCompletionRate;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('spendTokens should apply premium pricing when prompt tokens exceed premium threshold', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1';
     const promptTokens = 250000;
@@ -765,7 +750,7 @@ describe('Premium Token Pricing Integration Tests', () => {
 
     const txData = {
       user: userId,
-      conversationId: 'test-premium-above',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -779,14 +764,14 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCost =
       promptTokens * premiumPromptRate + completionTokens * premiumCompletionRate;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('spendTokens should apply standard pricing at exactly the premium threshold', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1';
     const promptTokens = premiumTokenValues[model].threshold;
@@ -794,7 +779,7 @@ describe('Premium Token Pricing Integration Tests', () => {
 
     const txData = {
       user: userId,
-      conversationId: 'test-premium-exact',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -808,19 +793,19 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCost =
       promptTokens * standardPromptRate + completionTokens * standardCompletionRate;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('spendStructuredTokens should apply premium pricing when total input tokens exceed threshold', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1';
     const txData = {
       user: userId,
-      conversationId: 'test-structured-premium',
+      conversationId: newId(),
       model,
       context: 'message',
       endpointTokenConfig: null,
@@ -858,20 +843,20 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCompletionCost = tokenUsage.completionTokens * premiumCompletionRate;
     const expectedTotalCost = expectedPromptCost + expectedCompletionCost;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(totalInput).toBeGreaterThan(premiumTokenValues[model].threshold);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedTotalCost, 0);
   });
 
   test('spendStructuredTokens should apply standard pricing when total input tokens are below threshold', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1';
     const txData = {
       user: userId,
-      conversationId: 'test-structured-standard',
+      conversationId: newId(),
       model,
       context: 'message',
       endpointTokenConfig: null,
@@ -909,15 +894,15 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCompletionCost = tokenUsage.completionTokens * standardCompletionRate;
     const expectedTotalCost = expectedPromptCost + expectedCompletionCost;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(totalInput).toBeLessThanOrEqual(premiumTokenValues[model].threshold);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedTotalCost, 0);
   });
 
   test('spendTokens should apply standard pricing for gemini-3.1-pro-preview below threshold', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1-pro-preview';
     const promptTokens = 100000;
@@ -925,7 +910,7 @@ describe('Premium Token Pricing Integration Tests', () => {
 
     const txData = {
       user: userId,
-      conversationId: 'test-gemini31-below',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -939,14 +924,14 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCost =
       promptTokens * standardPromptRate + completionTokens * standardCompletionRate;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('spendTokens should apply premium pricing for gemini-3.1-pro-preview above threshold', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1-pro-preview';
     const promptTokens = 250000;
@@ -954,7 +939,7 @@ describe('Premium Token Pricing Integration Tests', () => {
 
     const txData = {
       user: userId,
-      conversationId: 'test-gemini31-above',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -968,14 +953,14 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCost =
       promptTokens * premiumPromptRate + completionTokens * premiumCompletionRate;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('spendTokens should apply standard pricing for gemini-3.1-pro-preview at exactly the threshold', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1-pro-preview';
     const promptTokens = premiumTokenValues['gemini-3.1'].threshold;
@@ -983,7 +968,7 @@ describe('Premium Token Pricing Integration Tests', () => {
 
     const txData = {
       user: userId,
-      conversationId: 'test-gemini31-exact',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -997,19 +982,19 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCost =
       promptTokens * standardPromptRate + completionTokens * standardCompletionRate;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('spendStructuredTokens should apply premium pricing for gemini-3.1 when total input exceeds threshold', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1-pro-preview';
     const txData = {
       user: userId,
-      conversationId: 'test-gemini31-structured-premium',
+      conversationId: newId(),
       model,
       context: 'message',
       endpointTokenConfig: null,
@@ -1047,15 +1032,15 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCompletionCost = tokenUsage.completionTokens * premiumCompletionRate;
     const expectedTotalCost = expectedPromptCost + expectedCompletionCost;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(totalInput).toBeGreaterThan(premiumTokenValues['gemini-3.1'].threshold);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedTotalCost, 0);
   });
 
   test('non-premium models should not be affected by inputTokenCount regardless of prompt size', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-opus-4-6';
     const promptTokens = 300000;
@@ -1063,7 +1048,7 @@ describe('Premium Token Pricing Integration Tests', () => {
 
     const txData = {
       user: userId,
-      conversationId: 'test-no-premium',
+      conversationId: newId(),
       model,
       context: 'test',
       endpointTokenConfig: null,
@@ -1077,7 +1062,7 @@ describe('Premium Token Pricing Integration Tests', () => {
     const expectedCost =
       promptTokens * standardPromptRate + completionTokens * standardCompletionRate;
 
-    const updatedBalance = await Balance.findOne({ user: userId });
+    const updatedBalance = await getBalanceRow(userId);
     expect(updatedBalance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 });

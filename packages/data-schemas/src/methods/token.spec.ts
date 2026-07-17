@@ -1,8 +1,13 @@
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import type * as t from '~/types';
+import { and, eq } from 'drizzle-orm';
+
+import type { TestDb } from '../testing/db';
+
+import { createTestDb, seedUser, truncateAllTables } from '../testing';
+import { getDb, getInsertTenantId, setDbForTests } from '~/db';
+import { tenantStorage } from '~/config/tenantContext';
 import { createTokenMethods } from './token';
-import tokenSchema from '~/schema/token';
+import { tokens } from '~/db/schema';
 
 /** Mocking logger */
 jest.mock('~/config/winston', () => ({
@@ -11,981 +16,1116 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-let mongoServer: MongoMemoryServer;
-let Token: mongoose.Model<t.IToken>;
-let methods: ReturnType<typeof createTokenMethods>;
+const TENANT = 'tenant-token-spec';
+const run = <T>(fn: () => Promise<T>): Promise<T> => tenantStorage.run({ tenantId: TENANT }, fn);
+
+let t: TestDb;
+const methods = createTokenMethods(mongoose);
+
+interface TokenSeed {
+  token: string;
+  userId: string;
+  email?: string;
+  identifier?: string;
+  type?: string;
+  createdAt?: Date;
+  expiresAt: Date;
+}
+
+async function insertTokens(rows: TokenSeed[]): Promise<void> {
+  await getDb()
+    .insert(tokens)
+    .values(rows.map((row) => ({ ...row, tenantId: getInsertTenantId() })));
+}
+
+const listTokens = () => getDb().select().from(tokens);
+const newUser = () => seedUser(getDb());
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-  await mongoose.connect(mongoUri);
-
-  /** Register models */
-  Token = mongoose.models.Token || mongoose.model<t.IToken>('Token', tokenSchema);
-
-  /** Initialize methods */
-  methods = createTokenMethods(mongoose);
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(t);
 });
 
 describe('Token Methods - Detailed Tests', () => {
   describe('createToken', () => {
     test('should create a token with correct expiry time', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const tokenData = {
-        token: 'test-token-123',
-        userId: userId,
-        email: 'test@example.com',
-        expiresIn: 3600, // 1 hour
-      };
+      await run(async () => {
+        const userId = await newUser();
+        const tokenData = {
+          token: 'test-token-123',
+          userId,
+          email: 'test@example.com',
+          expiresIn: 3600, // 1 hour
+        };
 
-      const token = await methods.createToken(tokenData);
+        const token = await methods.createToken(tokenData);
 
-      expect(token).toBeDefined();
-      expect(token.token).toBe(tokenData.token);
-      expect(token.userId.toString()).toBe(userId.toString());
-      expect(token.email).toBe(tokenData.email);
+        expect(token).toBeDefined();
+        expect(token.token).toBe(tokenData.token);
+        expect(token.userId.toString()).toBe(userId.toString());
+        expect(token.email).toBe(tokenData.email);
 
-      // Check expiry time
-      const expectedExpiry = new Date(token.createdAt.getTime() + tokenData.expiresIn * 1000);
-      expect(token.expiresAt.getTime()).toBe(expectedExpiry.getTime());
+        // Check expiry time
+        const expectedExpiry = new Date(token.createdAt.getTime() + tokenData.expiresIn * 1000);
+        expect(token.expiresAt.getTime()).toBe(expectedExpiry.getTime());
+      });
     });
 
     test('should create token with all required fields', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const tokenData = {
-        token: 'minimal-token',
-        userId: userId,
-        expiresIn: 1800,
-      };
+      await run(async () => {
+        const userId = await newUser();
+        const tokenData = {
+          token: 'minimal-token',
+          userId,
+          expiresIn: 1800,
+        };
 
-      const token = await methods.createToken(tokenData);
+        const token = await methods.createToken(tokenData);
 
-      expect(token).toBeDefined();
-      expect(token.token).toBe(tokenData.token);
-      expect(token.userId.toString()).toBe(userId.toString());
-      expect(token.email).toBeUndefined();
+        expect(token).toBeDefined();
+        expect(token.token).toBe(tokenData.token);
+        expect(token.userId.toString()).toBe(userId.toString());
+        expect(token.email).toBeUndefined();
+      });
     });
 
     test('should create token with identifier field', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const tokenData = {
-        token: 'identifier-token',
-        userId: userId,
-        identifier: 'oauth-identifier-123',
-        expiresIn: 7200,
-      };
+      await run(async () => {
+        const userId = await newUser();
+        const tokenData = {
+          token: 'identifier-token',
+          userId,
+          identifier: 'oauth-identifier-123',
+          expiresIn: 7200,
+        };
 
-      const token = await methods.createToken(tokenData);
+        const token = await methods.createToken(tokenData);
 
-      expect(token).toBeDefined();
-      expect(token.identifier).toBe(tokenData.identifier);
+        expect(token).toBeDefined();
+        expect(token.identifier).toBe(tokenData.identifier);
+      });
     });
   });
 
   describe('findToken', () => {
-    let user1Id: mongoose.Types.ObjectId;
-    let user2Id: mongoose.Types.ObjectId;
+    let user1Id: string;
+    let user2Id: string;
 
     beforeEach(async () => {
-      user1Id = new mongoose.Types.ObjectId();
-      user2Id = new mongoose.Types.ObjectId();
+      await run(async () => {
+        user1Id = await newUser();
+        user2Id = await newUser();
 
-      await Token.create([
-        {
-          token: 'token-1',
-          userId: user1Id,
-          email: 'user1@example.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'token-2',
-          userId: user2Id,
-          email: 'user2@example.com',
-          identifier: 'oauth-123',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'token-3',
-          userId: user1Id,
-          email: 'user1-alt@example.com', // Different email for realistic scenario
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-      ]);
+        await insertTokens([
+          {
+            token: 'token-1',
+            userId: user1Id,
+            email: 'user1@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'token-2',
+            userId: user2Id,
+            email: 'user2@example.com',
+            identifier: 'oauth-123',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'token-3',
+            userId: user1Id,
+            email: 'user1-alt@example.com', // Different email for realistic scenario
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
+      });
     });
 
     test('should find token by token value', async () => {
-      const found = await methods.findToken({ token: 'token-1' });
+      await run(async () => {
+        const found = await methods.findToken({ token: 'token-1' });
 
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('token-1');
-      expect(found?.userId.toString()).toBe(user1Id.toString());
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('token-1');
+        expect(found?.userId.toString()).toBe(user1Id.toString());
+      });
     });
 
     test('should find token by userId', async () => {
-      const found = await methods.findToken({ userId: user2Id.toString() });
+      await run(async () => {
+        const found = await methods.findToken({ userId: user2Id.toString() });
 
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('token-2');
-      expect(found?.email).toBe('user2@example.com');
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('token-2');
+        expect(found?.email).toBe('user2@example.com');
+      });
     });
 
     test('should find token by email', async () => {
-      const found = await methods.findToken({ email: 'user2@example.com' });
+      await run(async () => {
+        const found = await methods.findToken({ email: 'user2@example.com' });
 
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('token-2');
-      expect(found?.userId.toString()).toBe(user2Id.toString());
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('token-2');
+        expect(found?.userId.toString()).toBe(user2Id.toString());
+      });
     });
 
     test('should find tokens with explicitly absent optional fields', async () => {
-      const legacyUserId = new mongoose.Types.ObjectId();
-      await Token.create([
-        {
-          token: 'legacy-reset-token',
-          userId: legacyUserId,
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'legacy-identified-token',
-          userId: legacyUserId,
-          identifier: 'oauth-legacy',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-      ]);
+      await run(async () => {
+        const legacyUserId = await newUser();
+        await insertTokens([
+          {
+            token: 'legacy-reset-token',
+            userId: legacyUserId,
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'legacy-identified-token',
+            userId: legacyUserId,
+            identifier: 'oauth-legacy',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
 
-      const found = await methods.findToken({
-        userId: legacyUserId.toString(),
-        email: null,
-        identifier: null,
-        type: null,
+        const found = await methods.findToken({
+          userId: legacyUserId.toString(),
+          email: null,
+          identifier: null,
+          type: null,
+        });
+
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('legacy-reset-token');
       });
-
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('legacy-reset-token');
     });
 
     test('should find token by identifier', async () => {
-      const found = await methods.findToken({ identifier: 'oauth-123' });
+      await run(async () => {
+        const found = await methods.findToken({ identifier: 'oauth-123' });
 
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('token-2');
-      expect(found?.identifier).toBe('oauth-123');
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('token-2');
+        expect(found?.identifier).toBe('oauth-123');
+      });
     });
 
     test('should find token by multiple criteria (AND condition)', async () => {
-      const found = await methods.findToken({
-        userId: user1Id.toString(),
-        email: 'user1@example.com',
-      });
+      await run(async () => {
+        const found = await methods.findToken({
+          userId: user1Id.toString(),
+          email: 'user1@example.com',
+        });
 
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('token-1'); // Should find the only token matching both criteria
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('token-1'); // Should find the only token matching both criteria
+      });
     });
 
     test('should return null for non-existent token', async () => {
-      const found = await methods.findToken({ token: 'non-existent' });
+      await run(async () => {
+        const found = await methods.findToken({ token: 'non-existent' });
 
-      expect(found).toBeNull();
+        expect(found).toBeNull();
+      });
     });
 
     test('should return null when criteria do not match together', async () => {
-      const found = await methods.findToken({
-        userId: user1Id.toString(),
-        email: 'user2@example.com', // Mismatched email
-      });
+      await run(async () => {
+        const found = await methods.findToken({
+          userId: user1Id.toString(),
+          email: 'user2@example.com', // Mismatched email
+        });
 
-      expect(found).toBeNull();
+        expect(found).toBeNull();
+      });
     });
 
     test('should find most recent token with sort option', async () => {
-      const recentUserId = new mongoose.Types.ObjectId();
+      await run(async () => {
+        const recentUserId = await newUser();
 
-      // Create tokens with different timestamps
-      const oldDate = new Date(Date.now() - 7200000); // 2 hours ago
-      const midDate = new Date(Date.now() - 3600000); // 1 hour ago
-      const newDate = new Date(); // now
+        // Create tokens with different timestamps
+        const oldDate = new Date(Date.now() - 7200000); // 2 hours ago
+        const midDate = new Date(Date.now() - 3600000); // 1 hour ago
+        const newDate = new Date(); // now
 
-      await Token.create([
-        {
-          token: 'old-token',
-          userId: recentUserId,
-          email: 'recent@example.com',
-          createdAt: oldDate,
-          expiresAt: new Date(oldDate.getTime() + 86400000),
-        },
-        {
-          token: 'mid-token',
-          userId: recentUserId,
-          email: 'recent@example.com',
-          createdAt: midDate,
-          expiresAt: new Date(midDate.getTime() + 86400000),
-        },
-        {
-          token: 'new-token',
-          userId: recentUserId,
-          email: 'recent@example.com',
-          createdAt: newDate,
-          expiresAt: new Date(newDate.getTime() + 86400000),
-        },
-      ]);
+        await insertTokens([
+          {
+            token: 'old-token',
+            userId: recentUserId,
+            email: 'recent@example.com',
+            createdAt: oldDate,
+            expiresAt: new Date(oldDate.getTime() + 86400000),
+          },
+          {
+            token: 'mid-token',
+            userId: recentUserId,
+            email: 'recent@example.com',
+            createdAt: midDate,
+            expiresAt: new Date(midDate.getTime() + 86400000),
+          },
+          {
+            token: 'new-token',
+            userId: recentUserId,
+            email: 'recent@example.com',
+            createdAt: newDate,
+            expiresAt: new Date(newDate.getTime() + 86400000),
+          },
+        ]);
 
-      // Find most recent token for the user with sort option
-      const found = await methods.findToken(
-        { userId: recentUserId.toString() },
-        { sort: { createdAt: -1 } },
-      );
+        // Find most recent token for the user with sort option
+        const found = await methods.findToken(
+          { userId: recentUserId.toString() },
+          { sort: { createdAt: -1 } },
+        );
 
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('new-token');
-      expect(found?.createdAt.getTime()).toBe(newDate.getTime());
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('new-token');
+        expect(found?.createdAt.getTime()).toBe(newDate.getTime());
+      });
     });
 
     test('should find oldest token with ascending sort', async () => {
-      const sortUserId = new mongoose.Types.ObjectId();
+      await run(async () => {
+        const sortUserId = await newUser();
 
-      const oldDate = new Date(Date.now() - 7200000);
-      const midDate = new Date(Date.now() - 3600000);
-      const newDate = new Date();
+        const oldDate = new Date(Date.now() - 7200000);
+        const midDate = new Date(Date.now() - 3600000);
+        const newDate = new Date();
 
-      await Token.create([
-        {
-          token: 'sort-old',
-          userId: sortUserId,
-          email: 'sort@example.com',
-          createdAt: oldDate,
-          expiresAt: new Date(oldDate.getTime() + 86400000),
-        },
-        {
-          token: 'sort-mid',
-          userId: sortUserId,
-          email: 'sort@example.com',
-          createdAt: midDate,
-          expiresAt: new Date(midDate.getTime() + 86400000),
-        },
-        {
-          token: 'sort-new',
-          userId: sortUserId,
-          email: 'sort@example.com',
-          createdAt: newDate,
-          expiresAt: new Date(newDate.getTime() + 86400000),
-        },
-      ]);
+        await insertTokens([
+          {
+            token: 'sort-old',
+            userId: sortUserId,
+            email: 'sort@example.com',
+            createdAt: oldDate,
+            expiresAt: new Date(oldDate.getTime() + 86400000),
+          },
+          {
+            token: 'sort-mid',
+            userId: sortUserId,
+            email: 'sort@example.com',
+            createdAt: midDate,
+            expiresAt: new Date(midDate.getTime() + 86400000),
+          },
+          {
+            token: 'sort-new',
+            userId: sortUserId,
+            email: 'sort@example.com',
+            createdAt: newDate,
+            expiresAt: new Date(newDate.getTime() + 86400000),
+          },
+        ]);
 
-      // Find oldest token with ascending sort
-      const found = await methods.findToken(
-        { userId: sortUserId.toString() },
-        { sort: { createdAt: 1 } },
-      );
+        // Find oldest token with ascending sort
+        const found = await methods.findToken(
+          { userId: sortUserId.toString() },
+          { sort: { createdAt: 1 } },
+        );
 
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('sort-old');
-      expect(found?.createdAt.getTime()).toBe(oldDate.getTime());
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('sort-old');
+        expect(found?.createdAt.getTime()).toBe(oldDate.getTime());
+      });
     });
 
     test('should handle multiple sort criteria', async () => {
-      const multiSortUserId = new mongoose.Types.ObjectId();
-      const sameDate = new Date();
+      await run(async () => {
+        const multiSortUserId = await newUser();
+        const sameDate = new Date();
 
-      await Token.create([
-        {
-          token: 'token-a',
-          userId: multiSortUserId,
-          email: 'z@example.com',
-          createdAt: sameDate,
-          expiresAt: new Date(sameDate.getTime() + 86400000),
-        },
-        {
-          token: 'token-b',
-          userId: multiSortUserId,
-          email: 'a@example.com',
-          createdAt: sameDate,
-          expiresAt: new Date(sameDate.getTime() + 86400000),
-        },
-        {
-          token: 'token-c',
-          userId: multiSortUserId,
-          email: 'm@example.com',
-          createdAt: new Date(Date.now() - 1000), // slightly older
-          expiresAt: new Date(Date.now() + 86400000),
-        },
-      ]);
+        await insertTokens([
+          {
+            token: 'token-a',
+            userId: multiSortUserId,
+            email: 'z@example.com',
+            createdAt: sameDate,
+            expiresAt: new Date(sameDate.getTime() + 86400000),
+          },
+          {
+            token: 'token-b',
+            userId: multiSortUserId,
+            email: 'a@example.com',
+            createdAt: sameDate,
+            expiresAt: new Date(sameDate.getTime() + 86400000),
+          },
+          {
+            token: 'token-c',
+            userId: multiSortUserId,
+            email: 'm@example.com',
+            createdAt: new Date(Date.now() - 1000), // slightly older
+            expiresAt: new Date(Date.now() + 86400000),
+          },
+        ]);
 
-      // Sort by createdAt descending, then by email ascending
-      const found = await methods.findToken(
-        { userId: multiSortUserId.toString() },
-        { sort: { createdAt: -1, email: 1 } },
-      );
+        // Sort by createdAt descending, then by email ascending
+        const found = await methods.findToken(
+          { userId: multiSortUserId.toString() },
+          { sort: { createdAt: -1, email: 1 } },
+        );
 
-      expect(found).toBeDefined();
-      // Should get token-b (same recent date but 'a@example.com' comes first alphabetically)
-      expect(found?.token).toBe('token-b');
-      expect(found?.email).toBe('a@example.com');
+        expect(found).toBeDefined();
+        // Should get token-b (same recent date but 'a@example.com' comes first alphabetically)
+        expect(found?.token).toBe('token-b');
+        expect(found?.email).toBe('a@example.com');
+      });
     });
 
     test('should find token with projection option', async () => {
-      const projectionUserId = new mongoose.Types.ObjectId();
+      await run(async () => {
+        const projectionUserId = await newUser();
 
-      await Token.create({
-        token: 'projection-token',
-        userId: projectionUserId,
-        email: 'projection@example.com',
-        identifier: 'oauth-projection',
-        createdAt: new Date(),
-        expiresAt: new Date(Date.now() + 86400000),
+        await insertTokens([
+          {
+            token: 'projection-token',
+            userId: projectionUserId,
+            email: 'projection@example.com',
+            identifier: 'oauth-projection',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 86400000),
+          },
+        ]);
+
+        // Find token with projection to only include specific fields
+        const found = await methods.findToken(
+          { userId: projectionUserId.toString() },
+          { projection: { token: 1, email: 1 } },
+        );
+
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('projection-token');
+        expect(found?.email).toBe('projection@example.com');
+        // Note: _id is usually included by default unless explicitly excluded
       });
-
-      // Find token with projection to only include specific fields
-      const found = await methods.findToken(
-        { userId: projectionUserId.toString() },
-        { projection: { token: 1, email: 1 } },
-      );
-
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('projection-token');
-      expect(found?.email).toBe('projection@example.com');
-      // Note: _id is usually included by default unless explicitly excluded
     });
 
     test('should respect combined query options', async () => {
-      const combinedUserId = new mongoose.Types.ObjectId();
+      await run(async () => {
+        const combinedUserId = await newUser();
 
-      // Create multiple tokens with different attributes
-      await Token.create([
-        {
-          token: 'combined-1',
-          userId: combinedUserId,
-          email: 'combined1@example.com',
-          createdAt: new Date(Date.now() - 7200000),
-          expiresAt: new Date(Date.now() + 86400000),
-        },
-        {
-          token: 'combined-2',
-          userId: combinedUserId,
-          email: 'combined2@example.com',
-          createdAt: new Date(Date.now() - 3600000),
-          expiresAt: new Date(Date.now() + 86400000),
-        },
-        {
-          token: 'combined-3',
-          userId: combinedUserId,
-          email: 'combined3@example.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 86400000),
-        },
-      ]);
+        // Create multiple tokens with different attributes
+        await insertTokens([
+          {
+            token: 'combined-1',
+            userId: combinedUserId,
+            email: 'combined1@example.com',
+            createdAt: new Date(Date.now() - 7200000),
+            expiresAt: new Date(Date.now() + 86400000),
+          },
+          {
+            token: 'combined-2',
+            userId: combinedUserId,
+            email: 'combined2@example.com',
+            createdAt: new Date(Date.now() - 3600000),
+            expiresAt: new Date(Date.now() + 86400000),
+          },
+          {
+            token: 'combined-3',
+            userId: combinedUserId,
+            email: 'combined3@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 86400000),
+          },
+        ]);
 
-      // Use multiple query options together
-      const found = await methods.findToken(
-        { userId: combinedUserId.toString() },
-        {
-          sort: { createdAt: -1 },
-          projection: { token: 1, createdAt: 1 },
-        },
-      );
+        // Use multiple query options together
+        const found = await methods.findToken(
+          { userId: combinedUserId.toString() },
+          {
+            sort: { createdAt: -1 },
+            projection: { token: 1, createdAt: 1 },
+          },
+        );
 
-      expect(found).toBeDefined();
-      expect(found?.token).toBe('combined-3'); // Most recent
-      expect(found?.createdAt).toBeDefined();
+        expect(found).toBeDefined();
+        expect(found?.token).toBe('combined-3'); // Most recent
+        expect(found?.createdAt).toBeDefined();
+      });
     });
   });
 
   describe('updateToken', () => {
-    let updateUserId: mongoose.Types.ObjectId;
+    let updateUserId: string;
 
     beforeEach(async () => {
-      updateUserId = new mongoose.Types.ObjectId();
-      await Token.create({
-        token: 'update-token',
-        userId: updateUserId,
-        email: 'update@example.com',
-        createdAt: new Date(),
-        expiresAt: new Date(Date.now() + 3600000),
+      await run(async () => {
+        updateUserId = await newUser();
+        await insertTokens([
+          {
+            token: 'update-token',
+            userId: updateUserId,
+            email: 'update@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
       });
     });
 
     test('should update token by token value', async () => {
-      const updated = await methods.updateToken(
-        { token: 'update-token' },
-        { email: 'newemail@example.com' },
-      );
+      await run(async () => {
+        const updated = await methods.updateToken(
+          { token: 'update-token' },
+          { email: 'newemail@example.com' },
+        );
 
-      expect(updated).toBeDefined();
-      expect(updated?.email).toBe('newemail@example.com');
-      expect(updated?.userId.toString()).toBe(updateUserId.toString()); // Unchanged
+        expect(updated).toBeDefined();
+        expect(updated?.email).toBe('newemail@example.com');
+        expect(updated?.userId.toString()).toBe(updateUserId.toString()); // Unchanged
+      });
     });
 
     test('should update token by userId', async () => {
-      const updated = await methods.updateToken(
-        { userId: updateUserId.toString() },
-        { email: 'newemail@example.com' },
-      );
+      await run(async () => {
+        const updated = await methods.updateToken(
+          { userId: updateUserId.toString() },
+          { email: 'newemail@example.com' },
+        );
 
-      expect(updated).toBeDefined();
-      expect(updated?.email).toBe('newemail@example.com');
-      expect(updated?.token).toBe('update-token'); // Unchanged
+        expect(updated).toBeDefined();
+        expect(updated?.email).toBe('newemail@example.com');
+        expect(updated?.token).toBe('update-token'); // Unchanged
+      });
     });
 
     test('should return null for non-existent token', async () => {
-      const updated = await methods.updateToken(
-        { token: 'non-existent' },
-        { email: 'newemail@example.com' },
-      );
+      await run(async () => {
+        const updated = await methods.updateToken(
+          { token: 'non-existent' },
+          { email: 'newemail@example.com' },
+        );
 
-      expect(updated).toBeNull();
+        expect(updated).toBeNull();
+      });
     });
 
     test('should update expiresAt when expiresIn is provided', async () => {
-      const beforeUpdate = Date.now();
-      const newExpiresIn = 7200;
+      await run(async () => {
+        const beforeUpdate = Date.now();
+        const newExpiresIn = 7200;
 
-      const updated = await methods.updateToken(
-        { token: 'update-token' },
-        { expiresIn: newExpiresIn },
-      );
+        const updated = await methods.updateToken(
+          { token: 'update-token' },
+          { expiresIn: newExpiresIn },
+        );
 
-      const afterUpdate = Date.now();
+        const afterUpdate = Date.now();
 
-      expect(updated).toBeDefined();
-      expect(updated?.expiresAt).toBeDefined();
+        expect(updated).toBeDefined();
+        expect(updated?.expiresAt).toBeDefined();
 
-      const expectedMinExpiry = beforeUpdate + newExpiresIn * 1000;
-      const expectedMaxExpiry = afterUpdate + newExpiresIn * 1000;
+        const expectedMinExpiry = beforeUpdate + newExpiresIn * 1000;
+        const expectedMaxExpiry = afterUpdate + newExpiresIn * 1000;
 
-      expect(updated!.expiresAt.getTime()).toBeGreaterThanOrEqual(expectedMinExpiry);
-      expect(updated!.expiresAt.getTime()).toBeLessThanOrEqual(expectedMaxExpiry);
+        expect(updated!.expiresAt.getTime()).toBeGreaterThanOrEqual(expectedMinExpiry);
+        expect(updated!.expiresAt.getTime()).toBeLessThanOrEqual(expectedMaxExpiry);
+      });
     });
 
     test('should not modify expiresAt when expiresIn is not provided', async () => {
-      const original = await Token.findOne({ token: 'update-token' });
-      const originalExpiresAt = original!.expiresAt.getTime();
+      await run(async () => {
+        const [original] = await listTokens().where(eq(tokens.token, 'update-token'));
+        const originalExpiresAt = original!.expiresAt.getTime();
 
-      const updated = await methods.updateToken(
-        { token: 'update-token' },
-        { email: 'changed@example.com' },
-      );
+        const updated = await methods.updateToken(
+          { token: 'update-token' },
+          { email: 'changed@example.com' },
+        );
 
-      expect(updated).toBeDefined();
-      expect(updated?.email).toBe('changed@example.com');
-      expect(updated!.expiresAt.getTime()).toBe(originalExpiresAt);
+        expect(updated).toBeDefined();
+        expect(updated?.email).toBe('changed@example.com');
+        expect(updated!.expiresAt.getTime()).toBe(originalExpiresAt);
+      });
     });
   });
 
   describe('deleteTokens', () => {
-    let user1Id: mongoose.Types.ObjectId;
-    let user2Id: mongoose.Types.ObjectId;
-    let user3Id: mongoose.Types.ObjectId;
-    let oauthUserId: mongoose.Types.ObjectId;
+    let user1Id: string;
+    let user2Id: string;
+    let user3Id: string;
+    let oauthUserId: string;
 
     beforeEach(async () => {
-      user1Id = new mongoose.Types.ObjectId();
-      user2Id = new mongoose.Types.ObjectId();
-      user3Id = new mongoose.Types.ObjectId();
-      oauthUserId = new mongoose.Types.ObjectId();
+      await run(async () => {
+        user1Id = await newUser();
+        user2Id = await newUser();
+        user3Id = await newUser();
+        oauthUserId = await newUser();
 
-      await Token.create([
-        {
-          token: 'verify-token-1',
-          userId: user1Id,
-          email: 'user1@example.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'verify-token-2',
-          userId: user2Id,
-          email: 'user2@example.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'verify-token-3',
-          userId: user3Id,
-          email: 'user3@example.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'oauth-token',
-          userId: oauthUserId,
-          identifier: 'oauth-identifier-456',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-      ]);
+        await insertTokens([
+          {
+            token: 'verify-token-1',
+            userId: user1Id,
+            email: 'user1@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'verify-token-2',
+            userId: user2Id,
+            email: 'user2@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'verify-token-3',
+            userId: user3Id,
+            email: 'user3@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'oauth-token',
+            userId: oauthUserId,
+            identifier: 'oauth-identifier-456',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
+      });
     });
 
     test('should delete only tokens matching specific token value', async () => {
-      const result = await methods.deleteTokens({ token: 'verify-token-1' });
+      await run(async () => {
+        const result = await methods.deleteTokens({ token: 'verify-token-1' });
 
-      expect(result.deletedCount).toBe(1);
+        expect(result.deletedCount).toBe(1);
 
-      // Verify other tokens still exist
-      const remainingTokens = await Token.find({});
-      expect(remainingTokens).toHaveLength(3);
-      expect(remainingTokens.find((t) => t.token === 'verify-token-2')).toBeDefined();
-      expect(remainingTokens.find((t) => t.token === 'verify-token-3')).toBeDefined();
-      expect(remainingTokens.find((t) => t.token === 'oauth-token')).toBeDefined();
+        // Verify other tokens still exist
+        const remainingTokens = await listTokens();
+        expect(remainingTokens).toHaveLength(3);
+        expect(remainingTokens.find((tk) => tk.token === 'verify-token-2')).toBeDefined();
+        expect(remainingTokens.find((tk) => tk.token === 'verify-token-3')).toBeDefined();
+        expect(remainingTokens.find((tk) => tk.token === 'oauth-token')).toBeDefined();
+      });
     });
 
     test('should delete only tokens matching specific userId', async () => {
-      // Create another token for user-1
-      await Token.create({
-        token: 'another-user-1-token',
-        userId: user1Id,
-        email: 'user1@example.com',
-        createdAt: new Date(),
-        expiresAt: new Date(Date.now() + 3600000),
+      await run(async () => {
+        // Create another token for user-1
+        await insertTokens([
+          {
+            token: 'another-user-1-token',
+            userId: user1Id,
+            email: 'user1@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
+
+        const result = await methods.deleteTokens({ userId: user1Id.toString() });
+
+        expect(result.deletedCount).toBe(2); // Both tokens for user-1
+
+        const remainingTokens = await listTokens();
+        expect(remainingTokens).toHaveLength(3);
+        expect(remainingTokens.every((tk) => tk.userId.toString() !== user1Id.toString())).toBe(
+          true,
+        );
       });
-
-      const result = await methods.deleteTokens({ userId: user1Id.toString() });
-
-      expect(result.deletedCount).toBe(2); // Both tokens for user-1
-
-      const remainingTokens = await Token.find({});
-      expect(remainingTokens).toHaveLength(3);
-      expect(remainingTokens.every((t) => t.userId.toString() !== user1Id.toString())).toBe(true);
     });
 
     test('should delete only tokens matching specific email', async () => {
-      const result = await methods.deleteTokens({ email: 'user2@example.com' });
+      await run(async () => {
+        const result = await methods.deleteTokens({ email: 'user2@example.com' });
 
-      expect(result.deletedCount).toBe(1);
+        expect(result.deletedCount).toBe(1);
 
-      const remainingTokens = await Token.find({});
-      expect(remainingTokens).toHaveLength(3);
-      expect(remainingTokens.find((t) => t.email === 'user2@example.com')).toBeUndefined();
+        const remainingTokens = await listTokens();
+        expect(remainingTokens).toHaveLength(3);
+        expect(remainingTokens.find((tk) => tk.email === 'user2@example.com')).toBeUndefined();
+      });
     });
 
     test('should delete only tokens matching specific identifier', async () => {
-      const result = await methods.deleteTokens({ identifier: 'oauth-identifier-456' });
+      await run(async () => {
+        const result = await methods.deleteTokens({ identifier: 'oauth-identifier-456' });
 
-      expect(result.deletedCount).toBe(1);
+        expect(result.deletedCount).toBe(1);
 
-      const remainingTokens = await Token.find({});
-      expect(remainingTokens).toHaveLength(3);
-      expect(remainingTokens.find((t) => t.identifier === 'oauth-identifier-456')).toBeUndefined();
+        const remainingTokens = await listTokens();
+        expect(remainingTokens).toHaveLength(3);
+        expect(
+          remainingTokens.find((tk) => tk.identifier === 'oauth-identifier-456'),
+        ).toBeUndefined();
+      });
     });
 
     test('should delete tokens matching an identifier pattern', async () => {
-      await Token.create([
-        {
-          token: 'action-access-token',
-          userId: oauthUserId,
-          type: 'oauth',
-          identifier: `${oauthUserId.toString()}:action-1`,
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'other-action-token',
-          userId: oauthUserId,
-          type: 'oauth',
-          identifier: `${oauthUserId.toString()}:action-2`,
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-      ]);
+      await run(async () => {
+        await insertTokens([
+          {
+            token: 'action-access-token',
+            userId: oauthUserId,
+            type: 'oauth',
+            identifier: `${oauthUserId.toString()}:action-1`,
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'other-action-token',
+            userId: oauthUserId,
+            type: 'oauth',
+            identifier: `${oauthUserId.toString()}:action-2`,
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
 
-      const result = await methods.deleteTokens({
-        type: 'oauth',
-        identifier: /^[^:]+:action-1$/,
+        const result = await methods.deleteTokens({
+          type: 'oauth',
+          identifier: /^[^:]+:action-1$/,
+        });
+
+        expect(result.deletedCount).toBe(1);
+
+        const remaining = await listTokens().where(
+          and(eq(tokens.userId, oauthUserId), eq(tokens.type, 'oauth')),
+        );
+        expect(remaining).toHaveLength(1);
+        expect(remaining[0].identifier).toBe(`${oauthUserId.toString()}:action-2`);
       });
-
-      expect(result.deletedCount).toBe(1);
-
-      const remaining = await Token.find({ userId: oauthUserId, type: 'oauth' });
-      expect(remaining).toHaveLength(1);
-      expect(remaining[0].identifier).toBe(`${oauthUserId.toString()}:action-2`);
     });
 
     test('should not delete tokens when undefined fields are passed', async () => {
-      // This is the critical test case for the bug fix
-      const result = await methods.deleteTokens({
-        token: 'verify-token-1',
-        identifier: undefined,
-        userId: undefined,
-        email: undefined,
+      await run(async () => {
+        // This is the critical test case for the bug fix
+        const result = await methods.deleteTokens({
+          token: 'verify-token-1',
+          identifier: undefined,
+          userId: undefined,
+          email: undefined,
+        });
+
+        expect(result.deletedCount).toBe(1); // Only the token with 'verify-token-1'
+
+        const remainingTokens = await listTokens();
+        expect(remainingTokens).toHaveLength(3);
       });
-
-      expect(result.deletedCount).toBe(1); // Only the token with 'verify-token-1'
-
-      const remainingTokens = await Token.find({});
-      expect(remainingTokens).toHaveLength(3);
     });
 
     test('should delete only tokens with explicitly absent optional fields', async () => {
-      const legacyUserId = new mongoose.Types.ObjectId();
-      await Token.create([
-        {
-          token: 'legacy-reset-token',
-          userId: legacyUserId,
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'legacy-identified-token',
-          userId: legacyUserId,
-          identifier: 'oauth-legacy',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'typed-reset-token',
-          userId: legacyUserId,
-          type: 'password_reset',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-      ]);
+      await run(async () => {
+        const legacyUserId = await newUser();
+        await insertTokens([
+          {
+            token: 'legacy-reset-token',
+            userId: legacyUserId,
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'legacy-identified-token',
+            userId: legacyUserId,
+            identifier: 'oauth-legacy',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'typed-reset-token',
+            userId: legacyUserId,
+            type: 'password_reset',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
 
-      const result = await methods.deleteTokens({
-        userId: legacyUserId.toString(),
-        email: null,
-        identifier: null,
-        type: null,
+        const result = await methods.deleteTokens({
+          userId: legacyUserId.toString(),
+          email: null,
+          identifier: null,
+          type: null,
+        });
+
+        expect(result.deletedCount).toBe(1);
+
+        const remainingTokens = await listTokens().where(eq(tokens.userId, legacyUserId));
+        expect(remainingTokens).toHaveLength(2);
+        expect(remainingTokens.find((tk) => tk.token === 'legacy-reset-token')).toBeUndefined();
+        expect(remainingTokens.find((tk) => tk.token === 'legacy-identified-token')).toBeDefined();
+        expect(remainingTokens.find((tk) => tk.token === 'typed-reset-token')).toBeDefined();
       });
-
-      expect(result.deletedCount).toBe(1);
-
-      const remainingTokens = await Token.find({ userId: legacyUserId });
-      expect(remainingTokens).toHaveLength(2);
-      expect(remainingTokens.find((t) => t.token === 'legacy-reset-token')).toBeUndefined();
-      expect(remainingTokens.find((t) => t.token === 'legacy-identified-token')).toBeDefined();
-      expect(remainingTokens.find((t) => t.token === 'typed-reset-token')).toBeDefined();
     });
 
     test('should only delete tokens matching ALL provided fields (AND semantics)', async () => {
-      await Token.create({
-        token: 'extra-user2-token',
-        userId: user2Id,
-        email: 'different@example.com',
-        createdAt: new Date(),
-        expiresAt: new Date(Date.now() + 3600000),
+      await run(async () => {
+        await insertTokens([
+          {
+            token: 'extra-user2-token',
+            userId: user2Id,
+            email: 'different@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
+
+        const result = await methods.deleteTokens({
+          token: 'verify-token-2',
+          userId: user2Id.toString(),
+        });
+
+        expect(result.deletedCount).toBe(1);
+
+        const remainingTokens = await listTokens();
+        expect(remainingTokens).toHaveLength(4);
+        expect(remainingTokens.find((tk) => tk.token === 'verify-token-1')).toBeDefined();
+        expect(remainingTokens.find((tk) => tk.token === 'extra-user2-token')).toBeDefined();
       });
-
-      const result = await methods.deleteTokens({
-        token: 'verify-token-2',
-        userId: user2Id.toString(),
-      });
-
-      expect(result.deletedCount).toBe(1);
-
-      const remainingTokens = await Token.find({});
-      expect(remainingTokens).toHaveLength(4);
-      expect(remainingTokens.find((t) => t.token === 'verify-token-1')).toBeDefined();
-      expect(remainingTokens.find((t) => t.token === 'extra-user2-token')).toBeDefined();
     });
 
     test('should delete tokens by type and userId together', async () => {
-      await Token.create([
-        {
-          token: 'mcp-oauth-token',
-          userId: oauthUserId,
+      await run(async () => {
+        await insertTokens([
+          {
+            token: 'mcp-oauth-token',
+            userId: oauthUserId,
+            type: 'mcp_oauth',
+            identifier: 'mcp:test-server',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'mcp-refresh-token',
+            userId: oauthUserId,
+            type: 'mcp_oauth_refresh',
+            identifier: 'mcp:test-server:refresh',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
+
+        const result = await methods.deleteTokens({
+          userId: oauthUserId.toString(),
           type: 'mcp_oauth',
           identifier: 'mcp:test-server',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'mcp-refresh-token',
-          userId: oauthUserId,
-          type: 'mcp_oauth_refresh',
-          identifier: 'mcp:test-server:refresh',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-      ]);
+        });
 
-      const result = await methods.deleteTokens({
-        userId: oauthUserId.toString(),
-        type: 'mcp_oauth',
-        identifier: 'mcp:test-server',
+        expect(result.deletedCount).toBe(1);
+
+        const remaining = await listTokens().where(eq(tokens.userId, oauthUserId));
+        expect(remaining).toHaveLength(2);
+        expect(remaining.find((tk) => tk.type === 'mcp_oauth')).toBeUndefined();
+        expect(remaining.find((tk) => tk.type === 'mcp_oauth_refresh')).toBeDefined();
       });
-
-      expect(result.deletedCount).toBe(1);
-
-      const remaining = await Token.find({ userId: oauthUserId });
-      expect(remaining).toHaveLength(2);
-      expect(remaining.find((t) => t.type === 'mcp_oauth')).toBeUndefined();
-      expect(remaining.find((t) => t.type === 'mcp_oauth_refresh')).toBeDefined();
     });
 
     test('should not delete cross-user tokens with matching identifier', async () => {
-      const userAId = new mongoose.Types.ObjectId();
-      const userBId = new mongoose.Types.ObjectId();
+      await run(async () => {
+        const userAId = await newUser();
+        const userBId = await newUser();
 
-      await Token.create([
-        {
-          token: 'user-a-mcp',
-          userId: userAId,
+        await insertTokens([
+          {
+            token: 'user-a-mcp',
+            userId: userAId,
+            type: 'mcp_oauth',
+            identifier: 'mcp:shared-server',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+          {
+            token: 'user-b-mcp',
+            userId: userBId,
+            type: 'mcp_oauth',
+            identifier: 'mcp:shared-server',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
+
+        await methods.deleteTokens({
+          userId: userAId.toString(),
           type: 'mcp_oauth',
           identifier: 'mcp:shared-server',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-        {
-          token: 'user-b-mcp',
-          userId: userBId,
-          type: 'mcp_oauth',
-          identifier: 'mcp:shared-server',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
-        },
-      ]);
+        });
 
-      await methods.deleteTokens({
-        userId: userAId.toString(),
-        type: 'mcp_oauth',
-        identifier: 'mcp:shared-server',
+        const userBTokens = await listTokens().where(eq(tokens.userId, userBId));
+        expect(userBTokens).toHaveLength(1);
+        expect(userBTokens[0].token).toBe('user-b-mcp');
       });
-
-      const userBTokens = await Token.find({ userId: userBId });
-      expect(userBTokens).toHaveLength(1);
-      expect(userBTokens[0].token).toBe('user-b-mcp');
     });
 
     test('should throw error when no query parameters provided', async () => {
-      await expect(methods.deleteTokens({})).rejects.toThrow(
-        'At least one query parameter must be provided',
-      );
+      await run(async () => {
+        await expect(methods.deleteTokens({})).rejects.toThrow(
+          'At least one query parameter must be provided',
+        );
 
-      // Verify no tokens were deleted
-      const tokens = await Token.find({});
-      expect(tokens).toHaveLength(4);
+        // Verify no tokens were deleted
+        const remaining = await listTokens();
+        expect(remaining).toHaveLength(4);
+      });
     });
 
     test('should handle deletion when no tokens match', async () => {
-      const result = await methods.deleteTokens({ token: 'non-existent-token' });
+      await run(async () => {
+        const result = await methods.deleteTokens({ token: 'non-existent-token' });
 
-      expect(result.deletedCount).toBe(0);
+        expect(result.deletedCount).toBe(0);
 
-      // Verify all tokens still exist
-      const tokens = await Token.find({});
-      expect(tokens).toHaveLength(4);
+        // Verify all tokens still exist
+        const remaining = await listTokens();
+        expect(remaining).toHaveLength(4);
+      });
     });
 
     test('should handle email verification scenario correctly', async () => {
-      // This simulates the exact scenario from the bug report
-      // Multiple users register and get verification tokens
-      const newUser1Id = new mongoose.Types.ObjectId();
-      const newUser2Id = new mongoose.Types.ObjectId();
-      const newUser3Id = new mongoose.Types.ObjectId();
+      await run(async () => {
+        // This simulates the exact scenario from the bug report
+        // Multiple users register and get verification tokens
+        const newUser1Id = await newUser();
+        const newUser2Id = await newUser();
+        const newUser3Id = await newUser();
 
-      await Token.create([
-        {
-          token: 'email-verify-token-1',
-          userId: newUser1Id,
-          email: 'newuser1@example.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 86400000), // 24 hours
-        },
-        {
-          token: 'email-verify-token-2',
-          userId: newUser2Id,
-          email: 'newuser2@example.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 86400000),
-        },
-        {
-          token: 'email-verify-token-3',
-          userId: newUser3Id,
-          email: 'newuser3@example.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 86400000),
-        },
-      ]);
+        await insertTokens([
+          {
+            token: 'email-verify-token-1',
+            userId: newUser1Id,
+            email: 'newuser1@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 86400000), // 24 hours
+          },
+          {
+            token: 'email-verify-token-2',
+            userId: newUser2Id,
+            email: 'newuser2@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 86400000),
+          },
+          {
+            token: 'email-verify-token-3',
+            userId: newUser3Id,
+            email: 'newuser3@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 86400000),
+          },
+        ]);
 
-      // User 2 verifies their email - only their token should be deleted
-      const result = await methods.deleteTokens({ token: 'email-verify-token-2' });
+        // User 2 verifies their email - only their token should be deleted
+        const result = await methods.deleteTokens({ token: 'email-verify-token-2' });
 
-      expect(result.deletedCount).toBe(1);
+        expect(result.deletedCount).toBe(1);
 
-      // Verify other users' tokens still exist
-      const remainingTokens = await Token.find({ token: { $regex: /^email-verify-token-/ } });
-      expect(remainingTokens).toHaveLength(2);
-      expect(remainingTokens.find((t) => t.token === 'email-verify-token-1')).toBeDefined();
-      expect(remainingTokens.find((t) => t.token === 'email-verify-token-3')).toBeDefined();
-      expect(remainingTokens.find((t) => t.token === 'email-verify-token-2')).toBeUndefined();
+        // Verify other users' tokens still exist
+        const remainingTokens = (await listTokens()).filter((tk) =>
+          /^email-verify-token-/.test(tk.token),
+        );
+        expect(remainingTokens).toHaveLength(2);
+        expect(remainingTokens.find((tk) => tk.token === 'email-verify-token-1')).toBeDefined();
+        expect(remainingTokens.find((tk) => tk.token === 'email-verify-token-3')).toBeDefined();
+        expect(remainingTokens.find((tk) => tk.token === 'email-verify-token-2')).toBeUndefined();
+      });
     });
   });
 
   describe('Email Normalization', () => {
-    let normUserId: mongoose.Types.ObjectId;
+    let normUserId: string;
 
     beforeEach(async () => {
-      normUserId = new mongoose.Types.ObjectId();
+      await run(async () => {
+        normUserId = await newUser();
 
-      // Create token with lowercase email (as stored in DB)
-      await Token.create({
-        token: 'norm-token-1',
-        userId: normUserId,
-        email: 'john.doe@example.com',
-        createdAt: new Date(),
-        expiresAt: new Date(Date.now() + 3600000),
+        // Create token with lowercase email (as stored in DB)
+        await insertTokens([
+          {
+            token: 'norm-token-1',
+            userId: normUserId,
+            email: 'john.doe@example.com',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 3600000),
+          },
+        ]);
       });
     });
 
     describe('findToken email normalization', () => {
       test('should find token by email with different case (case-insensitive)', async () => {
-        const foundUpper = await methods.findToken({ email: 'JOHN.DOE@EXAMPLE.COM' });
-        const foundMixed = await methods.findToken({ email: 'John.Doe@Example.COM' });
-        const foundLower = await methods.findToken({ email: 'john.doe@example.com' });
+        await run(async () => {
+          const foundUpper = await methods.findToken({ email: 'JOHN.DOE@EXAMPLE.COM' });
+          const foundMixed = await methods.findToken({ email: 'John.Doe@Example.COM' });
+          const foundLower = await methods.findToken({ email: 'john.doe@example.com' });
 
-        expect(foundUpper).toBeDefined();
-        expect(foundUpper?.token).toBe('norm-token-1');
+          expect(foundUpper).toBeDefined();
+          expect(foundUpper?.token).toBe('norm-token-1');
 
-        expect(foundMixed).toBeDefined();
-        expect(foundMixed?.token).toBe('norm-token-1');
+          expect(foundMixed).toBeDefined();
+          expect(foundMixed?.token).toBe('norm-token-1');
 
-        expect(foundLower).toBeDefined();
-        expect(foundLower?.token).toBe('norm-token-1');
+          expect(foundLower).toBeDefined();
+          expect(foundLower?.token).toBe('norm-token-1');
+        });
       });
 
       test('should find token by email with leading/trailing whitespace', async () => {
-        const foundWithSpaces = await methods.findToken({ email: '  john.doe@example.com  ' });
-        const foundWithTabs = await methods.findToken({ email: '\tjohn.doe@example.com\t' });
+        await run(async () => {
+          const foundWithSpaces = await methods.findToken({ email: '  john.doe@example.com  ' });
+          const foundWithTabs = await methods.findToken({ email: '\tjohn.doe@example.com\t' });
 
-        expect(foundWithSpaces).toBeDefined();
-        expect(foundWithSpaces?.token).toBe('norm-token-1');
+          expect(foundWithSpaces).toBeDefined();
+          expect(foundWithSpaces?.token).toBe('norm-token-1');
 
-        expect(foundWithTabs).toBeDefined();
-        expect(foundWithTabs?.token).toBe('norm-token-1');
+          expect(foundWithTabs).toBeDefined();
+          expect(foundWithTabs?.token).toBe('norm-token-1');
+        });
       });
 
       test('should find token by email with both case difference and whitespace', async () => {
-        const found = await methods.findToken({ email: '  JOHN.DOE@EXAMPLE.COM  ' });
+        await run(async () => {
+          const found = await methods.findToken({ email: '  JOHN.DOE@EXAMPLE.COM  ' });
 
-        expect(found).toBeDefined();
-        expect(found?.token).toBe('norm-token-1');
+          expect(found).toBeDefined();
+          expect(found?.token).toBe('norm-token-1');
+        });
       });
 
       test('should find token with combined email and other criteria', async () => {
-        const found = await methods.findToken({
-          userId: normUserId.toString(),
-          email: 'John.Doe@Example.COM',
-        });
+        await run(async () => {
+          const found = await methods.findToken({
+            userId: normUserId.toString(),
+            email: 'John.Doe@Example.COM',
+          });
 
-        expect(found).toBeDefined();
-        expect(found?.token).toBe('norm-token-1');
+          expect(found).toBeDefined();
+          expect(found?.token).toBe('norm-token-1');
+        });
       });
     });
 
     describe('deleteTokens email normalization', () => {
       test('should delete token by email with different case', async () => {
-        const result = await methods.deleteTokens({ email: 'JOHN.DOE@EXAMPLE.COM' });
+        await run(async () => {
+          const result = await methods.deleteTokens({ email: 'JOHN.DOE@EXAMPLE.COM' });
 
-        expect(result.deletedCount).toBe(1);
+          expect(result.deletedCount).toBe(1);
 
-        const remaining = await Token.find({});
-        expect(remaining).toHaveLength(0);
+          const remaining = await listTokens();
+          expect(remaining).toHaveLength(0);
+        });
       });
 
       test('should delete token by email with whitespace', async () => {
-        const result = await methods.deleteTokens({ email: '  john.doe@example.com  ' });
+        await run(async () => {
+          const result = await methods.deleteTokens({ email: '  john.doe@example.com  ' });
 
-        expect(result.deletedCount).toBe(1);
+          expect(result.deletedCount).toBe(1);
 
-        const remaining = await Token.find({});
-        expect(remaining).toHaveLength(0);
+          const remaining = await listTokens();
+          expect(remaining).toHaveLength(0);
+        });
       });
 
       test('should delete token by email with case and whitespace combined', async () => {
-        const result = await methods.deleteTokens({ email: '  John.Doe@EXAMPLE.COM  ' });
+        await run(async () => {
+          const result = await methods.deleteTokens({ email: '  John.Doe@EXAMPLE.COM  ' });
 
-        expect(result.deletedCount).toBe(1);
+          expect(result.deletedCount).toBe(1);
 
-        const remaining = await Token.find({});
-        expect(remaining).toHaveLength(0);
+          const remaining = await listTokens();
+          expect(remaining).toHaveLength(0);
+        });
       });
 
       test('should only delete matching token when using normalized email', async () => {
-        // Create additional token with different email
-        await Token.create({
-          token: 'norm-token-2',
-          userId: new mongoose.Types.ObjectId(),
-          email: 'jane.doe@example.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 3600000),
+        await run(async () => {
+          // Create additional token with different email
+          const otherUserId = await newUser();
+          await insertTokens([
+            {
+              token: 'norm-token-2',
+              userId: otherUserId,
+              email: 'jane.doe@example.com',
+              createdAt: new Date(),
+              expiresAt: new Date(Date.now() + 3600000),
+            },
+          ]);
+
+          const result = await methods.deleteTokens({ email: 'JOHN.DOE@EXAMPLE.COM' });
+
+          expect(result.deletedCount).toBe(1);
+
+          const remaining = await listTokens();
+          expect(remaining).toHaveLength(1);
+          expect(remaining[0].email).toBe('jane.doe@example.com');
         });
-
-        const result = await methods.deleteTokens({ email: 'JOHN.DOE@EXAMPLE.COM' });
-
-        expect(result.deletedCount).toBe(1);
-
-        const remaining = await Token.find({});
-        expect(remaining).toHaveLength(1);
-        expect(remaining[0].email).toBe('jane.doe@example.com');
       });
     });
 
     describe('Email verification flow with normalization', () => {
       test('should handle OpenID provider email case mismatch scenario', async () => {
-        /**
-         * Simulate the exact bug scenario:
-         * 1. User registers with email stored as lowercase
-         * 2. OpenID provider returns email with different casing
-         * 3. System should still find and delete the correct token
-         */
-        const userId = new mongoose.Types.ObjectId();
+        await run(async () => {
+          /**
+           * Simulate the exact bug scenario:
+           * 1. User registers with email stored as lowercase
+           * 2. OpenID provider returns email with different casing
+           * 3. System should still find and delete the correct token
+           */
+          const userId = await newUser();
 
-        // Token created during registration (email stored lowercase)
-        await Token.create({
-          token: 'verification-token',
-          userId: userId,
-          email: 'user@company.com',
-          createdAt: new Date(),
-          expiresAt: new Date(Date.now() + 86400000),
+          // Token created during registration (email stored lowercase)
+          await insertTokens([
+            {
+              token: 'verification-token',
+              userId,
+              email: 'user@company.com',
+              createdAt: new Date(),
+              expiresAt: new Date(Date.now() + 86400000),
+            },
+          ]);
+
+          // OpenID provider returns email with different case
+          const emailFromProvider = 'User@Company.COM';
+
+          // Should find the token despite case mismatch
+          const found = await methods.findToken({ email: emailFromProvider });
+          expect(found).toBeDefined();
+          expect(found?.token).toBe('verification-token');
+
+          // Should delete the token despite case mismatch
+          const deleted = await methods.deleteTokens({ email: emailFromProvider });
+          expect(deleted.deletedCount).toBe(1);
         });
-
-        // OpenID provider returns email with different case
-        const emailFromProvider = 'User@Company.COM';
-
-        // Should find the token despite case mismatch
-        const found = await methods.findToken({ email: emailFromProvider });
-        expect(found).toBeDefined();
-        expect(found?.token).toBe('verification-token');
-
-        // Should delete the token despite case mismatch
-        const deleted = await methods.deleteTokens({ email: emailFromProvider });
-        expect(deleted.deletedCount).toBe(1);
       });
 
       test('should handle resend verification email with case mismatch', async () => {
-        const userId = new mongoose.Types.ObjectId();
+        await run(async () => {
+          const userId = await newUser();
 
-        // Old verification token
-        await Token.create({
-          token: 'old-verification',
-          userId: userId,
-          email: 'john.smith@enterprise.com',
-          createdAt: new Date(Date.now() - 3600000),
-          expiresAt: new Date(Date.now() + 82800000),
+          // Old verification token
+          await insertTokens([
+            {
+              token: 'old-verification',
+              userId,
+              email: 'john.smith@enterprise.com',
+              createdAt: new Date(Date.now() - 3600000),
+              expiresAt: new Date(Date.now() + 82800000),
+            },
+          ]);
+
+          // User requests resend with different email casing
+          const userInputEmail = '  John.Smith@ENTERPRISE.COM  ';
+
+          // Delete old tokens for this email
+          const deleted = await methods.deleteTokens({ email: userInputEmail });
+          expect(deleted.deletedCount).toBe(1);
+
+          // Verify token was actually deleted
+          const remaining = await listTokens().where(eq(tokens.userId, userId));
+          expect(remaining).toHaveLength(0);
         });
-
-        // User requests resend with different email casing
-        const userInputEmail = '  John.Smith@ENTERPRISE.COM  ';
-
-        // Delete old tokens for this email
-        const deleted = await methods.deleteTokens({ email: userInputEmail });
-        expect(deleted.deletedCount).toBe(1);
-
-        // Verify token was actually deleted
-        const remaining = await Token.find({ userId });
-        expect(remaining).toHaveLength(0);
       });
     });
   });

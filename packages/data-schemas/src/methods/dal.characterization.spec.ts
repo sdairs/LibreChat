@@ -15,7 +15,10 @@ import mongoose from 'mongoose';
 import { v4 as uuidv4 } from 'uuid';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import type { AllMethods } from './index';
+import type { TestDb } from '~/testing';
 import { matchModelName, findMatchingPattern } from './test-helpers';
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { setDbForTests, getDb } from '~/db';
 import { createMethods } from './index';
 import { createModels } from '~/models';
 
@@ -31,8 +34,8 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 /** A fresh, unique conversation-facing user id (message/conversation `user` is a String). */
 const userId = () => `user_${uuidv4()}`;
 
-/** A fresh 24-hex-char id. Sessions/balances/memory currently require ObjectId-valid ids;
- *  this captures that requirement without importing ObjectId. */
+/** A fresh 24-hex-char id. The still-Mongo domains (memory, toolCalls, favorites) require
+ *  ObjectId-valid ids; this captures that requirement without importing ObjectId. */
 let hexCounter = 0;
 const hexId = () => {
   const base = (Date.now().toString(16) + (hexCounter++).toString(16)).padStart(24, '0');
@@ -41,6 +44,11 @@ const hexId = () => {
 
 let mongoServer: InstanceType<typeof MongoMemoryServer>;
 let dal: AllMethods;
+/** PG harness backing the ported domains (tokens, sessions, balances, transactions/spendTokens). */
+let t: TestDb;
+
+/** Seeds a real (FK-satisfying) `users` row for the PG-backed domains and returns its uuid id. */
+const seedPgUser = () => seedUser(getDb());
 
 beforeAll(async () => {
   process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'test-refresh-secret';
@@ -49,11 +57,19 @@ beforeAll(async () => {
   Object.assign(mongoose.models, models);
   dal = createMethods(mongoose, { matchModelName, findMatchingPattern });
   await mongoose.connect(mongoServer.getUri());
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
+  setDbForTests(undefined);
+  await t.drop();
   await mongoose.disconnect();
   await mongoServer.stop();
+});
+
+beforeEach(async () => {
+  await truncateAllTables(t);
 });
 
 describe('DAL characterization — messages', () => {
@@ -421,11 +437,11 @@ describe('DAL characterization — token spend, transactions & balance', () => {
   const spendModel = 'gpt-4';
 
   it('spendTokens writes prompt+completion ledger rows and decrements the balance', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     await dal.upsertBalanceFields(user, { tokenCredits: 1_000_000 });
 
     await dal.spendTokens(
-      { user, conversationId: 'c', model: spendModel, balance: { enabled: true } },
+      { user, conversationId: uuidv4(), model: spendModel, balance: { enabled: true } },
       { promptTokens: 100, completionTokens: 50 },
     );
 
@@ -438,11 +454,11 @@ describe('DAL characterization — token spend, transactions & balance', () => {
   });
 
   it('spendTokens clamps the balance at zero (GREATEST(0, ...)), never negative', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     await dal.upsertBalanceFields(user, { tokenCredits: 500 });
 
     await dal.spendTokens(
-      { user, conversationId: 'c', model: spendModel, balance: { enabled: true } },
+      { user, conversationId: uuidv4(), model: spendModel, balance: { enabled: true } },
       { promptTokens: 10_000, completionTokens: 5_000 },
     );
 
@@ -451,11 +467,11 @@ describe('DAL characterization — token spend, transactions & balance', () => {
   });
 
   it('spendTokens with balance disabled records ledger rows but leaves the balance untouched', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     await dal.upsertBalanceFields(user, { tokenCredits: 777 });
 
     await dal.spendTokens(
-      { user, conversationId: 'c', model: spendModel, balance: { enabled: false } },
+      { user, conversationId: uuidv4(), model: spendModel, balance: { enabled: false } },
       { promptTokens: 100, completionTokens: 50 },
     );
 
@@ -464,12 +480,12 @@ describe('DAL characterization — token spend, transactions & balance', () => {
   });
 
   it('createTransaction returns the post-decrement balance and a signed token delta', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     await dal.upsertBalanceFields(user, { tokenCredits: 1_000_000 });
 
     const result = await dal.createTransaction({
       user,
-      conversationId: 'c',
+      conversationId: uuidv4(),
       model: spendModel,
       tokenType: 'completion',
       rawAmount: -100,
@@ -483,7 +499,7 @@ describe('DAL characterization — token spend, transactions & balance', () => {
   });
 
   it('updateBalance upserts a balance row and clamps increments at zero', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     const created = await dal.updateBalance({ user, incrementValue: 300 });
     expect(created.tokenCredits).toBe(300);
 
@@ -494,7 +510,7 @@ describe('DAL characterization — token spend, transactions & balance', () => {
 
 describe('DAL characterization — tokens', () => {
   it('createToken derives expiresAt from expiresIn and is findable', async () => {
-    const userIdHex = hexId();
+    const userIdHex = await seedPgUser();
     const before = Date.now();
     const token = await dal.createToken({
       userId: userIdHex,
@@ -513,7 +529,7 @@ describe('DAL characterization — tokens', () => {
     // NB (captured): createToken does NOT normalize the stored email, but
     // findToken/deleteTokens lowercase the query. So a token stored lowercase is
     // matched by an uppercase lookup; a token stored mixed-case would NOT be.
-    const userIdHex = hexId();
+    const userIdHex = await seedPgUser();
     await dal.createToken({
       userId: userIdHex,
       token: 'e-token',
@@ -530,7 +546,7 @@ describe('DAL characterization — tokens', () => {
   });
 
   it('deleteTokens uses AND semantics across provided fields', async () => {
-    const userIdHex = hexId();
+    const userIdHex = await seedPgUser();
     await dal.createToken({ userId: userIdHex, token: 'a', type: 't', expiresIn: 3600 });
     await dal.createToken({ userId: userIdHex, token: 'b', type: 't', expiresIn: 3600 });
 
@@ -552,7 +568,7 @@ describe('DAL characterization — tokens', () => {
 
 describe('DAL characterization — sessions', () => {
   it('createSession persists a session findable by its refresh token', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     const { session, refreshToken } = await dal.createSession(user);
     expect(refreshToken).toBeTruthy();
     expect(session).toBeTruthy();
@@ -564,7 +580,7 @@ describe('DAL characterization — sessions', () => {
   });
 
   it('deleteSession removes by refresh token; deleteAllUserSessions clears the rest', async () => {
-    const user = hexId();
+    const user = await seedPgUser();
     const { refreshToken } = await dal.createSession(user);
     await dal.createSession(user);
     expect(await dal.countActiveSessions(user)).toBe(2);

@@ -7,17 +7,14 @@ import {
   jsonb,
   pgTable,
   text,
-  timestamp,
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 
-import { pk, tenantIdColumn, tenantPolicy, timestamps } from './base';
+import { pk, tenantIdColumn, tenantPolicy, timestamps, tstz } from './base';
 import { users } from './auth';
-
-const tstz = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
 
 /**
  * Uploaded files. Storage-first delete ordering (§1.7): `user_id` FK CASCADE, but storage objects
@@ -113,13 +110,19 @@ export const agents = pgTable(
     endAfterTools: boolean('end_after_tools'),
     statefulCodeSessions: boolean('stateful_code_sessions'),
     agentIds: text('agent_ids').array(),
-    edges: jsonb('edges').notNull().default(sql`'[]'::jsonb`),
+    edges: jsonb('edges')
+      .notNull()
+      .default(sql`'[]'::jsonb`),
     conversationStarters: text('conversation_starters')
       .array()
       .notNull()
       .default(sql`'{}'::text[]`),
-    toolResources: jsonb('tool_resources').notNull().default(sql`'{}'::jsonb`),
-    versions: jsonb('versions').notNull().default(sql`'[]'::jsonb`),
+    toolResources: jsonb('tool_resources')
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    versions: jsonb('versions')
+      .notNull()
+      .default(sql`'[]'::jsonb`),
     category: text('category').notNull().default('general'),
     supportContact: jsonb('support_contact'),
     isPromoted: boolean('is_promoted').notNull().default(false),
@@ -370,7 +373,9 @@ export const skills = pgTable(
     displayTitle: text('display_title'),
     description: text('description').notNull(),
     body: text('body').notNull().default(''),
-    frontmatter: jsonb('frontmatter').notNull().default(sql`'{}'::jsonb`),
+    frontmatter: jsonb('frontmatter')
+      .notNull()
+      .default(sql`'{}'::jsonb`),
     disableModelInvocation: boolean('disable_model_invocation').notNull().default(false),
     userInvocable: boolean('user_invocable').notNull().default(true),
     allowedTools: text('allowed_tools').array(),

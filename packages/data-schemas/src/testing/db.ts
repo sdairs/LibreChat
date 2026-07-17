@@ -62,7 +62,9 @@ function appUrl({ host, port }: PgEndpoint, database: string): string {
 }
 
 function isSourceInUse(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === SOURCE_IN_USE;
+  return (
+    typeof error === 'object' && error !== null && 'code' in error && error.code === SOURCE_IN_USE
+  );
 }
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -116,4 +118,34 @@ export async function createTestDb(): Promise<TestDb> {
   };
 
   return { name, app, db: app.db, rawPool, drop };
+}
+
+/** Admin (superuser) connection string aimed at a specific database on the test cluster. */
+function adminUrlForDb(name: string): string {
+  const url = new URL(adminUrl());
+  url.pathname = `/${name}`;
+  return url.toString();
+}
+
+/**
+ * Truncates every application table in the test database via a superuser admin pool ({@link APP_ROLE}
+ * lacks TRUNCATE), resetting identity sequences and cascading FKs in one statement. Drizzle's
+ * migration bookkeeping (its own `drizzle` schema) is left intact by scoping to `public`. Use in
+ * `beforeEach` where mongo specs previously dropped the database.
+ */
+export async function truncateAllTables(t: TestDb): Promise<void> {
+  const admin = new Pool({ connectionString: adminUrlForDb(t.name), max: 1 });
+  try {
+    const { rows } = await admin.query<{ tablename: string }>(
+      `SELECT tablename FROM pg_tables
+       WHERE schemaname = 'public' AND tablename NOT LIKE 'drizzle%' AND tablename NOT LIKE '__drizzle%'`,
+    );
+    if (rows.length === 0) {
+      return;
+    }
+    const targets = rows.map((row) => `"public"."${row.tablename}"`).join(', ');
+    await admin.query(`TRUNCATE ${targets} RESTART IDENTITY CASCADE`);
+  } finally {
+    await admin.end();
+  }
 }

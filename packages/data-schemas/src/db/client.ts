@@ -1,10 +1,10 @@
 import { sql } from 'drizzle-orm';
 import { Pool } from 'pg';
+import { PgTransaction } from 'drizzle-orm/pg-core';
 import { drizzle } from 'drizzle-orm/node-postgres';
 
 import type { ExtractTablesWithRelations } from 'drizzle-orm';
 import type { NodePgDatabase, NodePgQueryResultHKT } from 'drizzle-orm/node-postgres';
-import type { PgTransaction } from 'drizzle-orm/pg-core';
 import type { PoolClient, QueryResult, QueryResultRow } from 'pg';
 
 import * as schema from './schema';
@@ -140,4 +140,39 @@ export function getDb(): Database {
  */
 export function withTransaction<T>(fn: (tx: DbTransaction) => Promise<T>): Promise<T> {
   return getTenantDb().withTransaction(fn);
+}
+
+/**
+ * Runs `fn` in a transaction, reusing `db` when it is already an open transaction (a caller's
+ * `withTransaction`) and otherwise opening a fresh one that re-asserts the tenant via `SET LOCAL`.
+ * Lets DAL methods that need internal atomicity compose without nesting singleton transactions
+ * (p2-schema §4). Internal helpers still take a required `db: DbClient`.
+ */
+export function inTransaction<T>(db: DbClient, fn: (tx: DbTransaction) => Promise<T>): Promise<T> {
+  if (db instanceof PgTransaction) {
+    return fn(db);
+  }
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config(${TENANT_GUC}, ${resolveTenantGuc()}, true)`);
+    return fn(tx);
+  });
+}
+
+/**
+ * Replaces the process-wide singleton with an explicit handle (or clears it with `undefined`).
+ * The api-workspace test bridge injects a per-file {@link TenantDb} here so DAL methods calling
+ * {@link getDb} hit the test database (p2-schema §7). Not for application use.
+ */
+export function setDbForTests(handle: TenantDb | undefined): void {
+  singleton = handle;
+}
+
+/**
+ * Ends the singleton's pools and clears it — for app/CLI shutdown, NOT tests (a test's `drop()`
+ * already ends the injected pools; a second `end()` throws). Safe to call when unset.
+ */
+export async function closeDb(): Promise<void> {
+  const current = singleton;
+  singleton = undefined;
+  await current?.end();
 }

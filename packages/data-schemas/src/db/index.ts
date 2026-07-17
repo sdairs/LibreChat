@@ -1,5 +1,13 @@
-export { createTenantDb, getDb, withTransaction } from './client';
+export {
+  closeDb,
+  createTenantDb,
+  getDb,
+  inTransaction,
+  setDbForTests,
+  withTransaction,
+} from './client';
 export type { Database, DbClient, DbTransaction, TenantDb } from './client';
+export { isUniqueViolation, stripNulls } from './docs';
 export { getInsertTenantId, resolveTenantGuc, TenantIsolationError } from './tenant';
 export {
   APP_ROLE,
