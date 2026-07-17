@@ -1,4 +1,4 @@
-import mongoose, { Types } from 'mongoose';
+import { Types } from 'mongoose';
 import { logger, createMethods, setDbForTests } from '@librechat/data-schemas';
 import { ErrorTypes } from 'librechat-data-provider';
 import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
@@ -793,7 +793,7 @@ describe('findOpenIDUser Postgres resolution', () => {
   beforeAll(async () => {
     t = await createTestDb();
     injectTestDb(t.app);
-    methods = createMethods(mongoose);
+    methods = createMethods();
   });
 
   afterAll(async () => {

@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { v7 as uuidv7 } from 'uuid';
 import { CANCEL_RATE, createMethods, setDbForTests } from '@librechat/data-schemas';
 import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
@@ -35,7 +34,7 @@ let dbMethods: ReturnType<typeof createMethods>;
 beforeAll(async () => {
   t = await createTestDb();
   injectTestDb(t.app);
-  dbMethods = createMethods(mongoose);
+  dbMethods = createMethods();
 });
 
 afterAll(async () => {

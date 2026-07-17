@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { eq } from 'drizzle-orm';
 
 import type { TestDb } from '~/testing';
@@ -87,7 +86,7 @@ async function seedGroupAndPrompt(
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createMethods(mongoose);
+  methods = createMethods();
 });
 
 afterAll(async () => {

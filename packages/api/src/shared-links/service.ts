@@ -16,7 +16,7 @@ function getAclService(): AccessControlService {
 let _methods: AllMethods | null = null;
 function getMethods(): AllMethods {
   if (!_methods) {
-    _methods = createMethods(mongoose);
+    _methods = createMethods();
   }
   return _methods;
 }

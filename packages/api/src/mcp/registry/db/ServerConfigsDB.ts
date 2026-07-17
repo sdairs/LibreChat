@@ -105,7 +105,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     if (!mongoose) {
       throw new Error('ServerConfigsDB requires mongoose instance');
     }
-    this._dbMethods = createMethods(mongoose);
+    this._dbMethods = createMethods();
     this._aclService = new AccessControlService(mongoose);
   }
 

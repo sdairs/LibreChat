@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 import {
   runAsSystem,
@@ -50,7 +49,7 @@ const mockHasCapabilityForPrincipals = () =>
 beforeAll(async () => {
   t = await createTestDb();
   injectTestDb(t.app);
-  methods = createMethods(mongoose);
+  methods = createMethods();
 });
 
 afterAll(async () => {

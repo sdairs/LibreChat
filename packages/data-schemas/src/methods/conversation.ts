@@ -30,7 +30,7 @@ import {
   refreshChatProjectStatsForUser,
   updateChatProjectLastConversationForUser,
 } from './chatProject';
-import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
+import { getDb, getInsertTenantId, newId, stripNulls, toTimestamp } from '~/db';
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { createFallbackRetentionDate } from '~/utils/retention';
 import { chatProjects, conversations } from '~/db/schema';
@@ -114,7 +114,8 @@ const COLUMN_SETTERS: Record<string, (cols: Partial<ConversationInsert>, value: 
       c.files = v as string[] | null;
     },
     expiredAt: (c, v) => {
-      c.expiredAt = v as Date | null;
+      /** Coerce ISO/epoch imports to `Date` (mongoose-cast parity); keep an explicit null. */
+      c.expiredAt = toTimestamp(v as Date | string | number | null | undefined) ?? null;
     },
   };
 
@@ -847,8 +848,8 @@ export function createConversationMethods(
   ): Promise<boolean> {
     const { columns, settings } = splitSettings(convo);
     const settingsHasKeys = Object.keys(settings).length > 0;
-    const createdAt = convo.createdAt instanceof Date ? convo.createdAt : undefined;
-    const updatedAt = convo.updatedAt instanceof Date ? convo.updatedAt : undefined;
+    const createdAt = toTimestamp(convo.createdAt as Date | string | number | null | undefined);
+    const updatedAt = toTimestamp(convo.updatedAt as Date | string | number | null | undefined);
 
     const insertValues = buildInsertValues({
       conversationId,

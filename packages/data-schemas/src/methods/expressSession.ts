@@ -139,11 +139,11 @@ export async function countExpressSessions(): Promise<number> {
 }
 
 /**
- * Factory retained for the frozen `createMethods` wiring (p2-conventions §1). The `mongoose` param
- * is unused (the store is fully PG-backed) and is dropped by the final P2 cleanup agent. The methods
- * are stateless module functions so the express-session store can also import them directly.
+ * Factory for the `createMethods` wiring. The store is fully PG-backed, so there is no `mongoose`
+ * param; the methods are stateless module functions so the express-session store can also import
+ * them directly.
  */
-export function createExpressSessionMethods(_mongoose: typeof import('mongoose')): {
+export function createExpressSessionMethods(): {
   getExpressSession: typeof getExpressSession;
   setExpressSession: typeof setExpressSession;
   touchExpressSession: typeof touchExpressSession;

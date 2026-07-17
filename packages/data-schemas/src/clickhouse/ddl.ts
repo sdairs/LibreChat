@@ -8,11 +8,19 @@ function defaultDatabase(): string {
 }
 
 /**
- * Idempotent DDL for the search schema. `IF NOT EXISTS` on every statement makes
- * re-runs safe; additive evolution appends `ALTER TABLE … ADD COLUMN/INDEX IF NOT
- * EXISTS` here. `database` is an operator-controlled identifier (never user
- * input) — ClickHouse cannot bind object names, so it is validated and
- * interpolated.
+ * Idempotent DDL for the ClickHouse schema (search indexes + the P6 audit log).
+ * `IF NOT EXISTS` on every statement makes re-runs safe; additive evolution
+ * appends `ALTER TABLE … ADD COLUMN/INDEX IF NOT EXISTS` here. `database` is an
+ * operator-controlled identifier (never user input) — ClickHouse cannot bind
+ * object names, so it is validated and interpolated.
+ *
+ * The `audit_log` table is append-only and hash-chained (see `~/methods/auditLog`).
+ * Plain `MergeTree` (never Replacing) so every appended `seq` is preserved
+ * verbatim; `ORDER BY (chain_key, seq)` is both the append-tail lookup and the
+ * keyset-pagination key. `metadata` is the `JSON` type; enum-ish columns are
+ * `LowCardinality(String)`. Retention is a lightweight-`DELETE` prefix purge
+ * (`purgeAuditLogEntries`), not a TTL — no fixed retention window exists today
+ * (the Mongo purge took a caller-supplied `before` date, not an env).
  */
 export function searchSchemaDdl(database: string): string[] {
   return [
@@ -44,6 +52,33 @@ ORDER BY (tenant_id, user_id, conversation_id, message_id)`,
 )
 ENGINE = ReplacingMergeTree(updated_at, is_deleted)
 ORDER BY (tenant_id, user_id, conversation_id)`,
+    `CREATE TABLE IF NOT EXISTS ${database}.audit_log
+(
+    chain_key      String,
+    seq            UInt64,
+    created_at     DateTime64(3),
+    category       LowCardinality(String),
+    action         LowCardinality(String),
+    outcome        LowCardinality(String),
+    severity       LowCardinality(String),
+    actor_type     LowCardinality(String),
+    actor_id       String,
+    actor_name     String,
+    target_type    LowCardinality(String),
+    target_id      String,
+    target_name    String,
+    request_id     String,
+    ip             String,
+    user_agent     String,
+    session_id     String,
+    metadata       JSON,
+    prev_hash      String,
+    hash           String,
+    schema_version UInt8,
+    tenant_id      LowCardinality(String) DEFAULT ''
+)
+ENGINE = MergeTree
+ORDER BY (chain_key, seq)`,
   ];
 }
 

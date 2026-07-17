@@ -74,9 +74,9 @@ export class AgentApiKeyService {
 }
 
 export function createApiKeyServiceDependencies(
-  mongoose: typeof import('mongoose'),
+  _mongoose?: typeof import('mongoose'),
 ): ApiKeyServiceDependencies {
-  const methods = createMethods(mongoose);
+  const methods = createMethods();
   return {
     validateAgentApiKey: methods.validateAgentApiKey,
     createAgentApiKey: methods.createAgentApiKey,

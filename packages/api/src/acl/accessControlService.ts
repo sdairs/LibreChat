@@ -16,8 +16,8 @@ import { userPrincipalsCache } from '~/cache';
 export class AccessControlService {
   private _dbMethods: AllMethods;
 
-  constructor(mongoose: typeof import('mongoose')) {
-    this._dbMethods = createMethods(mongoose, {
+  constructor(_mongoose?: typeof import('mongoose')) {
+    this._dbMethods = createMethods({
       getCache: (key) => (key === CacheKeys.USER_PRINCIPALS ? userPrincipalsCache() : undefined),
     });
   }

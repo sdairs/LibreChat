@@ -11,7 +11,6 @@
  * call the same pricing functions with the same inputs, their outputs must be
  * numerically identical.
  */
-import mongoose from 'mongoose';
 import { v7 as uuidv7 } from 'uuid';
 import {
   tokenValues,
@@ -73,7 +72,7 @@ const testConversationId = uuidv7();
 beforeAll(async () => {
   t = await createTestDb();
   injectTestDb(t.app);
-  dbMethods = createMethods(mongoose, { matchModelName, findMatchingPattern });
+  dbMethods = createMethods({ matchModelName, findMatchingPattern });
   getMultiplier = dbMethods.getMultiplier;
   getCacheMultiplier = dbMethods.getCacheMultiplier;
   pricing = { getMultiplier, getCacheMultiplier };

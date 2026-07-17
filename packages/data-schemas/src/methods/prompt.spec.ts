@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { ResourceType, PrincipalType, PermissionBits } from 'librechat-data-provider';
 
 import type { TestDb } from '~/testing';
@@ -28,7 +27,7 @@ let userIds: Record<'owner' | 'editor' | 'viewer' | 'admin' | 'noAccess', string
 beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
-  methods = createMethods(mongoose);
+  methods = createMethods();
 });
 
 afterAll(async () => {

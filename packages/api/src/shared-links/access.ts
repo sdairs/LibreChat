@@ -18,7 +18,7 @@ interface ResolvedShare {
 export function createSharedLinkAccessMiddleware(deps: SharedLinkAccessDeps) {
   const { mongoose: mg } = deps;
   const aclService = deps.aclService ?? new AccessControlService(mg);
-  const methods = createMethods(mg);
+  const methods = createMethods();
 
   async function hasPublicViewPermission(resourceId: string): Promise<boolean> {
     return aclService.hasPublicAccess({

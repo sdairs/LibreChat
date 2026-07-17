@@ -139,7 +139,7 @@ beforeAll(async () => {
   t = await createTestDb();
   setDbForTests(t.app);
 
-  dbMethods = createMethods(mongoose);
+  dbMethods = createMethods();
   serverConfigsDB = new ServerConfigsDB(mongoose);
   aclService = new aclModule.AccessControlService(mongoose);
 });

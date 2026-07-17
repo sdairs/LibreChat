@@ -36,7 +36,7 @@ beforeAll(async () => {
   injectTestDb(t.app);
 
   // Default-role seeding happens per-test after truncation (see beforeEach).
-  dbMethods = createMethods(mongoose);
+  dbMethods = createMethods();
 
   // Create service instance
   service = new AccessControlService(mongoose);

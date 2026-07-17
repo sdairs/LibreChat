@@ -186,13 +186,9 @@ export interface CreateMethodsDeps {
 
 /**
  * Creates all database methods for all collections.
- * @param mongoose - Mongoose instance; consumed only by the still-unported `auditLog` domain (P6).
  * @param deps - Optional dependencies injected from the api layer
  */
-export function createMethods(
-  mongoose: typeof import('mongoose'),
-  deps: CreateMethodsDeps = {},
-): AllMethods {
+export function createMethods(deps: CreateMethodsDeps = {}): AllMethods {
   // Tier 3: tx methods need matchModelName and findMatchingPattern
   const txDeps: TxDeps = {
     matchModelName: deps.matchModelName ?? (() => undefined),
@@ -263,7 +259,7 @@ export function createMethods(
   return {
     ...createUserMethods({ getCache: deps.getCache }),
     ...createSessionMethods(),
-    ...createExpressSessionMethods(mongoose),
+    ...createExpressSessionMethods(),
     ...createKvMethods(),
     ...createTokenMethods(),
     ...roleMethods,
@@ -278,7 +274,7 @@ export function createMethods(
     ...createUserGroupMethods(userGroupDeps),
     ...aclEntryMethods,
     ...systemGrantMethods,
-    ...createAuditLogMethods(mongoose),
+    ...createAuditLogMethods(),
     ...createShareMethods(),
     ...createPluginAuthMethods(),
     /* Tier 1 */

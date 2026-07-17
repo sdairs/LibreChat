@@ -1,8 +1,8 @@
-import mongoose, { Types } from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import type { TestSearch } from '~/testing';
 import type { RecordAuditEntryInput } from '~/types';
-import type * as t from '~/types';
-import auditLogSchema, { GENESIS_HASH, PLATFORM_CHAIN_KEY } from '~/schema/auditLog';
+
+import { createTestSearch } from '~/testing';
+import { GENESIS_HASH, PLATFORM_CHAIN_KEY } from '~/schema/auditLog';
 import { auditChainKey, createAuditLogMethods } from './auditLog';
 
 jest.mock('~/config/winston', () => ({
@@ -12,18 +12,18 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-let mongoServer: MongoMemoryServer;
-let AuditLog: mongoose.Model<t.IAuditLog>;
+jest.setTimeout(120_000);
+
+let search: TestSearch;
 let methods: ReturnType<typeof createAuditLogMethods>;
 
-const actorObjectId = new Types.ObjectId();
+const ACTOR_ID = 'actor-0001';
 const CK_A = auditChainKey('tenant-a');
-const CK_B = auditChainKey('tenant-b');
 
 function baseInput(over: Partial<RecordAuditEntryInput> = {}): RecordAuditEntryInput {
   return {
     action: 'grant.assigned',
-    actor: { type: 'user', id: actorObjectId, name: 'Alice Admin' },
+    actor: { type: 'user', id: ACTOR_ID, name: 'Alice Admin' },
     target: { type: 'role', id: 'ADMIN', name: 'ADMIN' },
     metadata: { capability: 'manage:users' },
     tenantId: 'tenant-a',
@@ -37,21 +37,71 @@ async function seed(count: number, over: Partial<RecordAuditEntryInput> = {}): P
   }
 }
 
+/** Truncates the audit table between tests without recreating the schema. */
+async function truncateAudit(): Promise<void> {
+  await search.client.command({
+    query: 'TRUNCATE TABLE audit_log',
+    clickhouse_settings: { wait_end_of_query: 1 },
+  });
+}
+
+/** Epoch-ms of a chain entry's `created_at`, read straight from ClickHouse. */
+async function seqCreatedMs(chainKey: string, seq: number): Promise<number> {
+  const rs = await search.client.query({
+    query: `SELECT toUnixTimestamp64Milli(created_at) AS ms FROM audit_log
+            WHERE chain_key = {ck:String} AND seq = {seq:UInt64}`,
+    query_params: { ck: chainKey, seq },
+    format: 'JSONEachRow',
+  });
+  const rows = await rs.json<{ ms: string | number }>();
+  return Number(rows[0].ms);
+}
+
+/** Overwrites a single column of one row via a synchronous mutation (tampering). */
+async function tamperColumn(
+  chainKey: string,
+  seq: number,
+  column: 'actor_name' | 'hash',
+  value: string,
+): Promise<void> {
+  await search.client.command({
+    query: `ALTER TABLE audit_log UPDATE ${column} = {v:String}
+            WHERE chain_key = {ck:String} AND seq = {seq:UInt64}`,
+    query_params: { v: value, ck: chainKey, seq },
+    clickhouse_settings: { mutations_sync: '2' },
+  });
+}
+
+/** Overwrites `created_at` of one row (multi-instance clock-skew simulation). */
+async function skewCreatedAt(chainKey: string, seq: number, ms: number): Promise<void> {
+  await search.client.command({
+    query: `ALTER TABLE audit_log UPDATE created_at = fromUnixTimestamp64Milli({ms:Int64})
+            WHERE chain_key = {ck:String} AND seq = {seq:UInt64}`,
+    query_params: { ms, ck: chainKey, seq },
+    clickhouse_settings: { mutations_sync: '2' },
+  });
+}
+
+/** Hard-removes a row through a synchronous lightweight delete. */
+async function deleteRow(chainKey: string, seq: number): Promise<void> {
+  await search.client.command({
+    query: `DELETE FROM audit_log WHERE chain_key = {ck:String} AND seq = {seq:UInt64}`,
+    query_params: { ck: chainKey, seq },
+    clickhouse_settings: { lightweight_deletes_sync: '2' },
+  });
+}
+
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  AuditLog = mongoose.models.AuditLog || mongoose.model<t.IAuditLog>('AuditLog', auditLogSchema);
-  methods = createAuditLogMethods(mongoose);
-  await mongoose.connect(mongoServer.getUri());
-  await AuditLog.init();
+  search = await createTestSearch();
+  methods = createAuditLogMethods();
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  await search.drop();
 });
 
 beforeEach(async () => {
-  await AuditLog.collection.deleteMany({});
+  await truncateAudit();
 });
 
 describe('auditLog methods', () => {
@@ -59,15 +109,13 @@ describe('auditLog methods', () => {
     it('persists a tenant-scoped entry with denormalized + derived fields', async () => {
       const doc = await methods.recordAuditEntry(baseInput());
       expect(doc).not.toBeNull();
-
-      const persisted = await AuditLog.findOne({ chainKey: CK_A }).lean();
-      expect(persisted).toMatchObject({
+      expect(doc).toMatchObject({
         schemaVersion: 1,
         category: 'grant',
         action: 'grant.assigned',
         outcome: 'success',
         severity: 'info',
-        actor: { type: 'user', id: actorObjectId.toString(), name: 'Alice Admin' },
+        actor: { type: 'user', id: ACTOR_ID, name: 'Alice Admin' },
         target: { type: 'role', id: 'ADMIN', name: 'ADMIN' },
         metadata: { capability: 'manage:users' },
         tenantId: 'tenant-a',
@@ -75,15 +123,26 @@ describe('auditLog methods', () => {
         seq: 1,
         prevHash: GENESIS_HASH,
       });
-      expect(persisted?.hash).toMatch(/^[a-f0-9]{64}$/);
-      expect(persisted?.createdAt).toBeInstanceOf(Date);
+      expect(doc?.hash).toMatch(/^[a-f0-9]{64}$/);
+      expect(doc?.createdAt).toBeInstanceOf(Date);
+
+      const persisted = await methods.findAuditLogEntry('tenant-a', '1');
+      expect(persisted).toMatchObject({
+        id: '1',
+        category: 'grant',
+        action: 'grant.assigned',
+        actor: { type: 'user', id: ACTOR_ID, name: 'Alice Admin' },
+        target: { type: 'role', id: 'ADMIN', name: 'ADMIN' },
+        metadata: { capability: 'manage:users' },
+        tenantId: 'tenant-a',
+        integrity: { seq: 1, prevHash: GENESIS_HASH },
+      });
     });
 
     it('derives a warning severity for non-success outcomes', async () => {
-      await methods.recordAuditEntry(baseInput({ outcome: 'denied' }));
-      const persisted = await AuditLog.findOne({ chainKey: CK_A }).lean();
-      expect(persisted?.outcome).toBe('denied');
-      expect(persisted?.severity).toBe('warning');
+      const doc = await methods.recordAuditEntry(baseInput({ outcome: 'denied' }));
+      expect(doc?.outcome).toBe('denied');
+      expect(doc?.severity).toBe('warning');
     });
 
     it('starts each chain at the genesis hash and links subsequent entries', async () => {
@@ -98,32 +157,36 @@ describe('auditLog methods', () => {
     it('keeps tenant and platform chains independent', async () => {
       await methods.recordAuditEntry(baseInput({ tenantId: 'tenant-a' }));
       await methods.recordAuditEntry(baseInput({ tenantId: 'tenant-b' }));
-      await methods.recordAuditEntry(baseInput({ tenantId: undefined }));
+      const platform = await methods.recordAuditEntry(baseInput({ tenantId: undefined }));
 
-      const a = await AuditLog.findOne({ chainKey: CK_A }).lean();
-      const b = await AuditLog.findOne({ chainKey: CK_B }).lean();
-      const platform = await AuditLog.findOne({ chainKey: PLATFORM_CHAIN_KEY }).lean();
-
-      expect(a?.seq).toBe(1);
-      expect(b?.seq).toBe(1);
+      const a = await methods.listAuditLogPage('tenant-a', {});
+      const b = await methods.listAuditLogPage('tenant-b', {});
+      expect(a.total).toBe(1);
+      expect(a.entries[0].integrity.seq).toBe(1);
+      expect(b.total).toBe(1);
+      expect(b.entries[0].integrity.seq).toBe(1);
       expect(platform?.seq).toBe(1);
+      expect(platform?.chainKey).toBe(PLATFORM_CHAIN_KEY);
       expect(platform?.tenantId).toBeUndefined();
     });
 
     it('treats a blank tenantId as platform scope (no literal "" stored)', async () => {
-      await methods.recordAuditEntry(baseInput({ tenantId: '   ' }));
-      const platform = await AuditLog.findOne({ chainKey: PLATFORM_CHAIN_KEY }).lean();
-      expect(platform).not.toBeNull();
-      expect(platform?.tenantId).toBeUndefined();
-      const blank = await AuditLog.findOne({ tenantId: '' }).lean();
-      expect(blank).toBeNull();
+      const doc = await methods.recordAuditEntry(baseInput({ tenantId: '   ' }));
+      expect(doc?.chainKey).toBe(PLATFORM_CHAIN_KEY);
+      expect(doc?.tenantId).toBeUndefined();
+
+      const platform = await methods.listAuditLogPage(undefined, {});
+      expect(platform.total).toBe(1);
+      expect(platform.entries[0].tenantId).toBeUndefined();
     });
 
     it('omits metadata/context entirely when empty', async () => {
-      await methods.recordAuditEntry(
+      const doc = await methods.recordAuditEntry(
         baseInput({ metadata: {}, context: { ip: '', userAgent: undefined } }),
       );
-      const persisted = await AuditLog.findOne({ chainKey: CK_A }).lean();
+      expect(doc?.metadata).toBeUndefined();
+      expect(doc?.context).toBeUndefined();
+      const persisted = await methods.findAuditLogEntry('tenant-a', '1');
       expect(persisted?.metadata).toBeUndefined();
       expect(persisted?.context).toBeUndefined();
     });
@@ -132,7 +195,7 @@ describe('auditLog methods', () => {
       await methods.recordAuditEntry(
         baseInput({ context: { ip: '10.0.0.1', userAgent: 'jest', requestId: 'req-1' } }),
       );
-      const persisted = await AuditLog.findOne({ chainKey: CK_A }).lean();
+      const persisted = await methods.findAuditLogEntry('tenant-a', '1');
       expect(persisted?.context).toMatchObject({
         ip: '10.0.0.1',
         userAgent: 'jest',
@@ -142,7 +205,7 @@ describe('auditLog methods', () => {
 
     it('fail-open returns null on write failure; fail-closed throws', async () => {
       const spy = jest
-        .spyOn(AuditLog, 'create')
+        .spyOn(search.client, 'insert')
         .mockRejectedValueOnce(new Error('boom'))
         .mockRejectedValueOnce(new Error('boom'));
 
@@ -152,63 +215,6 @@ describe('auditLog methods', () => {
       );
 
       spy.mockRestore();
-    });
-  });
-
-  describe('append-only enforcement', () => {
-    it('rejects every query-level update and delete path', async () => {
-      await methods.recordAuditEntry(baseInput());
-      await expect(
-        AuditLog.updateOne({ chainKey: CK_A }, { action: 'grant.removed' }),
-      ).rejects.toThrow(/append-only/);
-      await expect(AuditLog.updateMany({}, { seq: 9 })).rejects.toThrow(/append-only/);
-      await expect(AuditLog.findOneAndUpdate({}, { seq: 9 })).rejects.toThrow(/append-only/);
-      await expect(AuditLog.deleteOne({ chainKey: CK_A })).rejects.toThrow(/append-only/);
-      await expect(AuditLog.deleteMany({ chainKey: CK_A })).rejects.toThrow(/append-only/);
-      await expect(AuditLog.findOneAndDelete({})).rejects.toThrow(/append-only/);
-    });
-
-    it('rejects document-level re-save and deleteOne', async () => {
-      await methods.recordAuditEntry(baseInput());
-      const doc = await AuditLog.findOne({ chainKey: CK_A });
-      expect(doc).not.toBeNull();
-      await expect(doc!.save()).rejects.toThrow(/append-only/);
-      await expect(doc!.deleteOne()).rejects.toThrow(/append-only/);
-    });
-
-    it('rejects bulkWrite (which would bypass query/document middleware)', async () => {
-      await methods.recordAuditEntry(baseInput());
-      await expect(
-        AuditLog.bulkWrite([
-          {
-            updateOne: {
-              filter: { chainKey: CK_A },
-              update: { $set: { 'actor.name': 'x' } },
-            },
-          },
-        ]),
-      ).rejects.toThrow(/append-only/);
-    });
-
-    it('rejects insertMany (which would let callers poison the chain)', async () => {
-      await expect(
-        AuditLog.insertMany([
-          {
-            schemaVersion: 1,
-            category: 'grant',
-            action: 'grant.assigned',
-            outcome: 'success',
-            severity: 'info',
-            actor: { type: 'user', name: 'Mallory' },
-            target: { type: 'role', id: 'ADMIN', name: 'ADMIN' },
-            chainKey: CK_A,
-            seq: 999,
-            prevHash: GENESIS_HASH,
-            hash: 'f'.repeat(64),
-            createdAt: new Date(),
-          },
-        ]),
-      ).rejects.toThrow(/append-only/);
     });
   });
 
@@ -270,7 +276,7 @@ describe('auditLog methods', () => {
     it('substring-matches actorQuery, targetQuery, and capability case-insensitively', async () => {
       await methods.recordAuditEntry(
         baseInput({
-          actor: { type: 'user', id: actorObjectId, name: 'Alice Admin' },
+          actor: { type: 'user', id: ACTOR_ID, name: 'Alice Admin' },
           target: { type: 'role', id: 'ADMIN', name: 'ADMIN' },
           metadata: { capability: 'manage:users' },
         }),
@@ -295,13 +301,15 @@ describe('auditLog methods', () => {
   describe('findAuditLogEntry', () => {
     it('returns a single entry scoped to its tenant', async () => {
       const doc = await methods.recordAuditEntry(baseInput());
-      const id = doc!._id.toString();
+      const id = String(doc!.seq);
       const found = await methods.findAuditLogEntry('tenant-a', id);
       expect(found?.id).toBe(id);
+      expect(found?.integrity.seq).toBe(1);
+      // seq 1 does not exist on tenant-b's (empty) chain
       expect(await methods.findAuditLogEntry('tenant-b', id)).toBeNull();
     });
 
-    it('returns null for a non-ObjectId id', async () => {
+    it('returns null for a non-numeric id', async () => {
       expect(await methods.findAuditLogEntry('tenant-a', 'not-an-id')).toBeNull();
     });
   });
@@ -377,11 +385,7 @@ describe('auditLog methods', () => {
 
     it('detects a tampered field (hash mismatch)', async () => {
       await seed(3);
-      // mutate a field via the raw driver, bypassing the append-only hooks
-      await AuditLog.collection.updateOne(
-        { chainKey: CK_A, seq: 2 },
-        { $set: { 'actor.name': 'Mallory' } },
-      );
+      await tamperColumn(CK_A, 2, 'actor_name', 'Mallory');
       const result = await methods.verifyAuditChain('tenant-a');
       expect(result.ok).toBe(false);
       expect(result.brokenAt).toBe(2);
@@ -390,7 +394,7 @@ describe('auditLog methods', () => {
 
     it('detects a deleted entry (sequence gap)', async () => {
       await seed(3);
-      await AuditLog.collection.deleteOne({ chainKey: CK_A, seq: 2 });
+      await deleteRow(CK_A, 2);
       const result = await methods.verifyAuditChain('tenant-a');
       expect(result.ok).toBe(false);
       expect(result.reason).toMatch(/sequence gap/);
@@ -398,10 +402,7 @@ describe('auditLog methods', () => {
 
     it('detects a forged hash link', async () => {
       await seed(3);
-      await AuditLog.collection.updateOne(
-        { chainKey: CK_A, seq: 2 },
-        { $set: { hash: 'f'.repeat(64) } },
-      );
+      await tamperColumn(CK_A, 2, 'hash', 'f'.repeat(64));
       const result = await methods.verifyAuditChain('tenant-a');
       expect(result.ok).toBe(false);
       expect(result.brokenAt).toBe(2);
@@ -409,8 +410,7 @@ describe('auditLog methods', () => {
 
     it('does not silently trust a deleted prefix without a checkpoint', async () => {
       await seed(3);
-      // attacker deletes the oldest row through the raw driver
-      await AuditLog.collection.deleteOne({ chainKey: CK_A, seq: 1 });
+      await deleteRow(CK_A, 1);
       const result = await methods.verifyAuditChain('tenant-a');
       expect(result.ok).toBe(false);
       expect(result.brokenAt).toBe(2);
@@ -419,7 +419,7 @@ describe('auditLog methods', () => {
 
     it('rejects a checkpoint that does not match the remaining chain', async () => {
       await seed(3);
-      await AuditLog.collection.deleteOne({ chainKey: CK_A, seq: 1 });
+      await deleteRow(CK_A, 1);
       const result = await methods.verifyAuditChain('tenant-a', {
         trustedCheckpoint: { throughSeq: 1, prevHash: 'f'.repeat(64) },
       });
@@ -436,7 +436,7 @@ describe('auditLog methods', () => {
         confirm: false,
       });
       expect(result.deletedCount).toBe(0);
-      expect(await AuditLog.countDocuments({ chainKey: CK_A })).toBe(2);
+      expect((await methods.listAuditLogPage('tenant-a', {})).total).toBe(2);
     });
 
     it('purges a prefix and leaves the chain verifiable from a checkpoint', async () => {
@@ -445,8 +445,7 @@ describe('auditLog methods', () => {
         await methods.recordAuditEntry(baseInput());
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
-      const third = await AuditLog.findOne({ chainKey: CK_A, seq: 3 }).lean();
-      const cutoff = third!.createdAt;
+      const cutoff = new Date(await seqCreatedMs(CK_A, 3));
 
       const result = await methods.purgeAuditLogEntries('tenant-a', {
         before: cutoff,
@@ -472,25 +471,21 @@ describe('auditLog methods', () => {
         await methods.recordAuditEntry(baseInput());
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
-      const fourth = await AuditLog.findOne({ chainKey: CK_A, seq: 4 }).lean();
+      const fourthMs = await seqCreatedMs(CK_A, 4);
       // simulate multi-instance clock skew: the earliest seq carries a late timestamp
-      await AuditLog.collection.updateOne(
-        { chainKey: CK_A, seq: 1 },
-        { $set: { createdAt: new Date(fourth!.createdAt.getTime() + 60_000) } },
-      );
+      await skewCreatedAt(CK_A, 1, fourthMs + 60_000);
       // a naive `createdAt < before` delete would drop interior rows (seq 2 & 3)
       // while keeping seq 1, creating a gap — the seq-boundary purge must refuse,
       // since seq 1 (the lowest seq) is now within the retention window.
       const result = await methods.purgeAuditLogEntries('tenant-a', {
-        before: fourth!.createdAt,
+        before: new Date(fourthMs),
         confirm: true,
       });
       expect(result.deletedCount).toBe(0);
-      const remaining = await AuditLog.find({ chainKey: CK_A })
-        .sort({ seq: 1 })
-        .select('seq')
-        .lean<{ seq: number }[]>();
-      expect(remaining.map((r) => r.seq)).toEqual([1, 2, 3, 4]);
+      const remaining = await methods.listAuditLogPage('tenant-a', {});
+      expect(remaining.entries.map((e) => e.integrity.seq).sort((a, b) => a - b)).toEqual([
+        1, 2, 3, 4,
+      ]);
     });
 
     it('does not mint a checkpoint when a confirmed purge removed nothing', async () => {
@@ -502,17 +497,6 @@ describe('auditLog methods', () => {
       });
       expect(result.deletedCount).toBe(0);
       expect(result.checkpoint).toBeUndefined();
-    });
-  });
-
-  describe('append index safety', () => {
-    it('builds the unique seq index before appending (independent of autoIndex)', async () => {
-      const spy = jest.spyOn(AuditLog, 'createIndexes');
-      // a fresh methods instance has not yet memoized the index build
-      const freshMethods = createAuditLogMethods(mongoose);
-      await freshMethods.recordAuditEntry(baseInput());
-      expect(spy).toHaveBeenCalled();
-      spy.mockRestore();
     });
   });
 });

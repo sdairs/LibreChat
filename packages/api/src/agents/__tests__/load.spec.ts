@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { v4 as uuidv4 } from 'uuid';
 import { Constants, FileSources } from 'librechat-data-provider';
 import { createMethods, setDbForTests } from '@librechat/data-schemas';
@@ -34,7 +33,7 @@ describe('loadAgent', () => {
   beforeAll(async () => {
     t = await createTestDb();
     injectTestDb(t.app);
-    const methods = createMethods(mongoose);
+    const methods = createMethods();
     createAgent = methods.createAgent;
     getAgent = methods.getAgent;
   }, 20000);

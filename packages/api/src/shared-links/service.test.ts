@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { v7 as uuidv7 } from 'uuid';
 import { sql } from 'drizzle-orm';
 import { createMethods, setDbForTests, getInsertTenantId } from '@librechat/data-schemas';
@@ -36,7 +35,7 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 beforeAll(async () => {
   t = await createTestDb();
   injectTestDb(t.app);
-  dbMethods = createMethods(mongoose);
+  dbMethods = createMethods();
 });
 
 afterAll(async () => {

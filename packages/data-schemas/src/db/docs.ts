@@ -17,6 +17,22 @@ export function stripNulls<T extends object>(obj: T): T {
 }
 
 /**
+ * Coerces a caller-supplied timestamp into a `Date`, preserving the explicit value (conventions §2
+ * "dates stay `Date` objects" / §9 "explicit values in the payload win"). Mongoose implicitly cast
+ * ISO strings and epoch numbers on write; the drizzle port must reproduce that at the DAL boundary
+ * or the `timestamp` driver mapping throws (`value.toISOString is not a function`) on a string and
+ * silently drops it otherwise. Returns `undefined` for absent or unparseable values so the caller
+ * can fall back to the column default or an explicit `null`.
+ */
+export function toTimestamp(value: Date | string | number | null | undefined): Date | undefined {
+  if (value == null) {
+    return undefined;
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : date;
+}
+
+/**
  * True when `err` (or any error in its `cause` chain) is a Postgres unique-constraint violation
  * (SQLSTATE `23505`). Drizzle wraps driver errors, so the chain is walked; a `Set` guards against
  * a self-referential `cause` cycle. Replaces the Mongo `code === 11000` dup-key checks.

@@ -1182,4 +1182,38 @@ describe('Conversation Operations', () => {
       expect(row?.tenantId).toBe('real-tenant');
     });
   });
+
+  /**
+   * Regression for the P2 import bug: imported conversations carry ISO-string timestamps. Mongoose
+   * cast them; the ported DAL must coerce string/epoch dates to `Date` at the boundary rather than
+   * throw on the `timestamp` binding or silently drop them (the pre-fix `instanceof Date` guard).
+   */
+  describe('bulkSaveConvos timestamp coercion', () => {
+    it('persists ISO-string createdAt/updatedAt/expiredAt as Date', async () => {
+      const conversationId = newId();
+      const createdAt = '2024-04-09T14:32:05.230Z';
+      const updatedAt = '2024-04-09T14:35:10.500Z';
+      const expiredAt = '2024-05-01T00:00:00.000Z';
+
+      await expect(
+        methods.bulkSaveConvos([
+          {
+            conversationId,
+            user: userId,
+            title: 'Imported',
+            endpoint: EModelEndpoint.openAI,
+            createdAt,
+            updatedAt,
+            expiredAt,
+          },
+        ]),
+      ).resolves.toBeDefined();
+
+      const row = await selectConvo(conversationId);
+      expect(row?.createdAt).toBeInstanceOf(Date);
+      expect(row?.createdAt?.toISOString()).toBe(createdAt);
+      expect(row?.updatedAt?.toISOString()).toBe(updatedAt);
+      expect(row?.expiredAt?.toISOString()).toBe(expiredAt);
+    });
+  });
 });

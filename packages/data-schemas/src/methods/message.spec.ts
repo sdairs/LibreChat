@@ -1004,3 +1004,63 @@ describe('Message Operations', () => {
     });
   });
 });
+
+/**
+ * Regression for the P2 import bug: LibreChat exports carry ISO-string timestamps. Mongoose used to
+ * cast them; the drizzle `timestamp` binding throws `value.toISOString is not a function` on a raw
+ * string. `bulkSaveMessages` must coerce string/epoch dates to `Date` at the DAL boundary.
+ */
+describe('bulkSaveMessages timestamp coercion', () => {
+  /** Import docs arrive from parsed JSON with string timestamps, not the `Date` the type promises. */
+  type ImportMessage = Omit<Partial<IMessage>, 'createdAt' | 'updatedAt' | 'expiredAt'> & {
+    createdAt?: string | Date;
+    updatedAt?: string | Date;
+    expiredAt?: string | Date | null;
+  };
+
+  const saveImportMessages = (docs: ImportMessage[]) =>
+    bulkSaveMessages(docs as Array<Partial<IMessage>>, true);
+
+  it('persists ISO-string createdAt/updatedAt as Date without throwing', async () => {
+    const messageId = newId();
+    const conversationId = newId();
+    const createdAt = '2024-04-09T14:32:05.230Z';
+    const updatedAt = '2024-04-09T14:35:10.500Z';
+
+    await expect(
+      saveImportMessages([
+        { messageId, conversationId, user: users.user123, text: 'Imported', createdAt, updatedAt },
+      ]),
+    ).resolves.toBeDefined();
+
+    const row = await findRow(messageId);
+    expect(row?.createdAt).toBeInstanceOf(Date);
+    expect(row?.createdAt?.toISOString()).toBe(createdAt);
+    expect(row?.updatedAt?.toISOString()).toBe(updatedAt);
+  });
+
+  it('coerces a string expiredAt and preserves an explicit null', async () => {
+    const withExpiry = newId();
+    const withoutExpiry = newId();
+    const conversationId = newId();
+    const expiredAt = '2024-05-01T00:00:00.000Z';
+
+    await saveImportMessages([
+      { messageId: withExpiry, conversationId, user: users.user123, text: 'Temp', expiredAt },
+      {
+        messageId: withoutExpiry,
+        conversationId,
+        user: users.user123,
+        text: 'Kept',
+        expiredAt: null,
+      },
+    ]);
+
+    const expiring = await findRow(withExpiry);
+    expect(expiring?.expiredAt).toBeInstanceOf(Date);
+    expect(expiring?.expiredAt?.toISOString()).toBe(expiredAt);
+
+    const kept = await findRow(withoutExpiry);
+    expect(kept?.expiredAt).toBeNull();
+  });
+});

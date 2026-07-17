@@ -16,11 +16,12 @@ jest.mock('@librechat/data-schemas', () => ({
   logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() },
 }));
 
-const validObjectId = new Types.ObjectId().toString();
+/** An audit entry id is its 1-based per-chain `seq` (see the ClickHouse audit log). */
+const validAuditId = '1';
 
 function mockEntry(overrides: Partial<AdminAuditLogEntry> = {}): AdminAuditLogEntry {
   return {
-    id: new Types.ObjectId().toString(),
+    id: validAuditId,
     schemaVersion: 1,
     category: 'grant',
     action: 'grant.assigned',
@@ -313,12 +314,12 @@ describe('createAdminAuditLogHandlers', () => {
   describe('getAuditLogEntry', () => {
     it('returns 401 when unauthenticated', async () => {
       const handlers = createAdminAuditLogHandlers(createDeps());
-      const { req, res, status } = createReqRes({ user: undefined, params: { id: validObjectId } });
+      const { req, res, status } = createReqRes({ user: undefined, params: { id: validAuditId } });
       await handlers.getAuditLogEntry(req, res);
       expect(status).toHaveBeenCalledWith(401);
     });
 
-    it('returns 400 for a non-ObjectId id', async () => {
+    it('returns 400 for a non-numeric id', async () => {
       const handlers = createAdminAuditLogHandlers(createDeps());
       const { req, res, status } = createReqRes({ params: { id: 'nope' } });
       await handlers.getAuditLogEntry(req, res);
@@ -327,7 +328,7 @@ describe('createAdminAuditLogHandlers', () => {
 
     it('returns 404 when not found', async () => {
       const handlers = createAdminAuditLogHandlers(createDeps());
-      const { req, res, status } = createReqRes({ params: { id: validObjectId } });
+      const { req, res, status } = createReqRes({ params: { id: validAuditId } });
       await handlers.getAuditLogEntry(req, res);
       expect(status).toHaveBeenCalledWith(404);
     });
@@ -336,7 +337,7 @@ describe('createAdminAuditLogHandlers', () => {
       const entry = mockEntry();
       const deps = createDeps({ findAuditLogEntry: jest.fn().mockResolvedValue(entry) });
       const handlers = createAdminAuditLogHandlers(deps);
-      const { req, res, status, json } = createReqRes({ params: { id: validObjectId } });
+      const { req, res, status, json } = createReqRes({ params: { id: validAuditId } });
       await handlers.getAuditLogEntry(req, res);
       expect(status).toHaveBeenCalledWith(200);
       expect(json).toHaveBeenCalledWith({ entry });

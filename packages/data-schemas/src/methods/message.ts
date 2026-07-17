@@ -14,7 +14,7 @@ import {
 } from '~/clickhouse';
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { createFallbackRetentionDate } from '~/utils/retention';
-import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
+import { getDb, getInsertTenantId, newId, stripNulls, toTimestamp } from '~/db';
 import { messages } from '~/db/schema';
 import logger from '~/config/winston';
 
@@ -535,14 +535,17 @@ export function createMessageMethods(): MessageMethods {
           row.isTemporary = doc.isTemporary;
         }
         if (doc.expiredAt !== undefined) {
-          row.expiredAt = doc.expiredAt;
+          /** `expiredAt: null` (un-temporary) is a real value; coerce strings, keep null as null. */
+          row.expiredAt = toTimestamp(doc.expiredAt) ?? null;
         }
         if (overrideTimestamp) {
-          if (doc.createdAt !== undefined) {
-            row.createdAt = doc.createdAt;
+          const createdAt = toTimestamp(doc.createdAt);
+          if (createdAt !== undefined) {
+            row.createdAt = createdAt;
           }
-          if (doc.updatedAt !== undefined) {
-            row.updatedAt = doc.updatedAt;
+          const updatedAt = toTimestamp(doc.updatedAt);
+          if (updatedAt !== undefined) {
+            row.updatedAt = updatedAt;
           }
         }
         return row;

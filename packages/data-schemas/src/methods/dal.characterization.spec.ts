@@ -11,7 +11,6 @@
  * Where behavior is surprising or looks buggy it is asserted AS-IS with a comment. The two
  * sanctioned behavior changes from the port (p1-decisions §3) are marked inline.
  */
-import mongoose from 'mongoose';
 import { v4 as uuidv4 } from 'uuid';
 import type { AllMethods } from './index';
 import type { TestDb } from '~/testing';
@@ -38,9 +37,7 @@ const seedPgUser = () => seedUser(getDb());
 
 beforeAll(async () => {
   process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'test-refresh-secret';
-  // `mongoose` is passed to `createMethods` purely to satisfy the factory signature; the ported
-  // methods ignore it and never connect (unexercised domains touch it only at call time).
-  dal = createMethods(mongoose, { matchModelName, findMatchingPattern });
+  dal = createMethods({ matchModelName, findMatchingPattern });
   t = await createTestDb();
   setDbForTests(t.app);
 });

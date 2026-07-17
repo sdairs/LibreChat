@@ -45,9 +45,14 @@ async function indices(): Promise<IndexRow[]> {
 }
 
 describe('ensureSearchSchema (real ClickHouse harness)', () => {
-  it('creates both search tables as ReplacingMergeTree with the tenant-first sorting keys', async () => {
+  it('creates the search tables (ReplacingMergeTree, tenant-first keys) and the audit_log table (MergeTree, chain-keyed)', async () => {
     const rows = await tables();
     expect(rows).toEqual([
+      {
+        name: 'audit_log',
+        engine: 'MergeTree',
+        sorting_key: 'chain_key, seq',
+      },
       {
         name: 'convos_search',
         engine: 'ReplacingMergeTree',
@@ -72,7 +77,7 @@ describe('ensureSearchSchema (real ClickHouse harness)', () => {
   it('is idempotent — a second run against the existing database is a no-op', async () => {
     await expect(ensureSearchSchema(search.name)).resolves.toBeUndefined();
     const rows = await tables();
-    expect(rows.map((r) => r.name)).toEqual(['convos_search', 'messages_search']);
+    expect(rows.map((r) => r.name)).toEqual(['audit_log', 'convos_search', 'messages_search']);
   });
 
   it('rejects an invalid database identifier before touching the server', async () => {

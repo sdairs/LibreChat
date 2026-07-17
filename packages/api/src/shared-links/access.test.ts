@@ -40,7 +40,7 @@ const mockGetUserPrincipals = jest.fn();
 beforeAll(async () => {
   t = await createTestDb();
   injectTestDb(t.app);
-  dbMethods = createMethods(mongoose);
+  dbMethods = createMethods();
 
   aclService = new AccessControlService(mongoose);
   const originalMethods = aclService['_dbMethods'];

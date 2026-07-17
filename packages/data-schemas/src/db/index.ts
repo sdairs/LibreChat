@@ -7,7 +7,7 @@ export {
   withTransaction,
 } from './client';
 export type { Database, DbClient, DbTransaction, TenantDb } from './client';
-export { isUniqueViolation, stripNulls } from './docs';
+export { isUniqueViolation, stripNulls, toTimestamp } from './docs';
 export { getInsertTenantId, resolveTenantGuc, TenantIsolationError } from './tenant';
 export {
   APP_ROLE,
