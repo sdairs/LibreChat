@@ -6,31 +6,21 @@
  * not leak `meiliEnabled: true` into other test files that share the Jest
  * worker's `process.env`.
  *
- * This suite covers the `saveConvo` code path, which calls `findOneAndUpdate`
- * with `includeResultMetadata: true`. Mongoose then resolves the query to the raw
- * `{ value, ok, lastErrorObject }` wrapper, and the post hook must unwrap `value`
- * before invoking the indexing hook (regression test for conversation titles not
- * syncing to MeiliSearch).
+ * This suite covers the `saveConvo` search-sync path. `saveConvo` issues a
+ * `findOneAndUpdate` with `includeResultMetadata: true` (resolving to the raw
+ * `{ value, ok, lastErrorObject }` wrapper), unwraps `value`, and then calls
+ * `syncConversationToSearch` explicitly. These tests exercise that explicit
+ * helper directly (the sync is no longer driven by a mongoose post hook).
  */
 import mongoose from 'mongoose';
 import { EModelEndpoint } from 'librechat-data-provider';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import type { SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import type { SchemaWithMeiliMethods, MeiliSyncableDocument } from '~/models/plugins/mongoMeili';
 
 const MEILI_ENV_KEYS = ['SEARCH', 'MEILI_HOST', 'MEILI_MASTER_KEY'] as const;
 const savedMeiliEnv: Partial<Record<(typeof MEILI_ENV_KEYS)[number], string | undefined>> = {};
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-const waitForMock = async (mock: jest.Mock, timeoutMs = 2000): Promise<void> => {
-  const start = Date.now();
-  while (mock.mock.calls.length === 0) {
-    if (Date.now() - start > timeoutMs) {
-      return;
-    }
-    await wait(10);
-  }
-};
 
 const mockAddDocuments = jest.fn();
 const mockUpdateDocuments = jest.fn();
@@ -51,9 +41,10 @@ jest.mock('meilisearch', () => ({
   MeiliSearch: jest.fn().mockImplementation(() => ({ index: mockIndex })),
 }));
 
-describe('mongoMeili findOneAndUpdate with includeResultMetadata (saveConvo path)', () => {
+describe('syncConversationToSearch (saveConvo path)', () => {
   let mongoServer: MongoMemoryServer;
   let createConversationModel: (typeof import('~/models/convo'))['createConversationModel'];
+  let syncConversationToSearch: (typeof import('~/models/plugins/mongoMeili'))['syncConversationToSearch'];
   let conversationModel: SchemaWithMeiliMethods;
 
   beforeAll(async () => {
@@ -65,6 +56,7 @@ describe('mongoMeili findOneAndUpdate with includeResultMetadata (saveConvo path
     process.env.MEILI_MASTER_KEY = 'bar';
 
     ({ createConversationModel } = await import('~/models/convo'));
+    ({ syncConversationToSearch } = await import('~/models/plugins/mongoMeili'));
     mongoServer = await MongoMemoryServer.create();
     await mongoose.connect(mongoServer.getUri());
     conversationModel = createConversationModel(mongoose) as unknown as SchemaWithMeiliMethods;
@@ -91,14 +83,21 @@ describe('mongoMeili findOneAndUpdate with includeResultMetadata (saveConvo path
     mockGetDocument.mockReset();
   });
 
-  const updateTitle = (conversationId: string, user: string, title: string) =>
-    conversationModel.findOneAndUpdate(
+  const updateTitleAndSync = async (conversationId: string, user: string, title: string) => {
+    const result = await conversationModel.findOneAndUpdate(
       { conversationId, user },
       { $set: { title } },
       { new: true, upsert: true, includeResultMetadata: true },
     );
+    const doc = (result as unknown as { value: MeiliSyncableDocument | null }).value;
+    await syncConversationToSearch(
+      conversationModel as unknown as Parameters<typeof syncConversationToSearch>[0],
+      doc,
+    );
+    return doc;
+  };
 
-  test('re-indexes the updated title when the raw result wrapper is returned', async () => {
+  test('re-indexes the updated title from the unwrapped result document', async () => {
     const conversationId = new mongoose.Types.ObjectId().toString();
     const user = new mongoose.Types.ObjectId().toString();
     await conversationModel.create({
@@ -109,12 +108,8 @@ describe('mongoMeili findOneAndUpdate with includeResultMetadata (saveConvo path
     });
     mockAddDocuments.mockClear();
 
-    const result = await updateTitle(conversationId, user, 'Renamed Title');
+    await updateTitleAndSync(conversationId, user, 'Renamed Title');
 
-    // `includeResultMetadata: true` resolves to the raw wrapper, not the document.
-    expect((result as unknown as { value: unknown }).value).toBeTruthy();
-
-    await waitForMock(mockAddDocuments);
     expect(mockAddDocuments).toHaveBeenCalledWith(
       [expect.objectContaining({ conversationId, title: 'Renamed Title' })],
       { primaryKey: 'conversationId' },
@@ -125,13 +120,8 @@ describe('mongoMeili findOneAndUpdate with includeResultMetadata (saveConvo path
     const conversationId = new mongoose.Types.ObjectId().toString();
     const user = new mongoose.Types.ObjectId().toString();
 
-    await conversationModel.findOneAndUpdate(
-      { conversationId, user },
-      { $set: { title: 'Fresh Conversation', endpoint: EModelEndpoint.openAI } },
-      { new: true, upsert: true, includeResultMetadata: true },
-    );
+    await updateTitleAndSync(conversationId, user, 'Fresh Conversation');
 
-    await waitForMock(mockAddDocuments);
     expect(mockAddDocuments).toHaveBeenCalledWith(
       [expect.objectContaining({ conversationId, title: 'Fresh Conversation' })],
       { primaryKey: 'conversationId' },
@@ -142,8 +132,7 @@ describe('mongoMeili findOneAndUpdate with includeResultMetadata (saveConvo path
     const conversationId = new mongoose.Types.ObjectId().toString();
     const user = new mongoose.Types.ObjectId().toString();
 
-    await updateTitle(conversationId, user, 'Indexed Conversation');
-    await waitForMock(mockAddDocuments);
+    await updateTitleAndSync(conversationId, user, 'Indexed Conversation');
     await wait(50);
 
     const storedDoc = await conversationModel.collection.findOne({ conversationId });
@@ -162,9 +151,8 @@ describe('mongoMeili findOneAndUpdate with includeResultMetadata (saveConvo path
     mockAddDocuments.mockClear();
     mockGetDocument.mockResolvedValueOnce({ conversationId, title: 'Same Title' });
 
-    await updateTitle(conversationId, user, 'Same Title');
+    await updateTitleAndSync(conversationId, user, 'Same Title');
 
-    await wait(50);
     expect(mockGetDocument).toHaveBeenCalledWith(conversationId);
     expect(mockAddDocuments).not.toHaveBeenCalled();
     expect(mockUpdateDocuments).not.toHaveBeenCalled();
@@ -185,9 +173,8 @@ describe('mongoMeili findOneAndUpdate with includeResultMetadata (saveConvo path
       updatedAt: new Date(),
     });
 
-    await updateTitle(conversationId, user, 'Renamed Temporary Conversation');
+    await updateTitleAndSync(conversationId, user, 'Renamed Temporary Conversation');
 
-    await wait(50);
     expect(mockAddDocuments).not.toHaveBeenCalled();
     expect(mockUpdateDocuments).not.toHaveBeenCalled();
   });

@@ -1,5 +1,5 @@
 import type { AnyBulkWriteOperation, Model, MongooseBulkWriteOptions } from 'mongoose';
-import type { BulkWriteResult } from 'mongodb';
+import type { BulkWriteSummary } from '~/types';
 import { getTenantId, SYSTEM_TENANT_ID } from '~/config/tenantContext';
 import logger from '~/config/winston';
 
@@ -40,7 +40,7 @@ export async function tenantSafeBulkWrite<T>(
   model: Model<T>,
   ops: AnyBulkWriteOperation[],
   options?: MongooseBulkWriteOptions,
-): Promise<BulkWriteResult> {
+): Promise<BulkWriteSummary> {
   const tenantId = getTenantId();
 
   // Strip tenantId from update documents unconditionally — application code
@@ -65,15 +65,13 @@ export async function tenantSafeBulkWrite<T>(
 }
 
 /** Returned when all ops are dropped after sanitization. Single shared instance. */
-const EMPTY_BULK_RESULT = Object.freeze({
+const EMPTY_BULK_RESULT: BulkWriteSummary = Object.freeze({
   insertedCount: 0,
   matchedCount: 0,
   modifiedCount: 0,
   deletedCount: 0,
   upsertedCount: 0,
-  upsertedIds: {},
-  insertedIds: {},
-}) as unknown as BulkWriteResult;
+});
 
 /** Strips tenantId from update documents. Returns null if the op becomes empty. */
 function sanitizeBulkOp(op: AnyBulkWriteOperation): AnyBulkWriteOperation | null {

@@ -7,7 +7,7 @@ import type {
   DeleteResult,
   Model,
 } from 'mongoose';
-import type { AclEntry, IAclEntry } from '~/types';
+import type { AclEntry, BulkWriteSummary, IAclEntry } from '~/types';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { MAX_PERM_BITS } from '~/common/permissions';
 
@@ -146,7 +146,7 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
   bulkWriteAclEntries: (
     ops: AnyBulkWriteOperation<AclEntry>[],
     options?: { session?: ClientSession },
-  ) => Promise<import('mongodb').BulkWriteResult>;
+  ) => Promise<BulkWriteSummary>;
   findPublicResourceIds: (
     resourceType: string,
     requiredPermissions: number,
@@ -527,7 +527,7 @@ export function createAclEntryMethods(mongoose: typeof import('mongoose')): {
   async function bulkWriteAclEntries(
     ops: AnyBulkWriteOperation<AclEntry>[],
     options?: { session?: ClientSession },
-  ): Promise<import('mongodb').BulkWriteResult> {
+  ): Promise<BulkWriteSummary> {
     const AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
     return tenantSafeBulkWrite(AclEntry, ops as AnyBulkWriteOperation[], options || {});
   }

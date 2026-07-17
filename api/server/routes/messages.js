@@ -69,7 +69,7 @@ router.get('/', async (req, res) => {
 
       const dbMessages = await db.getMessages({
         user,
-        messageId: { $in: messageIds },
+        messageIds,
       });
 
       const dbMessageMap = {};

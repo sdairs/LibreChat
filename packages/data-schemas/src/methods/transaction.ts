@@ -1,7 +1,24 @@
-import type { FilterQuery, Model, Types } from 'mongoose';
-import type { IBalance, IBalanceUpdate, TransactionData } from '~/types';
+import type { Model, Types } from 'mongoose';
+import type { DeleteResultSummary, IBalance, IBalanceUpdate, TransactionData } from '~/types';
 import type { ITransaction } from '~/schema/transaction';
 import logger from '~/config/winston';
+
+/** Filter for querying a user's transactions. */
+export interface TransactionQueryFilter {
+  user?: string;
+  context?: string;
+  conversationId?: string;
+}
+
+/** Filter for deleting transaction ledger rows. */
+export interface TransactionDeleteFilter {
+  user?: string;
+}
+
+/** Filter for deleting balance rows. */
+export interface BalanceDeleteFilter {
+  user?: string | Types.ObjectId;
+}
 
 const cancelRate = 1.15;
 
@@ -84,11 +101,9 @@ export function createTransactionMethods(
   bulkInsertTransactions: (docs: TransactionData[]) => Promise<void>;
   findBalanceByUser: (user: string) => Promise<IBalance | null>;
   upsertBalanceFields: (user: string, fields: IBalanceUpdate) => Promise<IBalance | null>;
-  getTransactions: (filter: FilterQuery<ITransaction>) => Promise<ITransaction[]>;
-  deleteTransactions: (
-    filter: FilterQuery<ITransaction>,
-  ) => Promise<import('mongodb').DeleteResult>;
-  deleteBalances: (filter: FilterQuery<IBalance>) => Promise<import('mongodb').DeleteResult>;
+  getTransactions: (filter: TransactionQueryFilter) => Promise<ITransaction[]>;
+  deleteTransactions: (filter: TransactionDeleteFilter) => Promise<DeleteResultSummary>;
+  deleteBalances: (filter: BalanceDeleteFilter) => Promise<DeleteResultSummary>;
   createTransaction: (_txData: TxData) => Promise<TransactionResult | undefined>;
   createAutoRefillTransaction: (txData: TxData) => Promise<
     | {
@@ -414,7 +429,7 @@ export function createTransactionMethods(
   /**
    * Queries and retrieves transactions based on a given filter.
    */
-  async function getTransactions(filter: FilterQuery<ITransaction>): Promise<ITransaction[]> {
+  async function getTransactions(filter: TransactionQueryFilter): Promise<ITransaction[]> {
     try {
       const Transaction = mongoose.models.Transaction;
       return await Transaction.find(filter).lean<ITransaction[]>();
@@ -445,16 +460,14 @@ export function createTransactionMethods(
 
   /** Deletes transactions matching a filter. */
   async function deleteTransactions(
-    filter: FilterQuery<ITransaction>,
-  ): Promise<import('mongodb').DeleteResult> {
+    filter: TransactionDeleteFilter,
+  ): Promise<DeleteResultSummary> {
     const Transaction = mongoose.models.Transaction;
     return Transaction.deleteMany(filter);
   }
 
   /** Deletes balance records matching a filter. */
-  async function deleteBalances(
-    filter: FilterQuery<IBalance>,
-  ): Promise<import('mongodb').DeleteResult> {
+  async function deleteBalances(filter: BalanceDeleteFilter): Promise<DeleteResultSummary> {
     const Balance = mongoose.models.Balance as Model<IBalance>;
     return Balance.deleteMany(filter);
   }

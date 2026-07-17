@@ -1,25 +1,37 @@
 import { RetentionMode } from 'librechat-data-provider';
 import type { FilterQuery, Model, SortOrder } from 'mongoose';
-import type { DeleteResult } from 'mongoose';
-import type { AppConfig, IChatProjectDocument, IConversation } from '~/types';
+import type {
+  AppConfig,
+  BulkWriteSummary,
+  DeleteResultSummary,
+  IChatProjectDocument,
+  IConversation,
+} from '~/types';
 import type { MessageMethods } from './message';
 import {
   refreshChatProjectStatsForUser,
   updateChatProjectLastConversationForUser,
 } from './chatProject';
 import { buildRetentionVisibilityFilter, createFallbackRetentionDate } from '~/utils/retention';
+import type { MeiliSyncableDocument } from '~/models/plugins/mongoMeili';
+import { removeConversationsFromSearch, syncConversationToSearch } from '~/models/plugins/mongoMeili';
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { isValidObjectIdString } from '~/utils/objectId';
 import { decrementTagCounts } from './conversationTag';
 import logger from '~/config/winston';
 
+/** Typed filter for deleting conversations. Translated to a Mongo query internally. */
+export interface ConversationDeleteFilter {
+  conversationId?: string;
+}
+
 export interface ConversationMethods {
   getConvoFiles(conversationId: string): Promise<string[]>;
   searchConversation(conversationId: string): Promise<IConversation | null>;
   deleteNullOrEmptyConversations(): Promise<{
-    conversations: { deletedCount?: number };
-    messages: { deletedCount?: number };
+    conversations: DeleteResultSummary;
+    messages: DeleteResultSummary;
   }>;
   saveConvo(
     ctx: { userId: string; isTemporary?: boolean; interfaceConfig?: AppConfig['interfaceConfig'] },
@@ -31,7 +43,7 @@ export interface ConversationMethods {
       createdAtOnInsert?: Date;
     },
   ): Promise<IConversation | { message: string } | null>;
-  bulkSaveConvos(conversations: Array<Record<string, unknown>>): Promise<unknown>;
+  bulkSaveConvos(conversations: Array<Record<string, unknown>>): Promise<BulkWriteSummary>;
   getConvosByCursor(
     user: string,
     options?: {
@@ -63,8 +75,8 @@ export interface ConversationMethods {
   getConvoTitle(user: string, conversationId: string): Promise<string | null>;
   deleteConvos(
     user: string,
-    filter: FilterQuery<IConversation>,
-  ): Promise<DeleteResult & { messages: DeleteResult; conversationIds: string[] }>;
+    filter?: ConversationDeleteFilter,
+  ): Promise<DeleteResultSummary & { messages: DeleteResultSummary; conversationIds: string[] }>;
 }
 
 export function createConversationMethods(
@@ -136,7 +148,7 @@ export function createConversationMethods(
     try {
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
       const { deleteMessages } = getMessageMethods();
-      const filter = {
+      const filter: FilterQuery<IConversation> = {
         $or: [
           { conversationId: null },
           { conversationId: '' },
@@ -144,8 +156,9 @@ export function createConversationMethods(
         ],
       };
 
+      await removeConversationsFromSearch(Conversation, filter);
       const result = await Conversation.deleteMany(filter);
-      const messageDeleteResult = await deleteMessages(filter);
+      const messageDeleteResult = await deleteMessages({ nullOrEmptyConversationId: true });
 
       logger.info(
         `[deleteNullOrEmptyConversations] Deleted ${result.deletedCount} conversations and ${messageDeleteResult.deletedCount} messages`,
@@ -334,6 +347,11 @@ export function createConversationMethods(
         );
         conversation.isTemporary = false;
       }
+
+      await syncConversationToSearch(
+        Conversation,
+        conversation as unknown as MeiliSyncableDocument,
+      );
 
       const newChatProjectId = conversation.chatProjectId ?? null;
       const projectMembershipChanged = previousChatProjectId !== newChatProjectId;
@@ -743,11 +761,11 @@ export function createConversationMethods(
   /**
    * Deletes conversations and their associated messages for a given user and filter.
    */
-  async function deleteConvos(user: string, filter: FilterQuery<IConversation>) {
+  async function deleteConvos(user: string, filter: ConversationDeleteFilter = {}) {
     try {
       const Conversation = mongoose.models.Conversation as Model<IConversation>;
       const { deleteMessages } = getMessageMethods();
-      const userFilter = { ...filter, user };
+      const userFilter: FilterQuery<IConversation> = { ...filter, user };
       const conversations = await Conversation.find(userFilter).select(
         'conversationId chatProjectId tags',
       );
@@ -777,6 +795,7 @@ export function createConversationMethods(
         throw new Error('Conversation not found or already deleted.');
       }
 
+      await removeConversationsFromSearch(Conversation, userFilter);
       const deleteConvoResult = await Conversation.deleteMany(userFilter);
       const deleted = deleteConvoResult.deletedCount > 0;
 
@@ -799,10 +818,10 @@ export function createConversationMethods(
        * `conversationIds` that downstream cleanup (e.g. agent-checkpoint pruning)
        * needs, with no way to recover them on retry (the query finds nothing).
        */
-      let deleteMessagesResult: DeleteResult = { acknowledged: false, deletedCount: 0 };
+      let deleteMessagesResult: DeleteResultSummary = { acknowledged: false, deletedCount: 0 };
       try {
         deleteMessagesResult = await deleteMessages({
-          conversationId: { $in: conversationIds },
+          conversationIds,
           user,
         });
       } catch (error) {

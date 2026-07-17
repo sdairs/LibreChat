@@ -968,7 +968,7 @@ describe('Conversation Operations', () => {
       expect(result?.deletedCount).toBe(1);
       expect(result?.messages.deletedCount).toBe(5);
       expect(deleteMessages).toHaveBeenCalledWith({
-        conversationId: { $in: [mockConversationData.conversationId] },
+        conversationIds: [mockConversationData.conversationId],
         user: 'user123',
       });
 

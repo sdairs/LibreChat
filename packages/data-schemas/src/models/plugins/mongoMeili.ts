@@ -6,7 +6,6 @@ import type {
   FilterQuery,
   Document,
   Schema,
-  Query,
   Types,
   Model,
 } from 'mongoose';
@@ -51,6 +50,22 @@ interface _DocumentWithMeiliIndex extends Document {
 }
 
 export type DocumentWithMeiliIndex = _DocumentWithMeiliIndex & IConversation & Partial<IMessage>;
+
+/**
+ * Minimal hydrated-document shape the explicit search-sync helpers operate on.
+ * Both Message and Conversation documents satisfy it, so the DAL can pass either
+ * without the heavier `DocumentWithMeiliIndex` intersection.
+ */
+export interface MeiliSyncableDocument extends Document {
+  _meiliIndex?: boolean;
+  unfinished?: boolean;
+  isTemporary?: boolean;
+  expiredAt?: Date | null;
+  conversationId?: string;
+  messageId?: string;
+  title?: string;
+  content?: unknown;
+}
 
 export interface SchemaWithMeiliMethods extends Model<DocumentWithMeiliIndex> {
   syncWithMeili(): Promise<void>;
@@ -116,12 +131,12 @@ const hasActiveExpiration = (expiredAt?: Date | null): boolean =>
  * `$locals` carries the pre-save answer into post hooks after Mongoose mutates
  * document state.
  */
-const hasExplicitTemporaryFlag = (doc: DocumentWithMeiliIndex): boolean =>
+const hasExplicitTemporaryFlag = (doc: MeiliSyncableDocument): boolean =>
   typeof doc.$locals?.[explicitTemporaryFlagKey] === 'boolean'
     ? (doc.$locals[explicitTemporaryFlagKey] as boolean)
     : doc.isTemporary != null && !doc.$isDefault('isTemporary');
 
-const captureExplicitTemporaryFlag = (doc: DocumentWithMeiliIndex): void => {
+const captureExplicitTemporaryFlag = (doc: MeiliSyncableDocument): void => {
   doc.$locals[explicitTemporaryFlagKey] = doc.isTemporary != null && !doc.$isDefault('isTemporary');
 };
 
@@ -130,7 +145,7 @@ const captureExplicitTemporaryFlag = (doc: DocumentWithMeiliIndex): void => {
  * plus legacy permanent records that have no retention deadline. Legacy records
  * with an expiration are treated as temporary and stay out of search.
  */
-const isIndexableDocument = (doc: DocumentWithMeiliIndex): boolean =>
+const isIndexableDocument = (doc: MeiliSyncableDocument): boolean =>
   (doc.isTemporary === false &&
     hasExplicitTemporaryFlag(doc) &&
     hasActiveExpiration(doc.expiredAt)) ||
@@ -621,7 +636,6 @@ const createMeiliMongooseModel = ({
  * @param options.syncDelayMs - Delay between batches in milliseconds.
  */
 export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): void {
-  const mongoose = options.mongoose;
   validateOptions(options);
 
   // Add _meiliIndex field to the schema to track if a document has been indexed in MeiliSearch.
@@ -736,104 +750,249 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
   schema.post('deleteOne', function (doc: DocumentWithMeiliIndex, next) {
     doc.postRemoveHook?.(next);
   });
+}
 
-  // Pre-deleteMany hook: remove corresponding documents from MeiliSearch when multiple documents are deleted.
-  schema.pre('deleteMany', async function (next) {
-    if (!meiliEnabled) {
-      return next();
-    }
+/**
+ * Lazily-created shared MeiliSearch client for the explicit DAL sync helpers.
+ * Equivalent to the per-plugin client — same host/key from the environment.
+ */
+let sharedSearchClient: MeiliSearch | null = null;
 
+const getSearchClient = (): MeiliSearch | null => {
+  if (!meiliEnabled) {
+    return null;
+  }
+  if (!sharedSearchClient) {
+    sharedSearchClient = new MeiliSearch({
+      host: process.env.MEILI_HOST as string,
+      apiKey: process.env.MEILI_MASTER_KEY as string,
+    });
+  }
+  return sharedSearchClient;
+};
+
+/** Collects the schema attributes flagged for indexing, always including `user`. */
+const collectAttributesToIndex = (schema: Schema): string[] => {
+  const attributes = Object.entries(schema.obj).reduce<string[]>((results, [key, value]) => {
+    const schemaValue = value as { meiliIndex?: boolean };
+    return schemaValue.meiliIndex ? [...results, key] : results;
+  }, []);
+  if (schema.obj.user && !attributes.includes('user')) {
+    attributes.push('user');
+  }
+  return attributes;
+};
+
+/** Preprocesses a plain document for indexing (pipe-escaping + content flattening). */
+const preprocessForIndex = (
+  source: Record<string, unknown>,
+  attributesToIndex: string[],
+): Record<string, unknown> => {
+  const object = _.omitBy(_.pick(source, attributesToIndex), (_v, k) => k.startsWith('$'));
+
+  if (
+    object.conversationId &&
+    typeof object.conversationId === 'string' &&
+    object.conversationId.includes('|')
+  ) {
+    object.conversationId = object.conversationId.replace(/\|/g, '--');
+  }
+
+  if (object.content && Array.isArray(object.content)) {
+    object.text = parseTextParts(object.content, false, { includeSteer: true });
+    delete object.content;
+  }
+
+  return object;
+};
+
+/**
+ * Indexes a single document, mirroring the previous `postSaveHook` decision:
+ * update in place when already indexed, otherwise add (with retry). Documents
+ * failing the retention/temporary visibility filter are removed or skipped.
+ * Never throws — search sync is best-effort and must not fail the DB write.
+ */
+const indexDocument = async (
+  model: Model<MeiliSyncableDocument>,
+  index: Index<MeiliIndexable>,
+  primaryKey: string,
+  attributesToIndex: string[],
+  doc: MeiliSyncableDocument,
+): Promise<void> => {
+  const primaryValue = String(doc[primaryKey as keyof MeiliSyncableDocument]);
+  const docId = doc._id as Types.ObjectId;
+
+  if (doc._meiliIndex) {
     try {
-      const conditions = (this as Query<unknown, unknown>).getQuery();
-      const { batchSize, delayMs } = syncOptions;
-
-      if (Object.prototype.hasOwnProperty.call(schema.obj, 'messages')) {
-        const convoIndex = client.index('convos');
-        const deletedConvos = await mongoose
-          .model('Conversation')
-          .find(conditions as FilterQuery<unknown>)
-          .select('conversationId')
-          .lean();
-
-        // Process deletions in batches
-        await processBatch(deletedConvos, batchSize, delayMs, async (batch) => {
-          const promises = batch.map((convo: Record<string, unknown>) =>
-            convoIndex.deleteDocument(convo.conversationId as string),
-          );
-          await Promise.all(promises);
-        });
+      if (!isIndexableDocument(doc)) {
+        await index.deleteDocument(primaryValue);
+        await model.updateOne({ _id: docId }, { $set: { _meiliIndex: false } });
+        return;
       }
-
-      if (Object.prototype.hasOwnProperty.call(schema.obj, 'messageId')) {
-        const messageIndex = client.index('messages');
-        const deletedMessages = await mongoose
-          .model('Message')
-          .find(conditions as FilterQuery<unknown>)
-          .select('messageId')
-          .lean();
-
-        // Process deletions in batches
-        await processBatch(deletedMessages, batchSize, delayMs, async (batch) => {
-          const promises = batch.map((message: Record<string, unknown>) =>
-            messageIndex.deleteDocument(message.messageId as string),
-          );
-          await Promise.all(promises);
-        });
-      }
-      return next();
+      const object = preprocessForIndex(doc.toJSON(), attributesToIndex);
+      await index.updateDocuments([object], { primaryKey });
     } catch (error) {
-      if (meiliEnabled) {
-        logger.error(
-          '[MeiliMongooseModel.deleteMany] There was an issue deleting conversation indexes upon deletion. Next startup may trigger syncing.',
-          error,
-        );
-      }
-      return next();
+      logger.error('[indexDocument] Error updating document in Meili:', error);
     }
-  });
+    return;
+  }
 
-  // Post-findOneAndUpdate hook
-  schema.post(
-    'findOneAndUpdate',
-    async function (
-      res: DocumentWithMeiliIndex | { value: DocumentWithMeiliIndex | null } | null,
-      next: CallbackWithoutResultAndOptionalError,
-    ) {
-      if (!meiliEnabled) {
-        return next();
+  if (!isIndexableDocument(doc)) {
+    return;
+  }
+
+  const object = preprocessForIndex(doc.toJSON(), attributesToIndex);
+  const maxRetries = 3;
+  let retryCount = 0;
+
+  while (retryCount < maxRetries) {
+    try {
+      await index.addDocuments([object], { primaryKey });
+      break;
+    } catch (error) {
+      retryCount++;
+      if (retryCount >= maxRetries) {
+        logger.error('[indexDocument] Error adding document to Meili after retries:', error);
+        return;
       }
+      await new Promise((resolve) => setTimeout(resolve, Math.pow(2, retryCount) * 1000));
+    }
+  }
 
-      // `saveConvo` issues `findOneAndUpdate` with `includeResultMetadata: true`, so
-      // the hook receives the raw `{ value, ok, lastErrorObject }` result instead of
-      // the document. Unwrap `value` so indexing runs for that path too.
-      const doc = res instanceof mongoose.Document ? res : (res?.value ?? null);
+  try {
+    // eslint-disable-next-line no-restricted-syntax -- _meiliIndex is internal bookkeeping, not tenant-scoped data
+    await model.collection.updateOne({ _id: docId }, { $set: { _meiliIndex: true } });
+  } catch (error) {
+    logger.error('[indexDocument] Error updating _meiliIndex field:', error);
+  }
+};
 
-      if (!doc || doc.unfinished) {
-        return next();
-      }
+/** Removes documents matching a Mongo query from a search index, in batches. */
+const removeFromSearch = async (
+  model: Model<MeiliSyncableDocument>,
+  index: Index<MeiliIndexable>,
+  primaryKey: string,
+  conditions: FilterQuery<unknown>,
+): Promise<void> => {
+  try {
+    const { batchSize, delayMs } = getSyncConfig();
+    const docs = await model
+      .find(conditions)
+      .select(primaryKey)
+      .lean<Array<Record<string, unknown>>>();
 
-      let meiliDoc: Record<string, unknown> | undefined;
-      if (doc.messages) {
-        try {
-          meiliDoc = await client.index('convos').getDocument(doc.conversationId as string);
-        } catch (error: unknown) {
-          logger.debug(
-            '[MeiliMongooseModel.findOneAndUpdate] Convo not found in MeiliSearch and will index ' +
-              doc.conversationId,
-            error as Record<string, unknown>,
-          );
-        }
-      }
+    await processBatch(docs, batchSize, delayMs, async (batch) => {
+      await Promise.all(batch.map((doc) => index.deleteDocument(String(doc[primaryKey]))));
+    });
+  } catch (error) {
+    logger.error(
+      '[removeFromSearch] Error deleting search indexes on delete. Next reconciliation may re-sync.',
+      error,
+    );
+  }
+};
 
-      if (meiliDoc && meiliDoc.title === doc.title) {
-        return next();
-      }
+/**
+ * Indexes saved message documents. Called explicitly by the message DAL after a
+ * write, replacing the former post-`findOneAndUpdate` mongoose hook.
+ */
+export async function syncMessagesToSearch(
+  model: Model<IMessage>,
+  docs: Array<MeiliSyncableDocument | null | undefined>,
+): Promise<void> {
+  const index = getSearchClient()?.index<MeiliIndexable>('messages');
+  if (!index) {
+    return;
+  }
+  const attributesToIndex = collectAttributesToIndex(model.schema);
+  for (const doc of docs) {
+    if (!doc || doc.unfinished) {
+      continue;
+    }
+    await indexDocument(
+      model as unknown as Model<MeiliSyncableDocument>,
+      index,
+      'messageId',
+      attributesToIndex,
+      doc,
+    );
+  }
+}
 
-      if (typeof doc.postSaveHook === 'function') {
-        return doc.postSaveHook(next);
-      }
+/**
+ * Indexes a saved conversation document, preserving the title-unchanged skip
+ * optimization from the former post-`findOneAndUpdate` hook.
+ */
+export async function syncConversationToSearch(
+  model: Model<IConversation>,
+  doc: MeiliSyncableDocument | null | undefined,
+): Promise<void> {
+  const index = getSearchClient()?.index<MeiliIndexable>('convos');
+  if (!index || !doc || doc.unfinished) {
+    return;
+  }
 
-      return next();
-    },
+  let meiliDoc: Record<string, unknown> | undefined;
+  try {
+    meiliDoc = await index.getDocument(String(doc.conversationId));
+  } catch (error: unknown) {
+    logger.debug(
+      `[syncConversationToSearch] Convo not found in MeiliSearch and will index ${doc.conversationId}`,
+      error as Record<string, unknown>,
+    );
+  }
+
+  if (meiliDoc && meiliDoc.title === doc.title) {
+    return;
+  }
+
+  const attributesToIndex = collectAttributesToIndex(model.schema);
+  await indexDocument(
+    model as unknown as Model<MeiliSyncableDocument>,
+    index,
+    'conversationId',
+    attributesToIndex,
+    doc,
+  );
+}
+
+/**
+ * Removes messages matching a Mongo query from the search index. Must be called
+ * BEFORE the documents are deleted from MongoDB (mirrors the former
+ * pre-`deleteMany` hook, which ran while the rows still existed).
+ */
+export async function removeMessagesFromSearch(
+  model: Model<IMessage>,
+  conditions: FilterQuery<IMessage>,
+): Promise<void> {
+  const index = getSearchClient()?.index<MeiliIndexable>('messages');
+  if (!index) {
+    return;
+  }
+  await removeFromSearch(
+    model as unknown as Model<MeiliSyncableDocument>,
+    index,
+    'messageId',
+    conditions,
+  );
+}
+
+/**
+ * Removes conversations matching a Mongo query from the search index. Must be
+ * called BEFORE the documents are deleted from MongoDB.
+ */
+export async function removeConversationsFromSearch(
+  model: Model<IConversation>,
+  conditions: FilterQuery<IConversation>,
+): Promise<void> {
+  const index = getSearchClient()?.index<MeiliIndexable>('convos');
+  if (!index) {
+    return;
+  }
+  await removeFromSearch(
+    model as unknown as Model<MeiliSyncableDocument>,
+    index,
+    'conversationId',
+    conditions,
   );
 }

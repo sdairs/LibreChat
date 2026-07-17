@@ -1,6 +1,8 @@
 import { RetentionMode } from 'librechat-data-provider';
-import type { DeleteResult, FilterQuery, Model } from 'mongoose';
-import type { AppConfig, IMessage } from '~/types';
+import type { FilterQuery, Model } from 'mongoose';
+import type { AppConfig, BulkWriteSummary, DeleteResultSummary, IMessage } from '~/types';
+import type { MeiliSyncableDocument } from '~/models/plugins/mongoMeili';
+import { syncMessagesToSearch, removeMessagesFromSearch } from '~/models/plugins/mongoMeili';
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { createFallbackRetentionDate } from '~/utils/retention';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
@@ -14,6 +16,73 @@ interface MessageQueryOptions {
   sort?: Record<string, 1 | -1> | false;
 }
 
+/** Typed filter for reading messages. Translated to a Mongo query internally. */
+export interface MessageQueryFilter {
+  user?: string;
+  conversationId?: string;
+  messageId?: string;
+  messageIds?: string[];
+  parentMessageId?: string;
+}
+
+/** Typed filter for deleting messages. Translated to a Mongo query internally. */
+export interface MessageDeleteFilter {
+  user?: string;
+  conversationId?: string;
+  conversationIds?: string[];
+  messageId?: string;
+  unfinished?: boolean;
+  /** Matches messages whose `conversationId` is null, empty, or absent. */
+  nullOrEmptyConversationId?: boolean;
+}
+
+/** Builds a Mongo query from a read filter. */
+function toMessageQuery(filter: MessageQueryFilter): FilterQuery<IMessage> {
+  const query: FilterQuery<IMessage> = {};
+  if (filter.user != null) {
+    query.user = filter.user;
+  }
+  if (filter.conversationId != null) {
+    query.conversationId = filter.conversationId;
+  }
+  if (filter.parentMessageId != null) {
+    query.parentMessageId = filter.parentMessageId;
+  }
+  if (filter.messageIds != null) {
+    query.messageId = { $in: filter.messageIds };
+  } else if (filter.messageId != null) {
+    query.messageId = filter.messageId;
+  }
+  return query;
+}
+
+/** Builds a Mongo query from a delete filter. */
+function toMessageDeleteQuery(filter: MessageDeleteFilter): FilterQuery<IMessage> {
+  const query: FilterQuery<IMessage> = {};
+  if (filter.user != null) {
+    query.user = filter.user;
+  }
+  if (filter.conversationIds != null) {
+    query.conversationId = { $in: filter.conversationIds };
+  } else if (filter.conversationId != null) {
+    query.conversationId = filter.conversationId;
+  }
+  if (filter.messageId != null) {
+    query.messageId = filter.messageId;
+  }
+  if (filter.unfinished != null) {
+    query.unfinished = filter.unfinished;
+  }
+  if (filter.nullOrEmptyConversationId) {
+    query.$or = [
+      { conversationId: null },
+      { conversationId: '' },
+      { conversationId: { $exists: false } },
+    ];
+  }
+  return query;
+}
+
 export interface MessageMethods {
   saveMessage(
     ctx: { userId: string; isTemporary?: boolean; interfaceConfig?: AppConfig['interfaceConfig'] },
@@ -23,7 +92,7 @@ export interface MessageMethods {
   bulkSaveMessages(
     messages: Array<Partial<IMessage>>,
     overrideTimestamp?: boolean,
-  ): Promise<unknown>;
+  ): Promise<BulkWriteSummary>;
   recordMessage(params: {
     user: string;
     endpoint?: string;
@@ -41,15 +110,15 @@ export interface MessageMethods {
   deleteMessagesSince(
     userId: string,
     params: { messageId: string; conversationId: string },
-  ): Promise<DeleteResult>;
+  ): Promise<DeleteResultSummary | undefined>;
   getMessages(
-    filter: FilterQuery<IMessage>,
+    filter: MessageQueryFilter,
     select?: string,
     options?: MessageQueryOptions,
   ): Promise<IMessage[]>;
   getMessage(params: { user: string; messageId: string }): Promise<IMessage | null>;
   getMessagesByCursor(
-    filter: FilterQuery<IMessage>,
+    filter: MessageQueryFilter,
     options?: {
       sortField?: string;
       sortOrder?: 1 | -1;
@@ -59,10 +128,10 @@ export interface MessageMethods {
   ): Promise<{ messages: IMessage[]; nextCursor: string | null }>;
   searchMessages(
     query: string,
-    searchOptions: Partial<IMessage>,
+    searchOptions: Record<string, unknown>,
     hydrate?: boolean,
   ): Promise<unknown>;
-  deleteMessages(filter: FilterQuery<IMessage>): Promise<DeleteResult>;
+  deleteMessages(filter: MessageDeleteFilter): Promise<DeleteResultSummary>;
 }
 
 export function createMessageMethods(mongoose: typeof import('mongoose')): MessageMethods {
@@ -153,6 +222,8 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         message.isTemporary = false;
       }
 
+      await syncMessagesToSearch(Message, [message as unknown as MeiliSyncableDocument]);
+
       return message.toObject();
     } catch (err: unknown) {
       logger.error('Error saving message:', err);
@@ -240,10 +311,12 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         ...rest,
       };
 
-      return await Message.findOneAndUpdate({ user, messageId }, message, {
+      const recorded = await Message.findOneAndUpdate({ user, messageId }, message, {
         upsert: true,
         new: true,
       });
+      await syncMessagesToSearch(Message, [recorded as unknown as MeiliSyncableDocument]);
+      return recorded;
     } catch (err) {
       logger.error('Error recording message:', err);
       throw err;
@@ -285,6 +358,8 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
         throw new Error('Message not found or user not authorized.');
       }
 
+      await syncMessagesToSearch(Message, [updatedMessage as unknown as MeiliSyncableDocument]);
+
       return {
         messageId: updatedMessage.messageId,
         conversationId: updatedMessage.conversationId,
@@ -317,10 +392,13 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
       const message = await Message.findOne({ messageId, user: userId }).lean<IMessage>();
 
       if (message) {
-        const query = Message.find({ conversationId, user: userId });
-        return await query.deleteMany({
+        const deleteQuery: FilterQuery<IMessage> = {
+          conversationId,
+          user: userId,
           createdAt: { $gt: message.createdAt },
-        });
+        };
+        await removeMessagesFromSearch(Message, deleteQuery);
+        return await Message.deleteMany(deleteQuery);
       }
       return undefined;
     } catch (err) {
@@ -333,13 +411,13 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
    * Retrieves messages from the database.
    */
   async function getMessages(
-    filter: FilterQuery<IMessage>,
+    filter: MessageQueryFilter,
     select?: string,
     options: MessageQueryOptions = {},
   ) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      const query = Message.find(filter);
+      const query = Message.find(toMessageQuery(filter));
       if (select) {
         query.select(select);
       }
@@ -373,10 +451,12 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
   /**
    * Deletes messages from the database.
    */
-  async function deleteMessages(filter: FilterQuery<IMessage>) {
+  async function deleteMessages(filter: MessageDeleteFilter) {
     try {
       const Message = mongoose.models.Message as Model<IMessage>;
-      return await Message.deleteMany(filter);
+      const query = toMessageDeleteQuery(filter);
+      await removeMessagesFromSearch(Message, query);
+      return await Message.deleteMany(query);
     } catch (err) {
       logger.error('Error deleting messages:', err);
       throw err;
@@ -387,7 +467,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
    * Retrieves paginated messages with custom sorting and cursor support.
    */
   async function getMessagesByCursor(
-    filter: FilterQuery<IMessage>,
+    filter: MessageQueryFilter,
     options: {
       sortField?: string;
       sortOrder?: 1 | -1;
@@ -397,7 +477,7 @@ export function createMessageMethods(mongoose: typeof import('mongoose')): Messa
   ) {
     const Message = mongoose.models.Message as Model<IMessage>;
     const { sortField = 'createdAt', sortOrder = -1, limit = 25, cursor } = options;
-    const queryFilter = { ...filter };
+    const queryFilter: FilterQuery<IMessage> = toMessageQuery(filter);
     if (cursor) {
       queryFilter[sortField] = sortOrder === 1 ? { $gt: cursor } : { $lt: cursor };
     }
