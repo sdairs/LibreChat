@@ -223,7 +223,7 @@ function messageQueryFinal(client: ClickHouseClient, userId: string, q: string) 
     client
       .query({
         query: `SELECT message_id AS id FROM ${DB}.messages_search FINAL
-WHERE tenant_id = {t:String} AND user_id = {u:UUID} AND hasAnyTokens(lowerUTF8(text), lowerUTF8({q:String}))
+WHERE tenant_id = {t:String} AND user_id = {u:UUID} AND hasAnyTokens(text, {q:String})
 ORDER BY updated_at DESC
 LIMIT {n:UInt32}`,
         query_params: { t: TENANT, u: userId, q, n: HIT_LIMIT },
@@ -239,7 +239,7 @@ function messageQueryNoFinal(client: ClickHouseClient, userId: string, q: string
       .query({
         query: `SELECT message_id AS id, argMax(is_deleted, updated_at) AS del, max(updated_at) AS u
 FROM ${DB}.messages_search
-WHERE tenant_id = {t:String} AND user_id = {u:UUID} AND hasAnyTokens(lowerUTF8(text), lowerUTF8({q:String}))
+WHERE tenant_id = {t:String} AND user_id = {u:UUID} AND hasAnyTokens(text, {q:String})
 GROUP BY message_id
 HAVING del = 0
 ORDER BY u DESC
@@ -256,7 +256,7 @@ function convoQueryFinal(client: ClickHouseClient, userId: string, q: string) {
     client
       .query({
         query: `SELECT conversation_id AS id FROM ${DB}.convos_search FINAL
-WHERE tenant_id = {t:String} AND user_id = {u:UUID} AND hasAnyTokens(lowerUTF8(title), lowerUTF8({q:String}))
+WHERE tenant_id = {t:String} AND user_id = {u:UUID} AND hasAnyTokens(title, {q:String})
 ORDER BY updated_at DESC
 LIMIT {n:UInt32}`,
         query_params: { t: TENANT, u: userId, q, n: HIT_LIMIT },
@@ -329,7 +329,7 @@ function ddl(): string[] {
     text            String,
     updated_at      DateTime64(3),
     is_deleted      UInt8 DEFAULT 0,
-    INDEX idx_text text TYPE text(tokenizer = splitByNonAlpha) GRANULARITY 1
+    INDEX idx_text text TYPE text(tokenizer = splitByNonAlpha, preprocessor = lowerUTF8(text)) GRANULARITY 1
 )
 ENGINE = ReplacingMergeTree(updated_at, is_deleted)
 ORDER BY (tenant_id, user_id, conversation_id, message_id)`,
@@ -342,7 +342,7 @@ ORDER BY (tenant_id, user_id, conversation_id, message_id)`,
     tags            Array(String),
     updated_at      DateTime64(3),
     is_deleted      UInt8 DEFAULT 0,
-    INDEX idx_title title TYPE text(tokenizer = splitByNonAlpha) GRANULARITY 1
+    INDEX idx_title title TYPE text(tokenizer = splitByNonAlpha, preprocessor = lowerUTF8(title)) GRANULARITY 1
 )
 ENGINE = ReplacingMergeTree(updated_at, is_deleted)
 ORDER BY (tenant_id, user_id, conversation_id)`,

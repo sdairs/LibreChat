@@ -13,13 +13,13 @@ export interface SearchIndexOptions {
 /**
  * Runs the common id-lookup against a search table: FINAL-deduped, scoped by the
  * explicit `(tenant_id, user_id)` predicate (CH has no RLS — every query carries
- * both, mirroring the PG-side rule), matched via `hasAnyTokens` over
- * `lowerUTF8`-folded haystack and needle so search stays case-insensitive
- * (Meilisearch parity — `hasAnyTokens` alone is case-sensitive), ordered by
- * recency. Case folding makes the text skip-index inapplicable, but the primary
- * key already prunes the scan to the `(tenant_id, user_id)` slice. Returns the
- * matching ids only; the DAL rehydrates rows from Postgres. No-ops to `[]` when
- * search is disabled or the query has no tokens.
+ * both, mirroring the PG-side rule), matched via `hasAnyTokens` over the raw
+ * column, ordered by recency. The text index's `lowerUTF8` preprocessor case-folds
+ * both the stored tokens and the needle, so search stays case-insensitive
+ * (Meilisearch parity) while the raw-column predicate engages the `idx_text` /
+ * `idx_title` skip-index — case folding no longer bypasses it. Returns the matching
+ * ids only; the DAL rehydrates rows from Postgres. No-ops to `[]` when search is
+ * disabled or the query has no tokens.
  */
 async function searchIndex(
   table: string,
@@ -34,7 +34,7 @@ async function searchIndex(
   }
   const resultSet = await client.query({
     query: `SELECT ${idColumn} AS id FROM ${table} FINAL
-WHERE tenant_id = {t:String} AND user_id = {u:UUID} AND hasAnyTokens(lowerUTF8(${textColumn}), lowerUTF8({q:String}))
+WHERE tenant_id = {t:String} AND user_id = {u:UUID} AND hasAnyTokens(${textColumn}, {q:String})
 ORDER BY updated_at DESC
 LIMIT {n:UInt32}`,
     query_params: { t: getInsertTenantId(), u: user, q: query, n: limit },

@@ -325,4 +325,17 @@ describe('search read path (Meilisearch parity)', () => {
     expect(await searchConversationsIndex('zanzibar', { user: userA })).toContain(conversationId);
     expect(await searchConversationsIndex('PLANNING', { user: userA })).toContain(conversationId);
   });
+
+  it('engages the text skip-index for the raw-column hasAnyTokens predicate', async () => {
+    const rs = await search.client.query({
+      query: `EXPLAIN indexes = 1
+              SELECT message_id FROM messages_search FINAL
+              WHERE tenant_id = {t:String} AND user_id = {u:UUID} AND hasAnyTokens(text, {q:String})
+              ORDER BY updated_at DESC LIMIT 100`,
+      query_params: { t: '', u: userA, q: 'zanzibar' },
+      format: 'JSONEachRow',
+    });
+    const plan = (await rs.json<{ explain: string }>()).map((row) => row.explain).join('\n');
+    expect(plan).toContain('idx_text');
+  });
 });
