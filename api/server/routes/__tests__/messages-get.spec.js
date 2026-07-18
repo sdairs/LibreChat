@@ -71,14 +71,6 @@ jest.mock('~/server/middleware', () => {
   };
 });
 
-jest.mock('~/db/models', () => ({
-  Message: {
-    findOne: jest.fn(),
-    find: jest.fn(),
-    meiliSearch: jest.fn(),
-  },
-}));
-
 describe('message route conversation ownership filters', () => {
   let app;
   const { getMessages, saveConvo, saveMessage } = require('~/models');

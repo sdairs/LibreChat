@@ -7,7 +7,7 @@ In this Chart, LibreChat will only work with environment Variables. You can Spec
 ## Setup
 
 1. Generate Variables
-Generate `CREDS_KEY`, `JWT_SECRET`, `JWT_REFRESH_SECRET`  and `MEILI_MASTER_KEY`  using `openssl rand -hex 32` and `CREDS_IV` using openssl rand -hex 16.
+Generate `CREDS_KEY`, `JWT_SECRET` and `JWT_REFRESH_SECRET` using `openssl rand -hex 32` and `CREDS_IV` using openssl rand -hex 16.
 place them in a secret like this (If you want to change the secret name, remember to change it in your helm values):
 ```yaml
 apiVersion: v1
@@ -20,7 +20,6 @@ stringData:
   CREDS_KEY: <generated value>
   JWT_SECRET: <generated value>
   JWT_REFRESH_SECRET: <generated value>
-  MEILI_MASTER_KEY: <generated value>
 ```
 2. Add Credentials to the Secret
 Dependant of the Model you want to use, [create Credentials in your provider](https://docs.librechat.ai/install/configuration/ai_setup.html) and add them to the Secret:
@@ -82,8 +81,9 @@ and removal of LibreChat-only routing attributes before export.
 
 The fanout gateway stores one-time media upload plans in Redis so media create
 and byte-upload requests can land on different gateway replicas. Set
-`langfuseFanout.redis.uri` for an external Redis service, or enable the bundled
-Redis chart with `redis.enabled=true` and let the chart derive the internal URI.
+`langfuseFanout.redis.uri` to point at an external Redis service dedicated to the
+fanout sidecar (this is self-contained to the sidecar and unrelated to the
+application data stack, which uses Postgres and ClickHouse).
 Scale the gateway manually with `langfuseFanout.replicaCount`; the chart does
 not create a fanout HPA.
 The internal collector receiver is bound to `127.0.0.1:4319` by default because

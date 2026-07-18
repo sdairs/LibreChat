@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import { logger } from '@librechat/data-schemas';
 
 import type { IUser } from '@librechat/data-schemas';
@@ -22,7 +22,7 @@ const ORIGINAL_OPENID_REFRESH_AUDIENCE = process.env.OPENID_REFRESH_AUDIENCE;
 const ORIGINAL_OPENID_ISSUER = process.env.OPENID_ISSUER;
 
 function makeUser(overrides: Partial<IUser> = {}): IUser {
-  const _id = overrides._id ?? new Types.ObjectId();
+  const _id = overrides._id ?? uuidv7();
   return {
     _id,
     email: 'admin@example.com',
@@ -170,7 +170,7 @@ describe('applyAdminRefresh', () => {
 
   describe('userId disambiguation', () => {
     it('returns the direct user when userId resolves and openidId matches', async () => {
-      const id = new Types.ObjectId();
+      const id = uuidv7();
       const user = makeUser({ _id: id });
       const deps = makeDeps(user);
 
@@ -195,7 +195,7 @@ describe('applyAdminRefresh', () => {
 
     it('falls through to findUsers when userId resolves to null', async () => {
       const user = makeUser();
-      const id = new Types.ObjectId().toString();
+      const id = uuidv7().toString();
       const deps = makeDeps(user, { getUserById: jest.fn().mockResolvedValue(null) });
 
       await applyAdminRefresh(makeTokenset(), deps, { userId: id });
@@ -209,7 +209,7 @@ describe('applyAdminRefresh', () => {
     });
 
     it('throws USER_ID_MISMATCH when the resolved user has a different openidId', async () => {
-      const id = new Types.ObjectId();
+      const id = uuidv7();
       const user = makeUser({ _id: id, openidId: 'different-sub' });
       const deps = makeDeps(user, {
         getUserById: jest.fn().mockResolvedValue(user),
@@ -371,7 +371,7 @@ describe('applyAdminRefresh', () => {
     });
 
     it('throws USER_ID_MISMATCH when direct user_id resolves but issuer differs', async () => {
-      const id = new Types.ObjectId();
+      const id = uuidv7();
       const user = makeUser({ _id: id, openidIssuer: 'https://other-issuer.example.com' });
       const deps = makeDeps(user, {
         getUserById: jest.fn().mockResolvedValue(user),
@@ -391,7 +391,7 @@ describe('applyAdminRefresh', () => {
     });
 
     it('accepts direct user_id when stored openidIssuer matches the expected issuer', async () => {
-      const id = new Types.ObjectId();
+      const id = uuidv7();
       const user = makeUser({ _id: id, openidIssuer: 'https://issuer.example.com' });
       const deps = makeDeps(user, { getUserById: jest.fn().mockResolvedValue(user) });
       const tokenset = makeTokenset({
@@ -529,7 +529,7 @@ describe('applyAdminRefresh', () => {
     });
 
     it('throws TENANT_MISMATCH when direct user_id resolves to a different tenant', async () => {
-      const id = new Types.ObjectId();
+      const id = uuidv7();
       const user = makeUser({ _id: id, tenantId: 'tenant-b' } as Partial<IUser>);
       const deps = makeDeps(user, {
         getUserById: jest.fn().mockResolvedValue(user),
@@ -551,7 +551,7 @@ describe('applyAdminRefresh', () => {
     });
 
     it('accepts direct user_id when stored tenantId matches options.tenantId', async () => {
-      const id = new Types.ObjectId();
+      const id = uuidv7();
       const user = makeUser({ _id: id, tenantId: 'tenant-a' } as Partial<IUser>);
       const deps = makeDeps(user, {
         getUserById: jest.fn().mockResolvedValue(user),

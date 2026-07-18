@@ -2,7 +2,7 @@ const { Keyv } = require('keyv');
 const { Time, CacheKeys, ViolationTypes } = require('librechat-data-provider');
 const {
   logFile,
-  keyvMongo,
+  KeyvPostgres,
   cacheConfig,
   sessionCache,
   standardCache,
@@ -36,7 +36,7 @@ const namespaces = {
   [ViolationTypes.RESET_PASSWORD_LIMIT]: violationCache(ViolationTypes.RESET_PASSWORD_LIMIT),
   [ViolationTypes.ILLEGAL_MODEL_REQUEST]: violationCache(ViolationTypes.ILLEGAL_MODEL_REQUEST),
   [ViolationTypes.BAN]: new Keyv({
-    store: keyvMongo,
+    store: new KeyvPostgres(),
     namespace: CacheKeys.BANS,
     ttl: cacheConfig.BAN_DURATION,
   }),
@@ -50,7 +50,10 @@ const namespaces = {
   [CacheKeys.CONFIG_STORE]: standardCache(CacheKeys.CONFIG_STORE),
   [CacheKeys.TOOL_CACHE]: standardCache(CacheKeys.TOOL_CACHE),
   [CacheKeys.PENDING_REQ]: standardCache(CacheKeys.PENDING_REQ),
-  [CacheKeys.ENCODED_DOMAINS]: new Keyv({ store: keyvMongo, namespace: CacheKeys.ENCODED_DOMAINS }),
+  [CacheKeys.ENCODED_DOMAINS]: new Keyv({
+    store: new KeyvPostgres(),
+    namespace: CacheKeys.ENCODED_DOMAINS,
+  }),
   [CacheKeys.ABORT_KEYS]: standardCache(CacheKeys.ABORT_KEYS, Time.TEN_MINUTES),
   [CacheKeys.TOKEN_CONFIG]: standardCache(CacheKeys.TOKEN_CONFIG, Time.THIRTY_MINUTES),
   [CacheKeys.GEN_TITLE]: standardCache(CacheKeys.GEN_TITLE, Time.TWO_MINUTES),
@@ -76,10 +79,7 @@ const namespaces = {
  */
 function getTTLStores() {
   return Object.values(namespaces).filter(
-    (store) =>
-      store instanceof Keyv &&
-      parseInt(store.opts?.ttl ?? '0') > 0 &&
-      !store.opts?.store?.constructor?.name?.includes('Redis'), // Only include non-Redis stores
+    (store) => store instanceof Keyv && parseInt(store.opts?.ttl ?? '0') > 0,
   );
 }
 
@@ -176,7 +176,7 @@ async function clearAllExpiredFromCache() {
   }
 }
 
-if (!cacheConfig.USE_REDIS && !cacheConfig.CI) {
+if (!cacheConfig.CI) {
   /** @type {Set<NodeJS.Timeout>} */
   const cleanupIntervals = new Set();
 

@@ -1,15 +1,13 @@
 import type { RefillIntervalUnit, TUserFavorite } from 'librechat-data-provider';
-import type { Document, Types } from 'mongoose';
 import { CursorPaginationParams } from '~/common';
 
-export interface IUser extends Document {
-  _id: Types.ObjectId;
+export interface IUser {
+  _id: string;
   /**
-   * Mongoose's `Document.id` virtual is typed `id?: any`. At runtime it's
-   * always `_id.toString()` for a hydrated doc, so narrow to a required
-   * string. This also lets `IUser` satisfy Express.User augmentations
-   * (the OIDC remote-agent middleware assigns `req.user = IUser` where
-   * the project's local `Express.User` requires `id: string`).
+   * At runtime `id` is always `_id` for a user row. Kept as a required string
+   * so `IUser` satisfies Express.User augmentations (the OIDC remote-agent
+   * middleware assigns `req.user = IUser` where the project's local
+   * `Express.User` requires `id: string`).
    */
   id: string;
   name?: string;
@@ -107,7 +105,7 @@ export interface UserDeleteResult {
 }
 
 export interface UserFilterOptions extends CursorPaginationParams {
-  _id?: Types.ObjectId | string;
+  _id?: string;
   // Includes email, username and name
   search?: string;
   role?: string;

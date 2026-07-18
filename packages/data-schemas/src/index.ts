@@ -2,11 +2,20 @@ export * from './app';
 export * from './admin';
 export * from './common';
 export * from './crypto';
-export * from './schema';
 export * from './utils';
-export { createModels } from './models';
 export {
   createMethods,
+  getExpressSession,
+  setExpressSession,
+  touchExpressSession,
+  destroyExpressSession,
+  listExpressSessions,
+  clearExpressSessions,
+  countExpressSessions,
+  getKv,
+  setKv,
+  deleteKv,
+  clearKv,
   RoleConflictError,
   DEFAULT_REFRESH_TOKEN_EXPIRY,
   DEFAULT_SESSION_EXPIRY,
@@ -29,6 +38,8 @@ export {
   MAX_AUDIT_LOG_LIMIT,
   MAX_AUDIT_VERIFY_ROWS,
   MAX_TOOL_FAVORITES,
+  GENESIS_HASH,
+  PLATFORM_CHAIN_KEY,
 } from './methods';
 export { FAVORITE_ITEM_TYPES } from './types/favorite';
 export type * from './types';
@@ -41,9 +52,7 @@ export {
   AUDIT_ACTOR_TYPES,
   AUDIT_ACTION_CATEGORY,
 } from './types/admin';
-export { GENESIS_HASH, PLATFORM_CHAIN_KEY } from './schema/auditLog';
 export { default as logger } from './config/winston';
-export { default as meiliLogger } from './config/meiliLogger';
 export { redactMessage } from './config/parsers';
 export {
   tenantStorage,
@@ -55,4 +64,31 @@ export {
   SYSTEM_TENANT_ID,
 } from './config/tenantContext';
 export type { TenantContext } from './config/tenantContext';
-export { dropSupersededTenantIndexes, dropSupersededPromptGroupIndexes } from './migrations';
+export {
+  getDb,
+  closeDb,
+  inTransaction,
+  setDbForTests,
+  withTransaction,
+  getInsertTenantId,
+} from './db/public';
+export type { DbClient } from './db/public';
+export { migrateDatabase, pingDb } from './db/migrate';
+export { deleteExpired, startExpiredSweeper } from './db/sweeper';
+export type {
+  DeleteExpiredOptions,
+  OnSearchExpired,
+  SearchExpiredKind,
+  StartSweeperOptions,
+  SweeperHandle,
+  SweepSummary,
+} from './db/sweeper';
+export {
+  searchEnabled,
+  pingSearch,
+  closeClickHouse,
+  ensureSearchSchema,
+  reconcileSearchIndexes,
+  onSearchExpired,
+} from './clickhouse';
+export type { ReconcileSummary, ReconcileTableSummary } from './clickhouse';

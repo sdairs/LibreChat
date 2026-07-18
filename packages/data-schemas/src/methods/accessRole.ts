@@ -1,19 +1,82 @@
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { AccessRoleIds, ResourceType, PermissionBits } from 'librechat-data-provider';
-import type { Model, Types, DeleteResult } from 'mongoose';
-import type { IAccessRole } from '~/types';
+
+import type { IAccessRole, DeleteResultSummary } from '~/types';
+
+import { getDb, getInsertTenantId, stripNulls } from '~/db';
+import { accessRoles } from '~/db/schema';
 import { RoleBits } from '~/common';
 
-export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
+type AccessRoleRow = typeof accessRoles.$inferSelect;
+
+/** Boundary cast: a PG row presented as the client-contract type. */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/** Maps an `access_roles` row to the lean `IAccessRole` read contract (`_id` string). */
+function toAccessRoleDoc(row: AccessRoleRow): IAccessRole {
+  return toLean<IAccessRole>(
+    stripNulls({
+      _id: row.id,
+      accessRoleId: row.accessRoleId,
+      name: row.name,
+      description: row.description,
+      resourceType: row.resourceType,
+      permBits: row.permBits,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
+}
+
+/** Maps an update payload to the columns it sets (never `tenant_id`). */
+function mapAccessRoleColumns(
+  data: Partial<IAccessRole>,
+): Partial<typeof accessRoles.$inferInsert> {
+  const cols: Partial<typeof accessRoles.$inferInsert> = {};
+  if (data.accessRoleId !== undefined) {
+    cols.accessRoleId = String(data.accessRoleId);
+  }
+  if (data.name !== undefined) {
+    cols.name = data.name;
+  }
+  if (data.description !== undefined) {
+    cols.description = data.description;
+  }
+  if (data.resourceType !== undefined) {
+    cols.resourceType = data.resourceType;
+  }
+  if (data.permBits !== undefined) {
+    cols.permBits = data.permBits;
+  }
+  return cols;
+}
+
+/** Builds a full insert row from a create payload (required columns are caller-guaranteed). */
+function toInsertValues(data: Partial<IAccessRole>): typeof accessRoles.$inferInsert {
+  return {
+    accessRoleId: String(data.accessRoleId),
+    name: data.name as string,
+    description: data.description,
+    resourceType: data.resourceType,
+    permBits: data.permBits as number,
+    tenantId: getInsertTenantId(),
+  };
+}
+
+export function createAccessRoleMethods(): {
   createRole: (roleData: Partial<IAccessRole>) => Promise<IAccessRole>;
   updateRole: (
-    accessRoleId: string | Types.ObjectId,
+    accessRoleId: string,
     updateData: Partial<IAccessRole>,
   ) => Promise<IAccessRole | null>;
-  deleteRole: (accessRoleId: string | Types.ObjectId) => Promise<DeleteResult>;
+  deleteRole: (accessRoleId: string) => Promise<DeleteResultSummary>;
   getAllRoles: () => Promise<IAccessRole[]>;
-  findRoleById: (roleId: string | Types.ObjectId) => Promise<IAccessRole | null>;
+  findRoleById: (roleId: string) => Promise<IAccessRole | null>;
   seedDefaultRoles: () => Promise<Record<string, IAccessRole>>;
-  findRoleByIdentifier: (accessRoleId: string | Types.ObjectId) => Promise<IAccessRole | null>;
+  findRoleByIdentifier: (accessRoleId: string) => Promise<IAccessRole | null>;
   getRoleForPermissions: (
     resourceType: string,
     permBits: PermissionBits | RoleBits,
@@ -29,9 +92,13 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
    * @param roleId - The role ID
    * @returns The role document or null if not found
    */
-  async function findRoleById(roleId: string | Types.ObjectId): Promise<IAccessRole | null> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    return await AccessRole.findById(roleId).lean<IAccessRole>();
+  async function findRoleById(roleId: string): Promise<IAccessRole | null> {
+    const [row] = await getDb()
+      .select()
+      .from(accessRoles)
+      .where(eq(accessRoles.id, String(roleId)))
+      .limit(1);
+    return row ? toAccessRoleDoc(row) : null;
   }
 
   /**
@@ -39,11 +106,13 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
    * @param accessRoleId - The unique identifier (e.g., "agent_viewer")
    * @returns The role document or null if not found
    */
-  async function findRoleByIdentifier(
-    accessRoleId: string | Types.ObjectId,
-  ): Promise<IAccessRole | null> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    return await AccessRole.findOne({ accessRoleId }).lean<IAccessRole>();
+  async function findRoleByIdentifier(accessRoleId: string): Promise<IAccessRole | null> {
+    const [row] = await getDb()
+      .select()
+      .from(accessRoles)
+      .where(eq(accessRoles.accessRoleId, String(accessRoleId)))
+      .limit(1);
+    return row ? toAccessRoleDoc(row) : null;
   }
 
   /**
@@ -52,8 +121,11 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
    * @returns Array of role documents
    */
   async function findRolesByResourceType(resourceType: string): Promise<IAccessRole[]> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    return await AccessRole.find({ resourceType }).lean<IAccessRole[]>();
+    const rows = await getDb()
+      .select()
+      .from(accessRoles)
+      .where(eq(accessRoles.resourceType, resourceType));
+    return rows.map(toAccessRoleDoc);
   }
 
   /**
@@ -66,8 +138,12 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
     resourceType: string,
     permBits: PermissionBits | RoleBits,
   ): Promise<IAccessRole | null> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    return await AccessRole.findOne({ resourceType, permBits }).lean<IAccessRole>();
+    const [row] = await getDb()
+      .select()
+      .from(accessRoles)
+      .where(and(eq(accessRoles.resourceType, resourceType), eq(accessRoles.permBits, permBits)))
+      .limit(1);
+    return row ? toAccessRoleDoc(row) : null;
   }
 
   /**
@@ -76,8 +152,8 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
    * @returns The created role document
    */
   async function createRole(roleData: Partial<IAccessRole>): Promise<IAccessRole> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    return await AccessRole.create(roleData);
+    const [row] = await getDb().insert(accessRoles).values(toInsertValues(roleData)).returning();
+    return toAccessRoleDoc(row);
   }
 
   /**
@@ -87,15 +163,15 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
    * @returns The updated role document or null if not found
    */
   async function updateRole(
-    accessRoleId: string | Types.ObjectId,
+    accessRoleId: string,
     updateData: Partial<IAccessRole>,
   ): Promise<IAccessRole | null> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    return await AccessRole.findOneAndUpdate(
-      { accessRoleId },
-      { $set: updateData },
-      { new: true },
-    ).lean<IAccessRole>();
+    const [row] = await getDb()
+      .update(accessRoles)
+      .set(mapAccessRoleColumns(updateData))
+      .where(eq(accessRoles.accessRoleId, String(accessRoleId)))
+      .returning();
+    return row ? toAccessRoleDoc(row) : null;
   }
 
   /**
@@ -103,9 +179,11 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
    * @param accessRoleId - The unique identifier of the role to delete
    * @returns The result of the delete operation
    */
-  async function deleteRole(accessRoleId: string | Types.ObjectId): Promise<DeleteResult> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    return await AccessRole.deleteOne({ accessRoleId });
+  async function deleteRole(accessRoleId: string): Promise<DeleteResultSummary> {
+    const result = await getDb()
+      .delete(accessRoles)
+      .where(eq(accessRoles.accessRoleId, String(accessRoleId)));
+    return { acknowledged: true, deletedCount: result.rowCount ?? 0 };
   }
 
   /**
@@ -113,17 +191,16 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
    * @returns Array of all role documents
    */
   async function getAllRoles(): Promise<IAccessRole[]> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    return await AccessRole.find().lean<IAccessRole[]>();
+    const rows = await getDb().select().from(accessRoles);
+    return rows.map(toAccessRoleDoc);
   }
 
   /**
-   * Seed default roles if they don't exist
-   * @returns Object containing created roles
+   * Seed default roles if they don't exist. Existing rows are preserved (ON CONFLICT DO NOTHING).
+   * @returns Object mapping accessRoleId → role document
    */
   async function seedDefaultRoles(): Promise<Record<string, IAccessRole>> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    const defaultRoles = [
+    const defaultRoles: Array<Partial<IAccessRole>> = [
       {
         accessRoleId: AccessRoleIds.AGENT_VIEWER,
         name: 'com_ui_role_viewer',
@@ -245,20 +322,21 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
       },
     ];
 
+    await getDb()
+      .insert(accessRoles)
+      .values(defaultRoles.map(toInsertValues))
+      .onConflictDoNothing({ target: [accessRoles.accessRoleId, accessRoles.tenantId] });
+
+    const ids = defaultRoles.map((role) => String(role.accessRoleId));
+    const rows = await getDb()
+      .select()
+      .from(accessRoles)
+      .where(inArray(accessRoles.accessRoleId, ids));
+
     const result: Record<string, IAccessRole> = {};
-
-    for (const role of defaultRoles) {
-      const upsertedRole = await AccessRole.findOneAndUpdate(
-        { accessRoleId: role.accessRoleId },
-        { $setOnInsert: role },
-        { upsert: true, new: true },
-      ).lean<IAccessRole>();
-
-      if (upsertedRole) {
-        result[role.accessRoleId] = upsertedRole;
-      }
+    for (const row of rows) {
+      result[row.accessRoleId] = toAccessRoleDoc(row);
     }
-
     return result;
   }
 
@@ -272,18 +350,20 @@ export function createAccessRoleMethods(mongoose: typeof import('mongoose')): {
     resourceType: string,
     permBits: PermissionBits | RoleBits,
   ): Promise<IAccessRole | null> {
-    const AccessRole = mongoose.models.AccessRole as Model<IAccessRole>;
-    const exactMatch = await AccessRole.findOne({ resourceType, permBits }).lean<IAccessRole>();
+    const exactMatch = await findRoleByPermissions(resourceType, permBits);
     if (exactMatch) {
       return exactMatch;
     }
 
     /** If no exact match, the closest role without exceeding permissions */
-    const roles = await AccessRole.find({ resourceType })
-      .sort({ permBits: -1 })
-      .lean<IAccessRole[]>();
+    const rows = await getDb()
+      .select()
+      .from(accessRoles)
+      .where(eq(accessRoles.resourceType, resourceType))
+      .orderBy(desc(accessRoles.permBits));
 
-    return roles.find((role) => (role.permBits & permBits) === role.permBits) || null;
+    const match = rows.find((role) => (role.permBits & permBits) === role.permBits);
+    return match ? toAccessRoleDoc(match) : null;
   }
 
   return {

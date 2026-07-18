@@ -1,8 +1,7 @@
-import mongoose from 'mongoose';
 import { v4 as uuidv4 } from 'uuid';
-import { MongoMemoryServer } from 'mongodb-memory-server';
 import { Constants, FileSources } from 'librechat-data-provider';
-import { agentSchema, createMethods } from '@librechat/data-schemas';
+import { createMethods, setDbForTests } from '@librechat/data-schemas';
+import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
 import type {
   Agent as LibreChatAgent,
   AgentModelParameters,
@@ -14,7 +13,10 @@ import type { LoadAgentParams, LoadAgentDeps } from '../load';
 import { loadAddedAgent } from '../added';
 import { loadAgent } from '../load';
 
-let Agent: mongoose.Model<unknown>;
+// The published `./testing` subpath ships no `.d.ts`, so `createTestDb`'s handle loses the opaque
+// brand that `setDbForTests` expects. Bridge the two views with one widening assertion.
+const injectTestDb = setDbForTests as (handle: unknown) => void;
+
 let createAgent: ReturnType<typeof createMethods>['createAgent'];
 let getAgent: ReturnType<typeof createMethods>['getAgent'];
 
@@ -26,25 +28,23 @@ const deps: LoadAgentDeps = {
 };
 
 describe('loadAgent', () => {
-  let mongoServer: MongoMemoryServer;
+  let t: Awaited<ReturnType<typeof createTestDb>>;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    Agent = mongoose.models.Agent || mongoose.model('Agent', agentSchema);
-    await mongoose.connect(mongoUri);
-    const methods = createMethods(mongoose);
+    t = await createTestDb();
+    injectTestDb(t.app);
+    const methods = createMethods();
     createAgent = methods.createAgent;
     getAgent = methods.getAgent;
   }, 20000);
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    injectTestDb(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await Agent.deleteMany({});
+    await truncateAllTables(t);
     jest.clearAllMocks();
   });
 
@@ -183,7 +183,7 @@ describe('loadAgent', () => {
   });
 
   test('should load agent when user is the author', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = await seedUser(t.db);
     const agentId = `agent_${uuidv4()}`;
 
     await createAgent({
@@ -196,7 +196,7 @@ describe('loadAgent', () => {
       tools: ['web_search'],
     });
 
-    const mockReq = { user: { id: userId.toString() } };
+    const mockReq = { user: { id: userId } };
     const result = await loadAgent(
       {
         req: mockReq,
@@ -210,13 +210,13 @@ describe('loadAgent', () => {
     expect(result).toBeDefined();
     expect(result!.id).toBe(agentId);
     expect(result!.name).toBe('Test Agent');
-    expect(String(result!.author)).toBe(userId.toString());
+    expect(String(result!.author)).toBe(userId);
     expect(result!.version).toBe(1);
   });
 
   test('should return agent even when user is not author (permissions checked at route level)', async () => {
-    const authorId = new mongoose.Types.ObjectId();
-    const userId = new mongoose.Types.ObjectId();
+    const authorId = await seedUser(t.db);
+    const userId = uuidv4();
     const agentId = `agent_${uuidv4()}`;
 
     await createAgent({
@@ -227,7 +227,7 @@ describe('loadAgent', () => {
       author: authorId,
     });
 
-    const mockReq = { user: { id: userId.toString() } };
+    const mockReq = { user: { id: userId } };
     const result = await loadAgent(
       {
         req: mockReq,
@@ -945,8 +945,8 @@ describe('loadAgent', () => {
     });
 
     test('should return agent from different project (permissions checked at route level)', async () => {
-      const authorId = new mongoose.Types.ObjectId();
-      const userId = new mongoose.Types.ObjectId();
+      const authorId = await seedUser(t.db);
+      const userId = uuidv4();
       const agentId = `agent_${uuidv4()}`;
 
       await createAgent({
@@ -957,7 +957,7 @@ describe('loadAgent', () => {
         author: authorId,
       });
 
-      const mockReq = { user: { id: userId.toString() } };
+      const mockReq = { user: { id: userId } };
       const result = await loadAgent(
         {
           req: mockReq,

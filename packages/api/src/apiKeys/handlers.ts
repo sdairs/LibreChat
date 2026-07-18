@@ -1,10 +1,9 @@
 import { logger } from '@librechat/data-schemas';
 import type { Request, Response } from 'express';
-import type { Types } from 'mongoose';
 
 export interface ApiKeyHandlerDependencies {
   createAgentApiKey: (params: {
-    userId: string | Types.ObjectId;
+    userId: string;
     name: string;
     expiresAt?: Date | null;
   }) => Promise<{
@@ -15,7 +14,7 @@ export interface ApiKeyHandlerDependencies {
     createdAt: Date;
     expiresAt?: Date;
   }>;
-  listAgentApiKeys: (userId: string | Types.ObjectId) => Promise<
+  listAgentApiKeys: (userId: string) => Promise<
     Array<{
       id: string;
       name: string;
@@ -25,13 +24,10 @@ export interface ApiKeyHandlerDependencies {
       createdAt: Date;
     }>
   >;
-  deleteAgentApiKey: (
-    keyId: string | Types.ObjectId,
-    userId: string | Types.ObjectId,
-  ) => Promise<boolean>;
+  deleteAgentApiKey: (keyId: string, userId: string) => Promise<boolean>;
   getAgentApiKeyById: (
-    keyId: string | Types.ObjectId,
-    userId: string | Types.ObjectId,
+    keyId: string,
+    userId: string,
   ) => Promise<{
     id: string;
     name: string;
@@ -45,9 +41,12 @@ export interface ApiKeyHandlerDependencies {
 interface AuthenticatedRequest extends Request {
   user?: {
     id: string;
-    _id: Types.ObjectId;
+    _id: string;
   };
 }
+
+const paramString = (value: string | string[] | undefined): string =>
+  Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
 
 export function createApiKeyHandlers(deps: ApiKeyHandlerDependencies): {
   createApiKey: (req: AuthenticatedRequest, res: Response) => Promise<Response | undefined>;
@@ -103,7 +102,7 @@ export function createApiKeyHandlers(deps: ApiKeyHandlerDependencies): {
     res: Response,
   ): Promise<Response | undefined> {
     try {
-      const key = await deps.getAgentApiKeyById(req.params.id, req.user?.id || '');
+      const key = await deps.getAgentApiKeyById(paramString(req.params.id), req.user?.id || '');
 
       if (!key) {
         return res.status(404).json({ error: 'API key not found' });
@@ -121,7 +120,7 @@ export function createApiKeyHandlers(deps: ApiKeyHandlerDependencies): {
     res: Response,
   ): Promise<Response | undefined> {
     try {
-      const deleted = await deps.deleteAgentApiKey(req.params.id, req.user?.id || '');
+      const deleted = await deps.deleteAgentApiKey(paramString(req.params.id), req.user?.id || '');
 
       if (!deleted) {
         return res.status(404).json({ error: 'API key not found' });

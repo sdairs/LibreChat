@@ -1,6 +1,5 @@
 const express = require('express');
-const { ObjectId } = require('mongodb');
-const { logger, isValidObjectIdString } = require('@librechat/data-schemas');
+const { logger, isUuidString } = require('@librechat/data-schemas');
 const {
   generateCheckAccess,
   markPublicPromptGroups,
@@ -360,7 +359,7 @@ router.post(
   async (req, res) => {
     try {
       const { groupId } = req.params;
-      if (!isValidObjectIdString(groupId)) {
+      if (!isUuidString(groupId)) {
         return res.status(400).send({ error: 'Invalid groupId' });
       }
       const result = await incrementPromptGroupUsage(groupId);
@@ -456,7 +455,7 @@ router.get('/', async (req, res) => {
 
     // If requesting prompts for a specific group, check permissions
     if (groupId) {
-      if (!isValidObjectIdString(groupId)) {
+      if (!isUuidString(groupId)) {
         return res.status(400).send({ error: 'Invalid groupId' });
       }
 
@@ -474,7 +473,7 @@ router.get('/', async (req, res) => {
       }
 
       // If user has access, fetch all prompts in the group (not just their own)
-      const prompts = await getPrompts({ groupId: new ObjectId(groupId) });
+      const prompts = await getPrompts({ groupId });
       return res.status(200).send(prompts);
     }
 
@@ -503,7 +502,7 @@ router.get('/', async (req, res) => {
  *
  * @param {ServerRequest} req - The request object.
  * @param {TDeletePromptVariables} req.params - The request parameters
- * @param {import('mongoose').ObjectId} req.params.promptId - The prompt ID
+ * @param {string} req.params.promptId - The prompt ID
  * @param {Express.Response} res - The response object.
  * @return {TDeletePromptResponse} A promise that resolves when the prompt is deleted.
  */
@@ -511,7 +510,7 @@ const deletePromptController = async (req, res) => {
   try {
     const { promptId } = req.params;
     const { groupId } = req.query;
-    if (!groupId || !isValidObjectIdString(groupId)) {
+    if (!groupId || !isUuidString(groupId)) {
       return res.status(400).send({ error: 'Invalid or missing groupId' });
     }
     const query = { promptId, groupId };

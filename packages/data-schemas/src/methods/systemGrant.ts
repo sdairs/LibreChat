@@ -1,10 +1,14 @@
+import { and, asc, count, eq, inArray, or, sql } from 'drizzle-orm';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
-import type { Types, Model, ClientSession, FilterQuery } from 'mongoose';
+
+import type { SQL } from 'drizzle-orm';
 import type { SystemCapability } from '~/types/admin';
 import type { ISystemGrant } from '~/types';
+import type { DbClient } from '~/db';
+
 import { SystemCapabilities, CapabilityImplications } from '~/admin/capabilities';
-import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
-import { normalizePrincipalId } from '~/utils/principal';
+import { getDb, getInsertTenantId, stripNulls } from '~/db';
+import { systemGrants } from '~/db/schema';
 import logger from '~/config/winston';
 
 /**
@@ -46,7 +50,87 @@ function getParentCapabilities(capability: string): string[] {
   return parents;
 }
 
-export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
+type SystemGrantRow = typeof systemGrants.$inferSelect;
+
+/**
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
+ * presented as the P0 client-contract type (a plain object with string ids at runtime).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/**
+ * Maps a `system_grants` row to the lean {@link ISystemGrant} read contract (`id`→`_id`, drops
+ * `null`s). Platform-level grants keep `tenant_id = ''` (p2-schema §1.5 — replaces the Mongo
+ * "field absent" scope).
+ */
+function toSystemGrantDoc(row: SystemGrantRow): ISystemGrant {
+  return toLean<ISystemGrant>(
+    stripNulls({
+      _id: row.id,
+      principalType: row.principalType,
+      principalId: row.principalId,
+      capability: row.capability,
+      grantedBy: row.grantedBy,
+      grantedAt: row.grantedAt,
+      expiresAt: row.expiresAt,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
+}
+
+/** Resolves the `tenant_id` to persist/match: an explicit param wins, else the ambient context. */
+function resolveTenant(tenantId?: string): string {
+  return tenantId ?? getInsertTenantId();
+}
+
+/**
+ * Read scope predicate (Mongo `tenantCondition` parity): an explicit tenant matches its own grants
+ * **and** platform-level (`''`) grants; absent tenant matches platform-level only.
+ */
+function tenantScope(tenantId?: string): SQL {
+  if (tenantId != null) {
+    return or(eq(systemGrants.tenantId, tenantId), eq(systemGrants.tenantId, '')) as SQL;
+  }
+  return eq(systemGrants.tenantId, '');
+}
+
+/** Builds the `$or` principal predicate, filtering out PUBLIC and null-id principals. */
+function principalsCondition(
+  principals: Array<{ principalType: PrincipalType; principalId?: string }>,
+): SQL | undefined {
+  const conds = principals
+    .filter(
+      (p): p is typeof p & { principalId: string } =>
+        p.principalType !== PrincipalType.PUBLIC && p.principalId != null,
+    )
+    .map(
+      (p) =>
+        and(
+          eq(systemGrants.principalType, p.principalType),
+          eq(systemGrants.principalId, String(p.principalId)),
+        ) as SQL,
+    );
+  if (conds.length === 0) {
+    return undefined;
+  }
+  return conds.length === 1 ? conds[0] : (or(...conds) as SQL);
+}
+
+/** Predicate matching a single capability or any of an implied/parent set. */
+function capabilityCondition(capabilities: string[]): SQL {
+  return capabilities.length === 1
+    ? eq(systemGrants.capability, capabilities[0])
+    : inArray(systemGrants.capability, capabilities);
+}
+
+const GRANTS_DEFAULT_LIMIT = 50;
+const GRANTS_MAX_LIMIT = 200;
+
+export function createSystemGrantMethods(): {
   grantCapability: (
     {
       principalType,
@@ -56,12 +140,12 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
       grantedBy,
     }: {
       principalType: PrincipalType;
-      principalId: string | Types.ObjectId;
+      principalId: string;
       capability: SystemCapability;
       tenantId?: string;
-      grantedBy?: string | Types.ObjectId;
+      grantedBy?: string;
     },
-    session?: ClientSession,
+    db?: DbClient,
   ) => Promise<{ grant: ISystemGrant | null; created: boolean }>;
   seedSystemGrants: () => Promise<void>;
   revokeCapability: (
@@ -72,18 +156,18 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
       tenantId,
     }: {
       principalType: PrincipalType;
-      principalId: string | Types.ObjectId;
+      principalId: string;
       capability: SystemCapability;
       tenantId?: string;
     },
-    session?: ClientSession,
+    db?: DbClient,
   ) => Promise<{ deletedCount: number }>;
   hasCapabilityForPrincipals: ({
     principals,
     capability,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId?: string }>;
     capability: SystemCapability;
     tenantId?: string;
   }) => Promise<boolean>;
@@ -92,7 +176,7 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
     capabilities,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId?: string }>;
     capabilities: SystemCapability[];
     tenantId?: string;
   }) => Promise<Set<SystemCapability>>;
@@ -112,74 +196,51 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
     tenantId,
   }: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
+    principalId: string;
     tenantId?: string;
   }) => Promise<ISystemGrant[]>;
   getCapabilitiesForPrincipals: ({
     principals,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId: string }>;
     tenantId?: string;
   }) => Promise<ISystemGrant[]>;
   deleteGrantsForPrincipal: (
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
-    options?: { tenantId?: string; session?: ClientSession },
+    principalId: string,
+    options?: { tenantId?: string; db?: DbClient },
   ) => Promise<ISystemGrant[]>;
 } {
-  function tenantCondition(tenantId?: string): FilterQuery<ISystemGrant> {
-    return tenantId != null
-      ? { $and: [{ $or: [{ tenantId }, { tenantId: { $exists: false } }] }] }
-      : { tenantId: { $exists: false } };
-  }
-
   /**
    * Check if any of the given principals holds a specific capability.
    * Follows the same principal-resolution pattern as AclEntry:
-   * getUserPrincipals → $or query.
-   *
-   * @param principals - Resolved principal list from getUserPrincipals
-   * @param capability - The capability to check
-   * @param tenantId  - If present, checks tenant-scoped grant; if absent, checks platform-level
+   * getUserPrincipals → `$or` query.
    */
   async function hasCapabilityForPrincipals({
     principals,
     capability,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId?: string }>;
     capability: SystemCapability;
     tenantId?: string;
   }): Promise<boolean> {
-    const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
-    const principalsQuery = principals
-      .filter(
-        (p): p is typeof p & { principalId: string | Types.ObjectId } =>
-          p.principalType !== PrincipalType.PUBLIC && p.principalId != null,
-      )
-      .map((p) => ({
-        principalType: p.principalType,
-        principalId: normalizePrincipalId(p.principalId, p.principalType),
-      }));
-
-    if (!principalsQuery.length) {
+    const principalsCond = principalsCondition(principals);
+    if (!principalsCond) {
       return false;
     }
 
     const impliedBy = reverseImplications[capability as keyof typeof reverseImplications] ?? [];
     const parents = getParentCapabilities(capability);
     const allMatches = [capability, ...impliedBy, ...parents];
-    const capabilityQuery = allMatches.length > 1 ? { $in: allMatches } : capability;
 
-    const query: FilterQuery<ISystemGrant> = {
-      $or: principalsQuery,
-      capability: capabilityQuery,
-      ...tenantCondition(tenantId),
-    };
-
-    const doc = await SystemGrant.exists(query);
-    return doc != null;
+    const rows = await getDb()
+      .select({ one: sql`1` })
+      .from(systemGrants)
+      .where(and(principalsCond, capabilityCondition(allMatches), tenantScope(tenantId)))
+      .limit(1);
+    return rows.length > 0;
   }
 
   /**
@@ -191,22 +252,12 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
     capabilities,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId?: string }>;
     capabilities: SystemCapability[];
     tenantId?: string;
   }): Promise<Set<SystemCapability>> {
-    const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
-    const principalsQuery = principals
-      .filter(
-        (p): p is typeof p & { principalId: string | Types.ObjectId } =>
-          p.principalType !== PrincipalType.PUBLIC && p.principalId != null,
-      )
-      .map((p) => ({
-        principalType: p.principalType,
-        principalId: normalizePrincipalId(p.principalId, p.principalType as PrincipalType),
-      }));
-
-    if (!principalsQuery.length || !capabilities.length) {
+    const principalsCond = principalsCondition(principals);
+    if (!principalsCond || !capabilities.length) {
       return new Set();
     }
 
@@ -218,16 +269,14 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
       ...capabilities.flatMap(getParentCapabilities),
     ]);
 
-    const docs = await SystemGrant.find(
-      {
-        $or: principalsQuery,
-        capability: { $in: [...allCaps] },
-        ...tenantCondition(tenantId),
-      },
-      { capability: 1, _id: 0 },
-    ).lean();
+    const rows = await getDb()
+      .select({ capability: systemGrants.capability })
+      .from(systemGrants)
+      .where(
+        and(principalsCond, inArray(systemGrants.capability, [...allCaps]), tenantScope(tenantId)),
+      );
 
-    const held = new Set<string>(docs.map((d) => d.capability));
+    const held = new Set<string>(rows.map((r) => r.capability));
     const result = new Set<SystemCapability>();
     for (const cap of capabilities) {
       if (held.has(cap)) {
@@ -248,7 +297,10 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
   }
 
   /**
-   * Grant a capability to a principal. Upsert — idempotent.
+   * Grant a capability to a principal. Insert-only via `ON CONFLICT DO NOTHING` (p2-schema §3), so
+   * re-asserting an existing grant is a true no-op: `created === false` reliably means "nothing
+   * changed" and the caller can skip audit emission. `grantedAt`/`grantedBy` therefore record the
+   * original grant, not the last re-assert. Race-safe without a dup-key catch.
    */
   async function grantCapability(
     {
@@ -259,68 +311,58 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
       grantedBy,
     }: {
       principalType: PrincipalType;
-      principalId: string | Types.ObjectId;
+      principalId: string;
       capability: SystemCapability;
       tenantId?: string;
-      grantedBy?: string | Types.ObjectId;
+      grantedBy?: string;
     },
-    session?: ClientSession,
+    db: DbClient = getDb(),
   ): Promise<{ grant: ISystemGrant | null; created: boolean }> {
-    const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
+    const normalizedPrincipalId = String(principalId);
+    const grantTenant = resolveTenant(tenantId);
 
-    const normalizedPrincipalId = normalizePrincipalId(principalId, principalType);
-
-    const filter: FilterQuery<ISystemGrant> = {
-      principalType,
-      principalId: normalizedPrincipalId,
-      capability,
-      tenantId: tenantId != null ? tenantId : { $exists: false },
-    };
-
-    /**
-     * Insert-only: re-asserting an existing grant is a true no-op (no field is
-     * mutated), so `created === false` reliably means "nothing changed" and the
-     * caller can safely skip audit emission. `grantedAt`/`grantedBy` therefore
-     * record the original grant, not the last re-assert.
-     */
-    const update = {
-      $setOnInsert: {
+    const [inserted] = await db
+      .insert(systemGrants)
+      .values({
         principalType,
         principalId: normalizedPrincipalId,
         capability,
-        grantedAt: new Date(),
-        ...(grantedBy != null && { grantedBy }),
-        ...(tenantId != null && { tenantId }),
-      },
-    };
+        ...(grantedBy != null && { grantedBy: String(grantedBy) }),
+        tenantId: grantTenant,
+      })
+      .onConflictDoNothing({
+        target: [
+          systemGrants.principalType,
+          systemGrants.principalId,
+          systemGrants.capability,
+          systemGrants.tenantId,
+        ],
+      })
+      .returning();
 
-    try {
-      /** `includeResultMetadata` surfaces `lastErrorObject.upserted` so callers
-       * (audit emission) can tell a brand-new grant from an idempotent re-assert
-       * atomically, without a racy pre-read. Passed inline so the metadata
-       * overload is selected. */
-      const result = await SystemGrant.findOneAndUpdate(filter, update, {
-        upsert: true,
-        new: true,
-        includeResultMetadata: true,
-        session,
-      });
-      return { grant: result.value, created: result.lastErrorObject?.upserted != null };
-    } catch (err) {
-      if ((err as { code?: number }).code === 11000) {
-        /** A concurrent insert won the race: the row exists and we did not create
-         * it, so this is not an auditable change. */
-        const grant = (await SystemGrant.findOne(filter).lean()) as ISystemGrant | null;
-        return { grant, created: false };
-      }
-      throw err;
+    if (inserted) {
+      return { grant: toSystemGrantDoc(inserted), created: true };
     }
+
+    const [existing] = await db
+      .select()
+      .from(systemGrants)
+      .where(
+        and(
+          eq(systemGrants.principalType, principalType),
+          eq(systemGrants.principalId, normalizedPrincipalId),
+          eq(systemGrants.capability, capability),
+          eq(systemGrants.tenantId, grantTenant),
+        ),
+      )
+      .limit(1);
+
+    return { grant: existing ? toSystemGrantDoc(existing) : null, created: false };
   }
 
   /**
-   * Revoke a capability from a principal. Returns the deletion result so
-   * callers (e.g. audit emission) can distinguish a real revoke from a
-   * no-op against a grant that didn't exist.
+   * Revoke a capability from a principal. Returns the deletion count so callers (e.g. audit
+   * emission) can distinguish a real revoke from a no-op against a grant that didn't exist.
    */
   async function revokeCapability(
     {
@@ -330,31 +372,27 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
       tenantId,
     }: {
       principalType: PrincipalType;
-      principalId: string | Types.ObjectId;
+      principalId: string;
       capability: SystemCapability;
       tenantId?: string;
     },
-    session?: ClientSession,
+    db: DbClient = getDb(),
   ): Promise<{ deletedCount: number }> {
-    const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
-
-    const normalizedPrincipalId = normalizePrincipalId(principalId, principalType);
-
-    const filter: FilterQuery<ISystemGrant> = {
-      principalType,
-      principalId: normalizedPrincipalId,
-      capability,
-      tenantId: tenantId != null ? tenantId : { $exists: false },
-    };
-
-    const options = session ? { session } : {};
-    const result = await SystemGrant.deleteOne(filter, options);
-    return { deletedCount: result.deletedCount ?? 0 };
+    const result = await db
+      .delete(systemGrants)
+      .where(
+        and(
+          eq(systemGrants.principalType, principalType),
+          eq(systemGrants.principalId, String(principalId)),
+          eq(systemGrants.capability, capability),
+          eq(systemGrants.tenantId, resolveTenant(tenantId)),
+        ),
+      );
+    return { deletedCount: result.rowCount ?? 0 };
   }
 
   /**
-   * List all capabilities held by a principal — used by the capabilities
-   * introspection endpoint.
+   * List all capabilities held by a principal — used by the capabilities introspection endpoint.
    */
   async function getCapabilitiesForPrincipal({
     principalType,
@@ -362,22 +400,21 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
     tenantId,
   }: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
+    principalId: string;
     tenantId?: string;
   }): Promise<ISystemGrant[]> {
-    const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
-
-    const filter: FilterQuery<ISystemGrant> = {
-      principalType,
-      principalId: normalizePrincipalId(principalId, principalType),
-      ...tenantCondition(tenantId),
-    };
-
-    return await SystemGrant.find(filter).lean<ISystemGrant[]>();
+    const rows = await getDb()
+      .select()
+      .from(systemGrants)
+      .where(
+        and(
+          eq(systemGrants.principalType, principalType),
+          eq(systemGrants.principalId, String(principalId)),
+          tenantScope(tenantId),
+        ),
+      );
+    return rows.map(toSystemGrantDoc);
   }
-
-  const GRANTS_DEFAULT_LIMIT = 50;
-  const GRANTS_MAX_LIMIT = 200;
 
   async function listGrants(options?: {
     tenantId?: string;
@@ -385,148 +422,121 @@ export function createSystemGrantMethods(mongoose: typeof import('mongoose')): {
     limit?: number;
     offset?: number;
   }): Promise<ISystemGrant[]> {
-    const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
     const limit = Math.min(GRANTS_MAX_LIMIT, Math.max(1, options?.limit ?? GRANTS_DEFAULT_LIMIT));
     const offset = options?.offset ?? 0;
-    const filter: FilterQuery<ISystemGrant> = {
-      ...(options?.principalTypes?.length && { principalType: { $in: options.principalTypes } }),
-      ...tenantCondition(options?.tenantId),
-    };
+    const conds: SQL[] = [tenantScope(options?.tenantId)];
+    if (options?.principalTypes?.length) {
+      conds.push(inArray(systemGrants.principalType, options.principalTypes));
+    }
 
-    return SystemGrant.find(filter)
-      .sort({ principalType: 1, capability: 1 })
-      .skip(offset)
+    const rows = await getDb()
+      .select()
+      .from(systemGrants)
+      .where(and(...conds))
+      .orderBy(asc(systemGrants.principalType), asc(systemGrants.capability))
       .limit(limit)
-      .lean<ISystemGrant[]>();
+      .offset(offset);
+    return rows.map(toSystemGrantDoc);
   }
 
   async function countGrants(options?: {
     tenantId?: string;
     principalTypes?: PrincipalType[];
   }): Promise<number> {
-    const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
-    const filter: FilterQuery<ISystemGrant> = {
-      ...(options?.principalTypes?.length && { principalType: { $in: options.principalTypes } }),
-      ...tenantCondition(options?.tenantId),
-    };
-
-    return SystemGrant.countDocuments(filter);
+    const conds: SQL[] = [tenantScope(options?.tenantId)];
+    if (options?.principalTypes?.length) {
+      conds.push(inArray(systemGrants.principalType, options.principalTypes));
+    }
+    const rows = await getDb()
+      .select({ value: count() })
+      .from(systemGrants)
+      .where(and(...conds));
+    return rows[0]?.value ?? 0;
   }
 
   async function getCapabilitiesForPrincipals({
     principals,
     tenantId,
   }: {
-    principals: Array<{ principalType: PrincipalType; principalId: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId: string }>;
     tenantId?: string;
   }): Promise<ISystemGrant[]> {
     if (!principals.length) {
       return [];
     }
-
-    const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
-    const principalsQuery = principals
-      .filter((p) => p.principalType !== PrincipalType.PUBLIC)
-      .map((p) => ({
-        principalType: p.principalType,
-        principalId: normalizePrincipalId(p.principalId, p.principalType),
-      }));
-
-    if (!principalsQuery.length) {
+    const principalsCond = principalsCondition(principals);
+    if (!principalsCond) {
       return [];
     }
-
-    const filter: FilterQuery<ISystemGrant> = {
-      $or: principalsQuery,
-      ...tenantCondition(tenantId),
-    };
-
-    return await SystemGrant.find(filter).lean<ISystemGrant[]>();
+    const rows = await getDb()
+      .select()
+      .from(systemGrants)
+      .where(and(principalsCond, tenantScope(tenantId)));
+    return rows.map(toSystemGrantDoc);
   }
 
   /**
-   * Seed the ADMIN role with all system capabilities.
-   * Context-agnostic: caller provides tenant context (e.g., `runAsSystem()` for
-   * startup, `tenantStorage.run()` for future per-tenant provisioning).
-   * Idempotent and concurrency-safe: uses bulkWrite with ordered:false so parallel
-   * server instances (K8s rolling deploy, PM2 cluster) do not race on E11000.
-   * Retries up to 3 times with exponential backoff on transient failures.
+   * Seed the ADMIN role with all system capabilities. Context-agnostic: the caller provides tenant
+   * context (`runAsSystem()` for startup). Idempotent and concurrency-safe via a single multi-row
+   * `INSERT … ON CONFLICT DO NOTHING`; wrapped so a seed failure never blocks startup.
    */
   async function seedSystemGrants(): Promise<void> {
-    const maxRetries = 3;
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
-        const now = new Date();
-        const ops = Object.values(SystemCapabilities).map((capability) => ({
-          updateOne: {
-            filter: {
-              principalType: PrincipalType.ROLE,
-              principalId: SystemRoles.ADMIN,
-              capability,
-              tenantId: { $exists: false },
-            },
-            update: {
-              $setOnInsert: {
-                principalType: PrincipalType.ROLE,
-                principalId: SystemRoles.ADMIN,
-                capability,
-                grantedAt: now,
-              },
-            },
-            upsert: true,
-          },
-        }));
-        await tenantSafeBulkWrite(SystemGrant, ops, { ordered: false });
-        return;
-      } catch (err) {
-        if (attempt < maxRetries) {
-          const delay = 1000 * Math.pow(2, attempt - 1);
-          logger.warn(
-            `[seedSystemGrants] Attempt ${attempt}/${maxRetries} failed, retrying in ${delay}ms: ${(err as Error).message ?? String(err)}`,
-          );
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        } else {
-          logger.error(
-            '[seedSystemGrants] Failed to seed capabilities after all retries. ' +
-              'Admin panel access requires these grants. Manual recovery: ' +
-              'db.systemgrants.insertMany([...]) with ADMIN role grants for each capability.',
-            err,
-          );
-        }
-      }
+    try {
+      const grantedAt = new Date();
+      const tenantId = getInsertTenantId();
+      await getDb()
+        .insert(systemGrants)
+        .values(
+          Object.values(SystemCapabilities).map((capability) => ({
+            principalType: PrincipalType.ROLE,
+            principalId: SystemRoles.ADMIN,
+            capability,
+            grantedAt,
+            tenantId,
+          })),
+        )
+        .onConflictDoNothing({
+          target: [
+            systemGrants.principalType,
+            systemGrants.principalId,
+            systemGrants.capability,
+            systemGrants.tenantId,
+          ],
+        });
+    } catch (err) {
+      logger.error(
+        '[seedSystemGrants] Failed to seed capabilities. ' +
+          'Admin panel access requires these grants.',
+        err,
+      );
     }
   }
 
   /**
-   * Delete system grants for a principal.
-   * Used for cascade cleanup when a principal (group, role) is deleted.
-   *
-   * When `tenantId` is provided, only grants scoped to **exactly** that
-   * tenant are removed — platform-level grants (no tenantId) are left
-   * intact so they continue to serve other tenants.
-   * When `tenantId` is omitted, ALL grants for the principal are removed
-   * regardless of tenant scope.
+   * Delete system grants for a principal. Used for cascade cleanup when a principal (group, role)
+   * is deleted. When `tenantId` is provided, only grants scoped to **exactly** that tenant are
+   * removed (platform-level `''` grants survive). When omitted, ALL grants for the principal are
+   * removed regardless of tenant scope. Returns the removed docs so callers can emit
+   * `grant.removed` audit entries.
    */
   async function deleteGrantsForPrincipal(
     principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
-    options?: { tenantId?: string; session?: ClientSession },
+    principalId: string,
+    options?: { tenantId?: string; db?: DbClient },
   ): Promise<ISystemGrant[]> {
-    const SystemGrant = mongoose.models.SystemGrant as Model<ISystemGrant>;
-    const normalizedPrincipalId = normalizePrincipalId(principalId, principalType);
-
-    const filter: FilterQuery<ISystemGrant> = {
-      principalType,
-      principalId: normalizedPrincipalId,
-      ...(options?.tenantId != null && { tenantId: options.tenantId }),
-    };
-    const queryOptions = options?.session ? { session: options.session } : {};
-    /** Read the matching grants before deleting so cascade callers (e.g. role
-     * deletion) can emit a `grant.removed` audit entry for each one. */
-    const removed = await SystemGrant.find(filter, null, queryOptions).lean<ISystemGrant[]>();
-    await SystemGrant.deleteMany(filter, queryOptions);
-    return removed;
+    const db = options?.db ?? getDb();
+    const conds: SQL[] = [
+      eq(systemGrants.principalType, principalType),
+      eq(systemGrants.principalId, String(principalId)),
+    ];
+    if (options?.tenantId != null) {
+      conds.push(eq(systemGrants.tenantId, options.tenantId));
+    }
+    const removed = await db
+      .delete(systemGrants)
+      .where(and(...conds))
+      .returning();
+    return removed.map(toSystemGrantDoc);
   }
 
   return {

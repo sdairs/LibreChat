@@ -1,69 +1,49 @@
-const mongoose = require('mongoose');
-const { createModels, createMethods } = require('@librechat/data-schemas');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests, runAsSystem, SystemCapabilities } = require('@librechat/data-schemas');
+const { createTestDb, truncateAllTables } = require('@librechat/data-schemas/testing');
 const { SystemRoles, PrincipalType } = require('librechat-data-provider');
-const { SystemCapabilities } = require('@librechat/data-schemas');
 
-jest.mock('@librechat/data-schemas', () => ({
-  ...jest.requireActual('@librechat/data-schemas'),
-  getTransactionSupport: jest.fn().mockResolvedValue(false),
-  createModels: jest.requireActual('@librechat/data-schemas').createModels,
-  createMethods: jest.requireActual('@librechat/data-schemas').createMethods,
-}));
+const db = require('~/models');
+const {
+  seedSystemGrants,
+  grantCapability,
+  revokeCapability,
+  hasCapabilityForPrincipals,
+  getCapabilitiesForPrincipal,
+} = db;
 
-jest.mock('~/server/services/GraphApiService', () => ({
-  entraIdPrincipalFeatureEnabled: jest.fn().mockReturnValue(false),
-  getUserOwnedEntraGroups: jest.fn().mockResolvedValue([]),
-  getUserEntraGroups: jest.fn().mockResolvedValue([]),
-  getGroupMembers: jest.fn().mockResolvedValue([]),
-  getGroupOwners: jest.fn().mockResolvedValue([]),
-}));
+const newId = () => uuidv7();
 
-jest.mock('~/config', () => ({
-  logger: { error: jest.fn() },
-}));
-
-let mongoServer;
-let methods;
-let SystemGrant;
+let t;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-
-  createModels(mongoose);
-  const dbModels = require('~/db/models');
-  Object.assign(mongoose.models, dbModels);
-  SystemGrant = dbModels.SystemGrant;
-
-  methods = createMethods(mongoose, {
-    matchModelName: () => null,
-    findMatchingPattern: () => null,
-    getCache: () => ({
-      get: async () => null,
-      set: async () => {},
-    }),
-  });
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await SystemGrant.deleteMany({});
+  await truncateAllTables(t);
 });
+
+/** PG port of `SystemGrant.find({ principalType, principalId }).lean()`. */
+const grantsFor = (principalType, principalId, tenantId) =>
+  getCapabilitiesForPrincipal({ principalType, principalId, tenantId });
+
+/** PG port of `SystemGrant.findOne({ principalType, principalId, capability }).lean()`. */
+const findGrant = async (principalType, principalId, capability, tenantId) =>
+  (await grantsFor(principalType, principalId, tenantId)).find((g) => g.capability === capability);
 
 describe('SystemGrant methods', () => {
   describe('seedSystemGrants', () => {
     it('seeds all capabilities for the ADMIN role', async () => {
-      await methods.seedSystemGrants();
+      await seedSystemGrants();
 
-      const grants = await SystemGrant.find({
-        principalType: PrincipalType.ROLE,
-        principalId: SystemRoles.ADMIN,
-      }).lean();
+      const grants = await grantsFor(PrincipalType.ROLE, SystemRoles.ADMIN);
 
       const expectedCount = Object.values(SystemCapabilities).length;
       expect(grants).toHaveLength(expectedCount);
@@ -74,110 +54,95 @@ describe('SystemGrant methods', () => {
     });
 
     it('is idempotent — calling twice does not duplicate grants', async () => {
-      await methods.seedSystemGrants();
-      await methods.seedSystemGrants();
+      await seedSystemGrants();
+      await seedSystemGrants();
 
-      const count = await SystemGrant.countDocuments({
-        principalType: PrincipalType.ROLE,
-        principalId: SystemRoles.ADMIN,
-      });
+      const grants = await grantsFor(PrincipalType.ROLE, SystemRoles.ADMIN);
 
-      expect(count).toBe(Object.values(SystemCapabilities).length);
+      expect(grants).toHaveLength(Object.values(SystemCapabilities).length);
     });
 
-    it('seeds grants with no tenantId', async () => {
-      await methods.seedSystemGrants();
+    it('seeds grants at platform level (empty tenant scope)', async () => {
+      await seedSystemGrants();
 
-      const withTenant = await SystemGrant.countDocuments({
-        principalType: PrincipalType.ROLE,
-        principalId: SystemRoles.ADMIN,
-        tenantId: { $exists: true },
-      });
+      const grants = await grantsFor(PrincipalType.ROLE, SystemRoles.ADMIN);
 
-      expect(withTenant).toBe(0);
+      // Platform-level grants persist `tenant_id = ''` (p2-schema §1.5) — the PG parity of Mongo's
+      // absent `tenantId` field.
+      expect(grants.every((g) => g.tenantId === '')).toBe(true);
     });
   });
 
   describe('grantCapability / revokeCapability', () => {
     it('grants a capability to a user', async () => {
-      const userId = new mongoose.Types.ObjectId();
+      const userId = newId();
 
-      await methods.grantCapability({
+      await grantCapability({
         principalType: PrincipalType.USER,
         principalId: userId,
         capability: SystemCapabilities.READ_USERS,
       });
 
-      const grant = await SystemGrant.findOne({
-        principalType: PrincipalType.USER,
-        principalId: userId,
-        capability: SystemCapabilities.READ_USERS,
-      }).lean();
+      const grant = await findGrant(PrincipalType.USER, userId, SystemCapabilities.READ_USERS);
 
       expect(grant).toBeTruthy();
       expect(grant.grantedAt).toBeInstanceOf(Date);
     });
 
     it('upsert does not create duplicates', async () => {
-      const userId = new mongoose.Types.ObjectId();
+      const userId = newId();
 
-      await methods.grantCapability({
+      await grantCapability({
         principalType: PrincipalType.USER,
         principalId: userId,
         capability: SystemCapabilities.READ_USERS,
       });
 
-      await methods.grantCapability({
+      await grantCapability({
         principalType: PrincipalType.USER,
         principalId: userId,
         capability: SystemCapabilities.READ_USERS,
       });
 
-      const count = await SystemGrant.countDocuments({
-        principalType: PrincipalType.USER,
-        principalId: userId,
-        capability: SystemCapabilities.READ_USERS,
-      });
+      const grants = (await grantsFor(PrincipalType.USER, userId)).filter(
+        (g) => g.capability === SystemCapabilities.READ_USERS,
+      );
 
-      expect(count).toBe(1);
+      expect(grants).toHaveLength(1);
     });
 
     it('revokes a capability', async () => {
-      const userId = new mongoose.Types.ObjectId();
+      const userId = newId();
 
-      await methods.grantCapability({
+      await grantCapability({
         principalType: PrincipalType.USER,
         principalId: userId,
         capability: SystemCapabilities.READ_USERS,
       });
 
-      await methods.revokeCapability({
+      await revokeCapability({
         principalType: PrincipalType.USER,
         principalId: userId,
         capability: SystemCapabilities.READ_USERS,
       });
 
-      const grant = await SystemGrant.findOne({
-        principalType: PrincipalType.USER,
-        principalId: userId,
-        capability: SystemCapabilities.READ_USERS,
-      }).lean();
+      const grant = await findGrant(PrincipalType.USER, userId, SystemCapabilities.READ_USERS);
 
-      expect(grant).toBeNull();
+      expect(grant).toBeUndefined();
     });
   });
 
   describe('hasCapabilityForPrincipals', () => {
     it('returns true when role principal has the capability', async () => {
-      await methods.seedSystemGrants();
+      await seedSystemGrants();
 
       const principals = [
-        { principalType: PrincipalType.USER, principalId: new mongoose.Types.ObjectId() },
+        { principalType: PrincipalType.USER, principalId: newId() },
         { principalType: PrincipalType.ROLE, principalId: SystemRoles.ADMIN },
         { principalType: PrincipalType.PUBLIC },
       ];
 
-      const result = await methods.hasCapabilityForPrincipals({
+      const result = await hasCapabilityForPrincipals({
         principals,
         capability: SystemCapabilities.ACCESS_ADMIN,
       });
@@ -187,12 +152,12 @@ describe('SystemGrant methods', () => {
 
     it('returns false when no principal has the capability', async () => {
       const principals = [
-        { principalType: PrincipalType.USER, principalId: new mongoose.Types.ObjectId() },
+        { principalType: PrincipalType.USER, principalId: newId() },
         { principalType: PrincipalType.ROLE, principalId: SystemRoles.USER },
         { principalType: PrincipalType.PUBLIC },
       ];
 
-      const result = await methods.hasCapabilityForPrincipals({
+      const result = await hasCapabilityForPrincipals({
         principals,
         capability: SystemCapabilities.ACCESS_ADMIN,
       });
@@ -201,7 +166,7 @@ describe('SystemGrant methods', () => {
     });
 
     it('returns false for an empty principals list', async () => {
-      const result = await methods.hasCapabilityForPrincipals({
+      const result = await hasCapabilityForPrincipals({
         principals: [],
         capability: SystemCapabilities.ACCESS_ADMIN,
       });
@@ -210,7 +175,7 @@ describe('SystemGrant methods', () => {
     });
 
     it('ignores PUBLIC principals', async () => {
-      const result = await methods.hasCapabilityForPrincipals({
+      const result = await hasCapabilityForPrincipals({
         principals: [{ principalType: PrincipalType.PUBLIC }],
         capability: SystemCapabilities.ACCESS_ADMIN,
       });
@@ -219,9 +184,9 @@ describe('SystemGrant methods', () => {
     });
 
     it('matches user-level grants', async () => {
-      const userId = new mongoose.Types.ObjectId();
+      const userId = newId();
 
-      await methods.grantCapability({
+      await grantCapability({
         principalType: PrincipalType.USER,
         principalId: userId,
         capability: SystemCapabilities.READ_CONFIGS,
@@ -233,7 +198,7 @@ describe('SystemGrant methods', () => {
         { principalType: PrincipalType.PUBLIC },
       ];
 
-      const result = await methods.hasCapabilityForPrincipals({
+      const result = await hasCapabilityForPrincipals({
         principals,
         capability: SystemCapabilities.READ_CONFIGS,
       });
@@ -242,21 +207,21 @@ describe('SystemGrant methods', () => {
     });
 
     it('matches group-level grants', async () => {
-      const groupId = new mongoose.Types.ObjectId();
+      const groupId = newId();
 
-      await methods.grantCapability({
+      await grantCapability({
         principalType: PrincipalType.GROUP,
         principalId: groupId,
         capability: SystemCapabilities.READ_USAGE,
       });
 
       const principals = [
-        { principalType: PrincipalType.USER, principalId: new mongoose.Types.ObjectId() },
+        { principalType: PrincipalType.USER, principalId: newId() },
         { principalType: PrincipalType.GROUP, principalId: groupId },
         { principalType: PrincipalType.PUBLIC },
       ];
 
-      const result = await methods.hasCapabilityForPrincipals({
+      const result = await hasCapabilityForPrincipals({
         principals,
         capability: SystemCapabilities.READ_USAGE,
       });
@@ -267,9 +232,9 @@ describe('SystemGrant methods', () => {
 
   describe('getCapabilitiesForPrincipal', () => {
     it('lists all capabilities for a principal', async () => {
-      await methods.seedSystemGrants();
+      await seedSystemGrants();
 
-      const grants = await methods.getCapabilitiesForPrincipal({
+      const grants = await getCapabilitiesForPrincipal({
         principalType: PrincipalType.ROLE,
         principalId: SystemRoles.ADMIN,
       });
@@ -278,7 +243,7 @@ describe('SystemGrant methods', () => {
     });
 
     it('returns empty array for a principal with no grants', async () => {
-      const grants = await methods.getCapabilitiesForPrincipal({
+      const grants = await getCapabilitiesForPrincipal({
         principalType: PrincipalType.ROLE,
         principalId: SystemRoles.USER,
       });
@@ -287,40 +252,40 @@ describe('SystemGrant methods', () => {
     });
   });
 
-  describe('principalId normalization', () => {
-    it('grant with string userId is found by hasCapabilityForPrincipals with ObjectId', async () => {
-      const userId = new mongoose.Types.ObjectId();
+  describe('principalId round-trips', () => {
+    it('grant is found by hasCapabilityForPrincipals', async () => {
+      const userId = newId();
 
-      await methods.grantCapability({
+      await grantCapability({
         principalType: PrincipalType.USER,
-        principalId: userId.toString(), // string input
+        principalId: userId,
         capability: SystemCapabilities.READ_USAGE,
       });
 
-      const result = await methods.hasCapabilityForPrincipals({
-        principals: [{ principalType: PrincipalType.USER, principalId: userId }], // ObjectId input
+      const result = await hasCapabilityForPrincipals({
+        principals: [{ principalType: PrincipalType.USER, principalId: userId }],
         capability: SystemCapabilities.READ_USAGE,
       });
 
       expect(result).toBe(true);
     });
 
-    it('revoke with string userId removes the grant stored as ObjectId', async () => {
-      const userId = new mongoose.Types.ObjectId();
+    it('revoke removes the grant', async () => {
+      const userId = newId();
 
-      await methods.grantCapability({
+      await grantCapability({
         principalType: PrincipalType.USER,
-        principalId: userId.toString(),
+        principalId: userId,
         capability: SystemCapabilities.READ_USAGE,
       });
 
-      await methods.revokeCapability({
+      await revokeCapability({
         principalType: PrincipalType.USER,
-        principalId: userId.toString(), // string revoke
+        principalId: userId,
         capability: SystemCapabilities.READ_USAGE,
       });
 
-      const result = await methods.hasCapabilityForPrincipals({
+      const result = await hasCapabilityForPrincipals({
         principals: [{ principalType: PrincipalType.USER, principalId: userId }],
         capability: SystemCapabilities.READ_USAGE,
       });
@@ -328,18 +293,18 @@ describe('SystemGrant methods', () => {
       expect(result).toBe(false);
     });
 
-    it('getCapabilitiesForPrincipal with string userId returns grants stored as ObjectId', async () => {
-      const userId = new mongoose.Types.ObjectId();
+    it('getCapabilitiesForPrincipal returns the grant', async () => {
+      const userId = newId();
 
-      await methods.grantCapability({
+      await grantCapability({
         principalType: PrincipalType.USER,
-        principalId: userId.toString(),
+        principalId: userId,
         capability: SystemCapabilities.READ_USAGE,
       });
 
-      const grants = await methods.getCapabilitiesForPrincipal({
+      const grants = await getCapabilitiesForPrincipal({
         principalType: PrincipalType.USER,
-        principalId: userId.toString(), // string lookup
+        principalId: userId,
       });
 
       expect(grants).toHaveLength(1);
@@ -348,60 +313,68 @@ describe('SystemGrant methods', () => {
   });
 
   describe('tenant scoping', () => {
+    // Cross-tenant reads run under `runAsSystem` so RLS is inert and the application-level
+    // `tenantScope` predicate is the subject (conventions §8).
     it('tenant-scoped grant does not match platform-level query', async () => {
-      const userId = new mongoose.Types.ObjectId();
+      await runAsSystem(async () => {
+        const userId = newId();
 
-      await methods.grantCapability({
-        principalType: PrincipalType.USER,
-        principalId: userId,
-        capability: SystemCapabilities.READ_CONFIGS,
-        tenantId: 'tenant-1',
+        await grantCapability({
+          principalType: PrincipalType.USER,
+          principalId: userId,
+          capability: SystemCapabilities.READ_CONFIGS,
+          tenantId: 'tenant-1',
+        });
+
+        const result = await hasCapabilityForPrincipals({
+          principals: [{ principalType: PrincipalType.USER, principalId: userId }],
+          capability: SystemCapabilities.READ_CONFIGS,
+        });
+
+        expect(result).toBe(false);
       });
-
-      const result = await methods.hasCapabilityForPrincipals({
-        principals: [{ principalType: PrincipalType.USER, principalId: userId }],
-        capability: SystemCapabilities.READ_CONFIGS,
-      });
-
-      expect(result).toBe(false);
     });
 
     it('tenant-scoped grant matches same-tenant query', async () => {
-      const userId = new mongoose.Types.ObjectId();
+      await runAsSystem(async () => {
+        const userId = newId();
 
-      await methods.grantCapability({
-        principalType: PrincipalType.USER,
-        principalId: userId,
-        capability: SystemCapabilities.READ_CONFIGS,
-        tenantId: 'tenant-1',
+        await grantCapability({
+          principalType: PrincipalType.USER,
+          principalId: userId,
+          capability: SystemCapabilities.READ_CONFIGS,
+          tenantId: 'tenant-1',
+        });
+
+        const result = await hasCapabilityForPrincipals({
+          principals: [{ principalType: PrincipalType.USER, principalId: userId }],
+          capability: SystemCapabilities.READ_CONFIGS,
+          tenantId: 'tenant-1',
+        });
+
+        expect(result).toBe(true);
       });
-
-      const result = await methods.hasCapabilityForPrincipals({
-        principals: [{ principalType: PrincipalType.USER, principalId: userId }],
-        capability: SystemCapabilities.READ_CONFIGS,
-        tenantId: 'tenant-1',
-      });
-
-      expect(result).toBe(true);
     });
 
     it('tenant-scoped grant does not match different tenant', async () => {
-      const userId = new mongoose.Types.ObjectId();
+      await runAsSystem(async () => {
+        const userId = newId();
 
-      await methods.grantCapability({
-        principalType: PrincipalType.USER,
-        principalId: userId,
-        capability: SystemCapabilities.READ_CONFIGS,
-        tenantId: 'tenant-1',
+        await grantCapability({
+          principalType: PrincipalType.USER,
+          principalId: userId,
+          capability: SystemCapabilities.READ_CONFIGS,
+          tenantId: 'tenant-1',
+        });
+
+        const result = await hasCapabilityForPrincipals({
+          principals: [{ principalType: PrincipalType.USER, principalId: userId }],
+          capability: SystemCapabilities.READ_CONFIGS,
+          tenantId: 'tenant-2',
+        });
+
+        expect(result).toBe(false);
       });
-
-      const result = await methods.hasCapabilityForPrincipals({
-        principals: [{ principalType: PrincipalType.USER, principalId: userId }],
-        capability: SystemCapabilities.READ_CONFIGS,
-        tenantId: 'tenant-2',
-      });
-
-      expect(result).toBe(false);
     });
   });
 });

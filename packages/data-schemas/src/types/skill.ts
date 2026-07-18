@@ -1,5 +1,4 @@
 import type { CodeEnvRef } from 'librechat-data-provider';
-import type { Document, Types } from 'mongoose';
 
 /**
  * Skill — the single source of truth for a LibreChat skill.
@@ -33,7 +32,7 @@ export interface ISkill {
   body: string;
   /**
    * Structured YAML frontmatter (excluding `name` and `description`, which live as
-   * top-level columns). Stored as Mongoose Mixed so callers can extend without schema
+   * top-level columns). Stored as a JSONB blob so callers can extend without schema
    * churn; validated in strict mode via `validateSkillFrontmatter` — unknown keys
    * are rejected so expanding the allowed set is an intentional code change.
    */
@@ -65,7 +64,7 @@ export interface ISkill {
    */
   allowedTools?: string[];
   category?: string;
-  author: Types.ObjectId;
+  author: string;
   authorName: string;
   version: number;
   /**
@@ -96,7 +95,9 @@ export interface ISkill {
   isPublic?: boolean;
 }
 
-export interface ISkillDocument extends ISkill, Document {}
+export interface ISkillDocument extends ISkill {
+  _id: string;
+}
 
 /**
  * Lean summary projection returned by `listSkillsByAccess`. The list query
@@ -112,7 +113,7 @@ export type ISkillSummary = Omit<ISkill, 'body' | 'frontmatter'>;
  * `(skillId, relativePath)` is unique per skill.
  */
 export interface ISkillFile {
-  skillId: Types.ObjectId;
+  skillId: string;
   relativePath: string;
   file_id: string;
   filename: string;
@@ -125,7 +126,7 @@ export interface ISkillFile {
   bytes: number;
   category: 'script' | 'reference' | 'asset' | 'other';
   isExecutable: boolean;
-  author: Types.ObjectId;
+  author: string;
   tenantId?: string;
   /** Lazily cached text content (≤ 512 KB). Populated on first read; cleared on re-upload. */
   content?: string;
@@ -141,4 +142,6 @@ export interface ISkillFile {
   updatedAt?: Date;
 }
 
-export interface ISkillFileDocument extends ISkillFile, Document {}
+export interface ISkillFileDocument extends ISkillFile {
+  _id: string;
+}

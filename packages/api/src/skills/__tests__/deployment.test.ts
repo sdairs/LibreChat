@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import { logger } from '@librechat/data-schemas';
 import type { CodeEnvRef } from 'librechat-data-provider';
 import type { DeploymentSkillBaseMethods } from '../deployment';
@@ -65,7 +65,7 @@ async function writeDeploymentSkill(
   return skillDir;
 }
 
-function encodeTestCursor(row: { _id: Types.ObjectId; updatedAt: Date }): string {
+function encodeTestCursor(row: { _id: string; updatedAt: Date }): string {
   return Buffer.from(
     JSON.stringify({
       updatedAt: row.updatedAt.toISOString(),
@@ -214,8 +214,8 @@ describe('createDeploymentSkillMethods', () => {
     });
 
     const deploymentId = getDeploymentSkillIds()[0];
-    const dbId = new Types.ObjectId();
-    const dbAuthor = new Types.ObjectId();
+    const dbId = uuidv7();
+    const dbAuthor = uuidv7();
     const dbSkill = {
       _id: dbId,
       name: 'db-skill',
@@ -289,7 +289,7 @@ describe('createDeploymentSkillMethods', () => {
       'references/guide.txt',
     ]);
     const guideFile = files?.find((file) => file.relativePath === 'references/guide.txt');
-    expect(guideFile?._id).toBeInstanceOf(Types.ObjectId);
+    expect(guideFile?._id).toEqual(expect.any(String));
     expect(guideFile?.skillId.toString()).toBe(deploymentId.toString());
     expect(guideFile).toMatchObject({
       file_id: expect.any(String),
@@ -299,7 +299,7 @@ describe('createDeploymentSkillMethods', () => {
       bytes: 'reference notes'.length,
       category: 'reference',
       isExecutable: false,
-      author: expect.any(Types.ObjectId),
+      author: expect.any(String),
     });
     expect(guideFile?.createdAt.getTime()).toEqual(expect.any(Number));
     expect(guideFile?.updatedAt.getTime()).toEqual(expect.any(Number));
@@ -348,9 +348,9 @@ describe('createDeploymentSkillMethods', () => {
     });
 
     const deploymentId = getDeploymentSkillIds()[0];
-    const dbId = new Types.ObjectId();
-    const otherId = new Types.ObjectId();
-    const dbAuthor = new Types.ObjectId();
+    const dbId = uuidv7();
+    const otherId = uuidv7();
+    const dbAuthor = uuidv7();
     const shadowedSkill = {
       _id: dbId,
       name: 'analysis-kit',
@@ -466,9 +466,9 @@ describe('createDeploymentSkillMethods', () => {
       env: { [DEPLOYMENT_SKILLS_DIR_ENV]: 'config/skills' },
     });
 
-    const dbId = new Types.ObjectId();
-    const nextId = new Types.ObjectId();
-    const dbAuthor = new Types.ObjectId();
+    const dbId = uuidv7();
+    const nextId = uuidv7();
+    const dbAuthor = uuidv7();
     const shadowedUpdatedAt = new Date('2026-01-02T00:00:00.000Z');
     const shadowedSkill = {
       _id: dbId,
@@ -539,10 +539,10 @@ describe('createDeploymentSkillMethods', () => {
       env: { [DEPLOYMENT_SKILLS_DIR_ENV]: 'config/skills' },
     });
 
-    const hiddenId = new Types.ObjectId();
-    const visibleId = new Types.ObjectId();
-    const nextId = new Types.ObjectId();
-    const dbAuthor = new Types.ObjectId();
+    const hiddenId = uuidv7();
+    const visibleId = uuidv7();
+    const nextId = uuidv7();
+    const dbAuthor = uuidv7();
     const hiddenSkill = {
       _id: hiddenId,
       name: 'analysis-kit',

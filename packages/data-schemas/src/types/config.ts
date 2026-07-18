@@ -1,6 +1,5 @@
 import { PrincipalType, PrincipalModel } from 'librechat-data-provider';
 import type { TCustomConfig } from 'librechat-data-provider';
-import type { Document, Types } from 'mongoose';
 
 /**
  * Configuration override for a principal (user, group, or role).
@@ -10,8 +9,8 @@ import type { Document, Types } from 'mongoose';
 export type Config = {
   /** The type of principal (user, group, role) */
   principalType: PrincipalType;
-  /** The ID of the principal (ObjectId for users/groups, string for roles) */
-  principalId: Types.ObjectId | string;
+  /** The ID of the principal (uuid string for users/groups, role name for roles) */
+  principalId: string;
   /** The model name for the principal */
   principalModel: PrincipalModel;
   /** Priority level for determining merge order (higher = more specific) */
@@ -32,7 +31,6 @@ export type Config = {
   updatedAt?: Date;
 };
 
-export type IConfig = Config &
-  Document & {
-    _id: Types.ObjectId;
-  };
+export type IConfig = Config & {
+  _id: string;
+};

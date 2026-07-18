@@ -1,7 +1,8 @@
 const fs = require('fs');
+const net = require('net');
 const request = require('supertest');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const mongoose = require('mongoose');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb } = require('@librechat/data-schemas/testing');
 
 jest.mock('~/server/services/Config', () => ({
   loadCustomConfig: jest.fn(() => Promise.resolve({})),
@@ -35,8 +36,8 @@ jest.mock('~/config', () => ({
 describe('Server metrics route', () => {
   jest.setTimeout(30_000);
 
-  let mongoServer;
   let app;
+  let t;
 
   const originalReadFileSync = fs.readFileSync;
 
@@ -69,10 +70,16 @@ describe('Server metrics route', () => {
       '<!DOCTYPE html><html><head><title>LibreChat</title></head><body><div id="root"></div></body></html>',
     );
 
-    mongoServer = await MongoMemoryServer.create();
-    process.env.MONGO_URI = mongoServer.getUri();
     process.env.PORT = '0';
     process.env.METRICS_SECRET = 'test-secret';
+
+    // The server boot path seeds and reads PG-backed domains, so the DAL singleton must point at
+    // an isolated test DB BEFORE the server module loads. The test DB is already migrated from the
+    // template, so skip the in-process migrator (which would open its own owner-role pool).
+    process.env.SKIP_DB_MIGRATIONS = 'true';
+    t = await createTestDb();
+    setDbForTests(t.app);
+
     app = require('~/server');
 
     await healthCheckPoll(app);
@@ -84,8 +91,13 @@ describe('Server metrics route', () => {
 
   afterAll(async () => {
     delete process.env.METRICS_SECRET;
-    await mongoServer.stop();
-    await mongoose.disconnect();
+    // `require('~/server')` auto-boots and calls `app.listen`, leaving an HTTP server the module
+    // never exposes for shutdown. Close it here so the jest worker exits cleanly instead of being
+    // force-exited by the lingering listener.
+    await closeBootServer();
+    setDbForTests(undefined);
+    await t.drop();
+    delete process.env.SKIP_DB_MIGRATIONS;
   });
 
   it('returns 401 at /metrics when METRICS_SECRET is unset', async () => {
@@ -144,6 +156,13 @@ describe('Server metrics route', () => {
     expect(response.status).toBe(200);
   });
 });
+
+// Closes any HTTP server left listening by the auto-booted server module (supertest's per-request
+// servers have already closed by teardown, so only the `app.listen` listener remains).
+async function closeBootServer() {
+  const servers = process._getActiveHandles().filter((handle) => handle instanceof net.Server);
+  await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+}
 
 async function healthCheckPoll(app, retries = 0) {
   const maxRetries = Math.floor(10000 / 30);

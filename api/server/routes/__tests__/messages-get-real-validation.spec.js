@@ -80,14 +80,6 @@ jest.mock('~/server/middleware', () => {
   };
 });
 
-jest.mock('~/db/models', () => ({
-  Message: {
-    findOne: jest.fn(),
-    find: jest.fn(),
-    meiliSearch: jest.fn(),
-  },
-}));
-
 describe('GET /api/messages/:conversationId with real validation middleware', () => {
   let app;
   const { getConvo, getMessages } = require('~/models');

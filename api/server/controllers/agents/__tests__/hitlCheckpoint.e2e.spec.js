@@ -3,20 +3,20 @@
  *
  * Every HITL-specific component here is REAL: the `@librechat/agents` Run (driven by the
  * SDK's FakeChatModel scripted to call a gated tool), the PreToolUse approval hook +
- * `humanInTheLoop` wiring, the LazyMongoSaver over mongodb-memory-server, the
- * GenerationJobManager (in-memory services), and the `/agents/chat/resume` controller via
+ * `humanInTheLoop` wiring, the LazyPostgresSaver over the embedded-postgres jest harness (the
+ * `langgraph` schema), the GenerationJobManager (in-memory services), and the
+ * `/agents/chat/resume` controller via
  * supertest. Only LibreChat's persistence adapters (`~/models`), request cleanup, and the
  * concurrency gate are mocked. This is the cross-layer seam none of the unit suites cover:
  * pause → durable checkpoint → HTTP approval → rebuilt-run resume → finalize prune.
  */
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
 const { z } = require('zod');
 const { tool } = require('@langchain/core/tools');
 const { HumanMessage } = require('@langchain/core/messages');
 const { Run, Providers, FakeChatModel } = require('@librechat/agents');
+const { createTestDb } = require('@librechat/data-schemas/testing');
 
 const mockLogger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
 
@@ -55,13 +55,30 @@ const {
   deleteAgentCheckpoint,
   buildHITLRunWiring,
   resolveToolApprovalPolicy,
+  LANGGRAPH_SCHEMA,
   __resetCheckpointerForTests,
+  __setCheckpointerConnectionForTests,
 } = require('@librechat/api');
 const ResumeAgentController = require('~/server/controllers/agents/resume');
 
 const USER_ID = 'hitl-e2e-user';
-const MONGO_CFG = { type: 'mongo', ttl: 3600 };
+// `type: 'postgres'` selects the durable Postgres saver.
+const DURABLE_CFG = { type: 'postgres', ttl: 3600 };
 const GATED_TOOL = 'guarded_echo';
+
+/** Fixed local-dev credentials seeded by the PG jest harness bootstrap (mirrors testing/db.ts). */
+const APP_ROLE = 'librechat_app';
+const APP_PASSWORD = 'librechat_app';
+
+/** Build the app-role + migration-role (superuser) connection strings for a test database. */
+function connectionsFor(dbName) {
+  const admin = new URL(process.env.PG_TEST_URL);
+  const { hostname: host, port } = admin;
+  return {
+    appConnectionString: `postgres://${APP_ROLE}:${APP_PASSWORD}@${host}:${port}/${dbName}`,
+    migrateConnectionString: `postgres://${admin.username}:${admin.password}@${host}:${port}/${dbName}`,
+  };
+}
 
 /** Side-effect counter: proves the gated tool runs exactly once across pause+resume. */
 let toolExecutions = 0;
@@ -124,40 +141,46 @@ async function waitFor(predicate, { timeoutMs = 10_000, intervalMs = 50 } = {}) 
   throw new Error('waitFor: condition not met within timeout');
 }
 
-async function checkpointCounts(conversationId) {
-  const db = mongoose.connection.db;
-  return {
-    checkpoints: await db
-      .collection('agent_checkpoints')
-      .countDocuments({ thread_id: conversationId }),
-    writes: await db
-      .collection('agent_checkpoint_writes')
-      .countDocuments({ thread_id: conversationId }),
-  };
+/** Count rows in a langgraph table for a thread, via the (granted) raw app pool. */
+async function countRows(table, conversationId) {
+  const { rows } = await t.rawPool.query(
+    `SELECT count(*)::int AS n FROM "${LANGGRAPH_SCHEMA}".${table} WHERE thread_id = $1`,
+    [conversationId],
+  );
+  return rows[0].n;
 }
 
-let mongoServer;
+async function checkpointCounts(conversationId) {
+  const [checkpoints, writes] = await Promise.all([
+    countRows('checkpoints', conversationId),
+    countRows('checkpoint_writes', conversationId),
+  ]);
+  return { checkpoints, writes };
+}
+
+let t;
 let saver;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  __resetCheckpointerForTests();
-  saver = await getAgentCheckpointer(MONGO_CFG);
+  t = await createTestDb();
+  __setCheckpointerConnectionForTests(connectionsFor(t.name));
+  await __resetCheckpointerForTests();
+  saver = await getAgentCheckpointer(DURABLE_CFG);
 
   GenerationJobManager.configure({ ...createStreamServices(), cleanupOnComplete: false });
   GenerationJobManager.initialize();
   // Mirrors api/server/index.js: expiry prunes the paused run's durable checkpoint.
   GenerationJobManager.setApprovalExpiredHandler(async (conversationId) => {
-    await deleteAgentCheckpoint(conversationId, MONGO_CFG);
+    await deleteAgentCheckpoint(conversationId, DURABLE_CFG);
   });
 }, 60000);
 
 afterAll(async () => {
   GenerationJobManager.setApprovalExpiredHandler(null);
   await GenerationJobManager.destroy();
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  await __resetCheckpointerForTests();
+  __setCheckpointerConnectionForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(() => {
@@ -277,7 +300,7 @@ describe('HITL checkpoint lifecycle (full wiring)', () => {
     app.use(express.json());
     app.use((req, _res, next) => {
       req.user = { id: USER_ID };
-      req.config = { endpoints: { agents: { checkpointer: MONGO_CFG } }, interfaceConfig: {} };
+      req.config = { endpoints: { agents: { checkpointer: DURABLE_CFG } }, interfaceConfig: {} };
       next();
     });
     app.post('/api/agents/chat/resume', (req, res, next) =>

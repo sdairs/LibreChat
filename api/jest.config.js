@@ -16,6 +16,8 @@ module.exports = {
   coverageDirectory: 'coverage',
   maxWorkers: '50%',
   testTimeout: 30000, // 30 seconds timeout for all tests
+  globalSetup: '<rootDir>/test/pgSetup.js',
+  globalTeardown: '<rootDir>/test/pgTeardown.js',
   setupFiles: ['./test/jestSetup.js', './test/__mocks__/logger.js'],
   moduleNameMapper: {
     '~/(.*)': '<rootDir>/$1',

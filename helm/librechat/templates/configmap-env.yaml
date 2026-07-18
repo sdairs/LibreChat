@@ -9,17 +9,8 @@ data:
   {{- if (index .Values "librechat-rag-api" "enabled") }}
   RAG_API_URL: http://{{ include "rag.fullname" (index .Subcharts "librechat-rag-api") | lower }}.{{ .Release.Namespace | lower }}.svc.cluster.local:8000 
   {{- end }}
-  {{- if and (not (dig "configEnv" "MEILI_HOST" "" .Values.librechat)) .Values.meilisearch.enabled }}
-  MEILI_HOST: http://{{ include "meilisearch.fullname" .Subcharts.meilisearch }}.{{ .Release.Namespace | lower }}.svc.cluster.local:7700
-  {{- end }}
-  {{- if and (not (dig "configEnv" "MONGO_URI" "" .Values.librechat)) .Values.mongodb.enabled }}
-  MONGO_URI: mongodb://{{ include "mongodb.service.nameOverride" .Subcharts.mongodb }}.{{ .Release.Namespace | lower }}.svc.cluster.local:27017/LibreChat
-  {{- end }}
-  {{- if and (not (dig "configEnv" "USE_REDIS" "" .Values.librechat)) .Values.redis.enabled }}
-  USE_REDIS: "true"
-  {{- end }}
-  {{- if and (not (dig "configEnv" "REDIS_URI" "" .Values.librechat)) .Values.redis.enabled }}
-  REDIS_URI: {{ include "librechat.bundledRedisURI" . }}
+  {{- if and .Values.database.skipMigrations (not (dig "configEnv" "SKIP_DB_MIGRATIONS" "" .Values.librechat)) }}
+  SKIP_DB_MIGRATIONS: "true"
   {{- end }}
   {{- if and $adminPanelUrl (not $configAdminPanelUrl) }}
   ADMIN_PANEL_URL: {{ $adminPanelUrl | quote }}

@@ -6,7 +6,7 @@ import { MCPServerInspector } from '~/mcp/registry/MCPServerInspector';
 // Mock MCPServerInspector to avoid actual server connections
 jest.mock('~/mcp/registry/MCPServerInspector');
 
-// Mock ServerConfigsDB to avoid mongoose dependency
+// Mock ServerConfigsDB to avoid a real database dependency
 jest.mock('~/mcp/registry/db/ServerConfigsDB', () => ({
   ServerConfigsDB: jest.fn().mockImplementation(() => ({
     get: jest.fn().mockResolvedValue(undefined),
@@ -24,9 +24,6 @@ jest.mock('~/mcp/registry/db/ServerConfigsDB', () => ({
 const FIXED_TIME = 1699564800000;
 const originalDateNow = Date.now;
 Date.now = jest.fn(() => FIXED_TIME);
-
-// Mock mongoose for registry initialization
-const mockMongoose = {} as typeof import('mongoose');
 
 /**
  * Unit tests for MCPServersRegistry using in-memory cache.
@@ -67,7 +64,7 @@ describe('MCPServersRegistry', () => {
     (MCPServersRegistry as unknown as { instance: undefined }).instance = undefined;
 
     // Create a new instance for testing
-    MCPServersRegistry.createInstance(mockMongoose);
+    MCPServersRegistry.createInstance();
     registry = MCPServersRegistry.getInstance();
 
     // Mock MCPServerInspector.inspect to return the config that's passed in
@@ -230,7 +227,7 @@ describe('MCPServersRegistry', () => {
       }>,
     ): MCPServersRegistry => {
       (MCPServersRegistry as unknown as { instance: undefined }).instance = undefined;
-      MCPServersRegistry.createInstance(mockMongoose, allowedDomains, allowedAddresses, resolver);
+      MCPServersRegistry.createInstance(allowedDomains, allowedAddresses, resolver);
       return MCPServersRegistry.getInstance();
     };
 

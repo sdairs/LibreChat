@@ -1,8 +1,9 @@
 const express = require('express');
 const request = require('supertest');
 const JSZip = require('jszip');
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { v4: uuidv4 } = require('uuid');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 
 jest.mock('librechat-data-provider', () => {
   const actual = jest.requireActual('librechat-data-provider');
@@ -24,13 +25,7 @@ jest.mock('librechat-data-provider', () => {
   };
 });
 
-const {
-  SystemRoles,
-  ResourceType,
-  AccessRoleIds,
-  PrincipalType,
-  PermissionBits,
-} = require('librechat-data-provider');
+const { SystemRoles, ResourceType, AccessRoleIds, PrincipalType } = require('librechat-data-provider');
 
 let mockFileConfig;
 const mockMaybeRunGitHubSkillSyncForRequest = jest.fn(async () => false);
@@ -73,22 +68,12 @@ jest.mock('~/server/services/Skills/sync', () => ({
   maybeRunGitHubSkillSyncForRequest: mockMaybeRunGitHubSkillSyncForRequest,
 }));
 
+// Keep every DAL method real (PG-backed); only `getRoleByName` is a jest fn returning a permissive
+// SKILLS capability block for all test users, keeping role-permission seeding out of the suite.
 jest.mock('~/models', () => {
-  const mongoose = require('mongoose');
-  const { createMethods } = require('@librechat/data-schemas');
-  const methods = createMethods(mongoose, {
-    removeAllPermissions: async ({ resourceType, resourceId }) => {
-      const AclEntry = mongoose.models.AclEntry;
-      if (AclEntry) {
-        await AclEntry.deleteMany({ resourceType, resourceId });
-      }
-    },
-  });
-  // Override getRoleByName to return a permissive SKILLS capability block for all
-  // test users. The real role seeding relies on `initializeRoles` which this
-  // suite intentionally skips to keep setup minimal.
+  const actual = jest.requireActual('~/models');
   return {
-    ...methods,
+    ...actual,
     getRoleByName: jest.fn(),
   };
 });
@@ -98,16 +83,14 @@ jest.mock('~/server/middleware', () => ({
   canAccessSkillResource: jest.requireActual('~/server/middleware').canAccessSkillResource,
 }));
 
+const db = require('~/models');
+const { upsertSkillFile, updateSkillFileContent } = db;
+
 let app;
-let mongoServer;
+let t;
 let skillRoutes;
-let Skill;
-let SkillFile;
-let AclEntry;
-let AccessRole;
-let User;
 let testUsers;
-let testRoles;
+let ownerRoleId;
 let grantPermission;
 let currentTestUser;
 
@@ -116,27 +99,18 @@ function setTestUser(user) {
 }
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-
-  const dbModels = require('~/db/models');
-  Skill = dbModels.Skill;
-  SkillFile = dbModels.SkillFile;
-  AclEntry = dbModels.AclEntry;
-  AccessRole = dbModels.AccessRole;
-  User = dbModels.User;
+  t = await createTestDb();
+  setDbForTests(t.app);
 
   const permissionService = require('~/server/services/PermissionService');
   grantPermission = permissionService.grantPermission;
-
-  await setupTestData();
 
   app = express();
   app.use(express.json());
   app.use((req, res, next) => {
     if (currentTestUser) {
       req.user = {
-        ...(currentTestUser.toObject ? currentTestUser.toObject() : currentTestUser),
+        ...currentTestUser,
         id: currentTestUser._id.toString(),
         _id: currentTestUser._id,
         name: currentTestUser.name,
@@ -146,69 +120,50 @@ beforeAll(async () => {
     next();
   });
 
-  currentTestUser = testUsers.owner;
   skillRoutes = require('./skills');
   app.use('/api/skills', skillRoutes);
 });
 
-afterEach(async () => {
-  await Skill.deleteMany({});
-  await SkillFile.deleteMany({});
-  await AclEntry.deleteMany({});
-  currentTestUser = testUsers.owner;
+afterAll(async () => {
+  setDbForTests(undefined);
+  await t.drop();
+});
+
+beforeEach(async () => {
+  await setupTestData();
   mockFileConfig = undefined;
   mockMaybeRunGitHubSkillSyncForRequest.mockClear();
 });
 
-afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
-  jest.clearAllMocks();
+afterEach(() => {
+  currentTestUser = testUsers.owner;
 });
 
 async function setupTestData() {
-  testRoles = {
-    viewer: await AccessRole.create({
-      accessRoleId: AccessRoleIds.SKILL_VIEWER,
-      name: 'Viewer',
-      resourceType: ResourceType.SKILL,
-      permBits: PermissionBits.VIEW,
-    }),
-    editor: await AccessRole.create({
-      accessRoleId: AccessRoleIds.SKILL_EDITOR,
-      name: 'Editor',
-      resourceType: ResourceType.SKILL,
-      permBits: PermissionBits.VIEW | PermissionBits.EDIT,
-    }),
-    owner: await AccessRole.create({
-      accessRoleId: AccessRoleIds.SKILL_OWNER,
-      name: 'Owner',
-      resourceType: ResourceType.SKILL,
-      permBits:
-        PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
-    }),
-  };
+  await truncateAllTables(t);
+  await db.seedDefaultRoles();
+
+  ownerRoleId = (await db.findRoleByIdentifier(AccessRoleIds.SKILL_OWNER))._id;
 
   testUsers = {
-    owner: await User.create({
+    owner: {
+      _id: await seedUser(t.db, { name: 'Skill Owner', email: 'skill-owner@test.com' }),
       name: 'Skill Owner',
-      email: 'skill-owner@test.com',
       role: SystemRoles.USER,
-    }),
-    editor: await User.create({
+    },
+    editor: {
+      _id: await seedUser(t.db, { name: 'Skill Editor', email: 'skill-editor@test.com' }),
       name: 'Skill Editor',
-      email: 'skill-editor@test.com',
       role: SystemRoles.USER,
-    }),
-    noAccess: await User.create({
+    },
+    noAccess: {
+      _id: await seedUser(t.db, { name: 'No Access', email: 'no-access@test.com' }),
       name: 'No Access',
-      email: 'no-access@test.com',
       role: SystemRoles.USER,
-    }),
+    },
   };
 
-  const { getRoleByName } = require('~/models');
-  getRoleByName.mockImplementation((roleName) => {
+  db.getRoleByName.mockImplementation((roleName) => {
     if (roleName === SystemRoles.USER || roleName === SystemRoles.ADMIN) {
       return {
         permissions: {
@@ -223,6 +178,8 @@ async function setupTestData() {
     }
     return null;
   });
+
+  currentTestUser = testUsers.owner;
 }
 
 async function createSkillAsOwner(overrides = {}) {
@@ -256,14 +213,14 @@ describe('Skill routes', () => {
       // No warnings on a description that comfortably clears the threshold.
       expect(res.body.warnings).toBeUndefined();
 
-      const acl = await AclEntry.findOne({
-        resourceType: ResourceType.SKILL,
-        resourceId: res.body._id,
-        principalType: PrincipalType.USER,
-        principalId: testUsers.owner._id,
-      });
+      const entries = await db.findEntriesByResource(ResourceType.SKILL, res.body._id);
+      const acl = entries.find(
+        (e) =>
+          e.principalType === PrincipalType.USER &&
+          String(e.principalId) === testUsers.owner._id,
+      );
       expect(acl).toBeTruthy();
-      expect(acl.roleId.toString()).toBe(testRoles.owner._id.toString());
+      expect(acl.roleId.toString()).toBe(ownerRoleId.toString());
     });
 
     it('attaches a TOO_SHORT warning on create when description is under 20 chars', async () => {
@@ -387,9 +344,7 @@ describe('Skill routes', () => {
         }),
       );
 
-      const savedFile = await SkillFile.findOne({
-        relativePath: 'scripts/imported-script.sh',
-      }).lean();
+      const savedFile = await db.getSkillFileByPath(res.body._id, 'scripts/imported-script.sh');
       expect(savedFile).toEqual(
         expect.objectContaining({
           filepath: savedFilepath,
@@ -495,11 +450,8 @@ describe('Skill routes', () => {
       expect(res.status).toBe(200);
       expect(res.body.deleted).toBe(true);
 
-      const remainingAcl = await AclEntry.countDocuments({
-        resourceType: ResourceType.SKILL,
-        resourceId: created.body._id,
-      });
-      expect(remainingAcl).toBe(0);
+      const remainingAcl = await db.findEntriesByResource(ResourceType.SKILL, created.body._id);
+      expect(remainingAcl).toHaveLength(0);
     });
 
     it('returns 403 for a non-owner', async () => {
@@ -529,13 +481,11 @@ describe('Skill routes', () => {
   });
 
   describe('GET /api/skills/:id/files/*relativePath', () => {
-    const { upsertSkillFile, updateSkillFileContent } = require('~/models');
-
     async function seedNestedFile(skillId, relativePath, content) {
       await upsertSkillFile({
         skillId,
         relativePath,
-        file_id: `file-${relativePath}`,
+        file_id: uuidv4(),
         filename: relativePath.split('/').pop(),
         filepath: `/tmp/${relativePath}`,
         source: 'local',
@@ -608,14 +558,12 @@ describe('Skill routes', () => {
   });
 
   describe('DELETE /api/skills/:id/files/*relativePath', () => {
-    const { upsertSkillFile } = require('~/models');
-
     it('deletes an existing skill file, bumps skill version, and returns 200', async () => {
       const created = await createSkillAsOwner();
       await upsertSkillFile({
         skillId: created.body._id,
         relativePath: 'scripts/parse.sh',
-        file_id: 'file-1',
+        file_id: uuidv4(),
         filename: 'parse.sh',
         filepath: '/tmp/parse.sh',
         source: 'local',
@@ -648,7 +596,7 @@ describe('Skill routes', () => {
       await upsertSkillFile({
         skillId: created.body._id,
         relativePath: 'references/notes.md',
-        file_id: 'file-2',
+        file_id: uuidv4(),
         filename: 'notes.md',
         filepath: '/tmp/notes.md',
         source: 'local',

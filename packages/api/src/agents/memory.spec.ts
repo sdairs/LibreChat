@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 import { Run, Providers } from '@librechat/agents';
 import { MemoryScope } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
@@ -83,8 +83,8 @@ jest.mock('@librechat/agents', () => {
 
 function createTestUser(overrides: Partial<IUser> = {}): IUser {
   return {
-    _id: new Types.ObjectId(),
-    id: new Types.ObjectId().toString(),
+    _id: new ObjectId(),
+    id: new ObjectId().toString(),
     username: 'testuser',
     email: 'test@example.com',
     name: 'Test User',

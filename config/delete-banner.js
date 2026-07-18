@@ -1,6 +1,6 @@
 const path = require('path');
-const mongoose = require('mongoose');
-const { Banner } = require('@librechat/data-schemas').createModels(mongoose);
+const { sql } = require('drizzle-orm');
+const { getDb, closeDb } = require('@librechat/data-schemas');
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
 const { askQuestion, silentExit } = require('./helpers');
 const connect = require('./connect');
@@ -15,26 +15,30 @@ const connect = require('./connect');
   const now = new Date();
 
   try {
-    const banner = await Banner.findOne({
-      displayFrom: { $lte: now },
-      $or: [{ displayTo: { $gte: now } }, { displayTo: null }],
-    });
+    const banners = await getDb().execute(
+      sql`SELECT id, message, display_from, display_to, is_public
+          FROM banners
+          WHERE display_from <= ${now} AND (display_to >= ${now} OR display_to IS NULL)
+          LIMIT 1`,
+    );
+    const banner = banners.rows[0];
 
     if (!banner) {
       console.yellow('No banner found to delete.');
+      await closeDb();
       silentExit(0);
     }
 
     console.purple('Current banner:');
     console.log(`Message: ${banner.message}`);
-    console.log(`Display From: ${banner.displayFrom}`);
-    console.log(`Display To: ${banner.displayTo || 'Not specified'}`);
-    console.log(`Is Public: ${banner.isPublic}`);
+    console.log(`Display From: ${banner.display_from}`);
+    console.log(`Display To: ${banner.display_to || 'Not specified'}`);
+    console.log(`Is Public: ${banner.is_public}`);
 
     const confirmDelete = await askQuestion('Do you want to delete this banner? (y/N): ');
 
     if (confirmDelete.toLowerCase() === 'y') {
-      await Banner.findByIdAndDelete(banner._id);
+      await getDb().execute(sql`DELETE FROM banners WHERE id = ${banner.id}`);
       console.green('Banner deleted successfully!');
     } else {
       console.yellow('Banner deletion cancelled.');
@@ -42,9 +46,11 @@ const connect = require('./connect');
   } catch (error) {
     console.red('Error: ' + error.message);
     console.error(error);
+    await closeDb();
     silentExit(1);
   }
 
+  await closeDb();
   silentExit(0);
 })();
 

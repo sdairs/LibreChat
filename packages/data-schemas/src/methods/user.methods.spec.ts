@@ -1,19 +1,19 @@
-import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { eq } from 'drizzle-orm';
 import { AUTH_USER_DOC_BY_ID_PREFIX, CacheKeys } from 'librechat-data-provider';
-import type * as t from '~/types';
-import balanceSchema from '~/schema/balance';
+
+import type { TestDb } from '~/testing';
+
+import { getInsertTenantId, isUniqueViolation, newId, setDbForTests } from '~/db';
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { balances, users } from '~/db/schema';
 import { createUserMethods } from './user';
-import userSchema from '~/schema/user';
 
 /** Mocking crypto for generateToken */
 jest.mock('~/crypto', () => ({
   signPayload: jest.fn().mockResolvedValue('mocked-token'),
 }));
 
-let mongoServer: MongoMemoryServer;
-let User: mongoose.Model<t.IUser>;
-let Balance: mongoose.Model<t.IBalance>;
+let t: TestDb;
 let methods: ReturnType<typeof createUserMethods>;
 
 const ORIGINAL_AUTH_USER_CACHE_ENV = {
@@ -35,85 +35,68 @@ function enableAuthUserDocCache() {
 }
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-  await mongoose.connect(mongoUri);
-
-  /** Register models */
-  User = mongoose.models.User || mongoose.model<t.IUser>('User', userSchema);
-  Balance = mongoose.models.Balance || mongoose.model<t.IBalance>('Balance', balanceSchema);
-
-  /** Initialize methods */
-  methods = createUserMethods(mongoose);
+  t = await createTestDb();
+  setDbForTests(t.app);
+  methods = createUserMethods();
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
   restoreAuthUserCacheEnv();
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(t);
 });
 
 afterEach(() => {
   restoreAuthUserCacheEnv();
 });
 
-describe('User schema indexes', () => {
-  test('should define an issuer-bound idOnTheSource lookup index', async () => {
-    await User.syncIndexes();
-
-    const indexes = await User.collection.indexes();
-
-    expect(indexes).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          key: { idOnTheSource: 1, openidIssuer: 1, tenantId: 1 },
-        }),
-      ]),
-    );
-  });
-
-  test('should allow the same OpenID subject from different issuers', async () => {
-    await User.syncIndexes();
-
-    await User.create({
+describe('users OpenID uniqueness constraint', () => {
+  test('allows the same OpenID subject from different issuers, rejects a duplicate issuer', async () => {
+    await t.db.insert(users).values({
+      id: newId(),
       email: 'issuer-a@example.com',
       provider: 'openid',
       openidId: 'shared-sub',
       openidIssuer: 'https://issuer-a.example.com',
+      tenantId: getInsertTenantId(),
     });
 
     await expect(
-      User.create({
+      t.db.insert(users).values({
+        id: newId(),
         email: 'issuer-b@example.com',
         provider: 'openid',
         openidId: 'shared-sub',
         openidIssuer: 'https://issuer-b.example.com',
+        tenantId: getInsertTenantId(),
       }),
-    ).resolves.toBeTruthy();
+    ).resolves.toBeDefined();
 
-    await expect(
-      User.create({
+    let caught: unknown;
+    try {
+      await t.db.insert(users).values({
+        id: newId(),
         email: 'issuer-a-duplicate@example.com',
         provider: 'openid',
         openidId: 'shared-sub',
         openidIssuer: 'https://issuer-a.example.com',
-      }),
-    ).rejects.toThrow(/duplicate key/);
+        tenantId: getInsertTenantId(),
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(isUniqueViolation(caught)).toBe(true);
   });
 });
 
 describe('User Methods - Database Tests', () => {
   describe('findUser', () => {
     test('should find user by exact email', async () => {
-      await User.create({
-        name: 'Test User',
-        email: 'test@example.com',
-        provider: 'local',
-      });
+      await seedUser(t.db, { name: 'Test User', email: 'test@example.com', provider: 'local' });
 
       const found = await methods.findUser({ email: 'test@example.com' });
 
@@ -122,46 +105,29 @@ describe('User Methods - Database Tests', () => {
     });
 
     test('should find user by email with different case (case-insensitive)', async () => {
-      await User.create({
-        name: 'Test User',
-        email: 'test@example.com', // stored lowercase by schema
-        provider: 'local',
-      });
+      await seedUser(t.db, { name: 'Test User', email: 'test@example.com', provider: 'local' });
 
-      /** Test various case combinations - all should find the same user */
       const foundUpper = await methods.findUser({ email: 'TEST@EXAMPLE.COM' });
       const foundMixed = await methods.findUser({ email: 'Test@Example.COM' });
       const foundLower = await methods.findUser({ email: 'test@example.com' });
 
-      expect(foundUpper).toBeDefined();
       expect(foundUpper?.email).toBe('test@example.com');
-
-      expect(foundMixed).toBeDefined();
       expect(foundMixed?.email).toBe('test@example.com');
-
-      expect(foundLower).toBeDefined();
       expect(foundLower?.email).toBe('test@example.com');
     });
 
     test('should find user by email with leading/trailing whitespace (trimmed)', async () => {
-      await User.create({
-        name: 'Test User',
-        email: 'test@example.com',
-        provider: 'local',
-      });
+      await seedUser(t.db, { name: 'Test User', email: 'test@example.com', provider: 'local' });
 
       const foundWithSpaces = await methods.findUser({ email: '  test@example.com  ' });
       const foundWithTabs = await methods.findUser({ email: '\ttest@example.com\t' });
 
-      expect(foundWithSpaces).toBeDefined();
       expect(foundWithSpaces?.email).toBe('test@example.com');
-
-      expect(foundWithTabs).toBeDefined();
       expect(foundWithTabs?.email).toBe('test@example.com');
     });
 
     test('should find user by email with both case difference and whitespace', async () => {
-      await User.create({
+      await seedUser(t.db, {
         name: 'Test User',
         email: 'john.doe@example.com',
         provider: 'local',
@@ -169,12 +135,11 @@ describe('User Methods - Database Tests', () => {
 
       const found = await methods.findUser({ email: '  John.Doe@EXAMPLE.COM  ' });
 
-      expect(found).toBeDefined();
       expect(found?.email).toBe('john.doe@example.com');
     });
 
     test('should normalize email in $or conditions', async () => {
-      await User.create({
+      await seedUser(t.db, {
         name: 'Test User',
         email: 'test@example.com',
         provider: 'openid',
@@ -185,12 +150,11 @@ describe('User Methods - Database Tests', () => {
         $or: [{ openidId: 'different-id' }, { email: 'TEST@EXAMPLE.COM' }],
       });
 
-      expect(found).toBeDefined();
       expect(found?.email).toBe('test@example.com');
     });
 
     test('should find user by non-email criteria without affecting them', async () => {
-      await User.create({
+      await seedUser(t.db, {
         name: 'Test User',
         email: 'test@example.com',
         provider: 'openid',
@@ -199,12 +163,11 @@ describe('User Methods - Database Tests', () => {
 
       const found = await methods.findUser({ openidId: 'openid-123' });
 
-      expect(found).toBeDefined();
       expect(found?.openidId).toBe('openid-123');
     });
 
     test('should apply field selection correctly', async () => {
-      await User.create({
+      await seedUser(t.db, {
         name: 'Test User',
         email: 'test@example.com',
         provider: 'local',
@@ -213,7 +176,6 @@ describe('User Methods - Database Tests', () => {
 
       const found = await methods.findUser({ email: 'test@example.com' }, 'email name');
 
-      expect(found).toBeDefined();
       expect(found?.email).toBe('test@example.com');
       expect(found?.name).toBe('Test User');
       expect(found?.username).toBeUndefined();
@@ -228,16 +190,19 @@ describe('User Methods - Database Tests', () => {
   });
 
   describe('createUser', () => {
-    test('should create a user and return ObjectId by default', async () => {
+    test('should create a user and return its id string by default', async () => {
       const result = await methods.createUser({
         name: 'New User',
         email: 'new@example.com',
         provider: 'local',
       });
 
-      expect(result).toBeInstanceOf(mongoose.Types.ObjectId);
+      expect(typeof result).toBe('string');
 
-      const user = await User.findById(result);
+      const [user] = await t.db
+        .select()
+        .from(users)
+        .where(eq(users.id, result as string));
       expect(user).toBeDefined();
       expect(user?.name).toBe('New User');
       expect(user?.email).toBe('new@example.com');
@@ -267,7 +232,7 @@ describe('User Methods - Database Tests', () => {
         provider: 'local',
       });
 
-      const user = await User.findOne({ email: 'new@example.com' });
+      const [user] = await t.db.select().from(users).where(eq(users.email, 'new@example.com'));
       expect(user).toBeDefined();
       expect(user?.email).toBe('new@example.com');
     });
@@ -285,7 +250,7 @@ describe('User Methods - Database Tests', () => {
       );
 
       expect(result).toHaveProperty('expiresAt');
-      const expiresAt = (result as t.IUser).expiresAt;
+      const expiresAt = (result as { expiresAt?: Date }).expiresAt;
       expect(expiresAt).toBeInstanceOf(Date);
 
       /** Should expire in approximately 1 week */
@@ -308,7 +273,10 @@ describe('User Methods - Database Tests', () => {
         },
       );
 
-      const balance = await Balance.findOne({ user: userId });
+      const [balance] = await t.db
+        .select()
+        .from(balances)
+        .where(eq(balances.userId, userId as string));
       expect(balance).toBeDefined();
       expect(balance?.tokenCredits).toBe(1000);
     });
@@ -316,32 +284,27 @@ describe('User Methods - Database Tests', () => {
 
   describe('updateUser', () => {
     test('should update user fields', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Original Name',
         email: 'test@example.com',
         provider: 'local',
       });
 
-      const updated = await methods.updateUser(user._id?.toString() ?? '', {
-        name: 'Updated Name',
-      });
+      const updated = await methods.updateUser(id, { name: 'Updated Name' });
 
-      expect(updated).toBeDefined();
       expect(updated?.name).toBe('Updated Name');
       expect(updated?.email).toBe('test@example.com');
     });
 
     test('should remove expiresAt field on update', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'TTL User',
         email: 'ttl@example.com',
         provider: 'local',
         expiresAt: new Date(Date.now() + 604800 * 1000),
       });
 
-      const updated = await methods.updateUser(user._id?.toString() || '', {
-        name: 'No longer TTL',
-      });
+      const updated = await methods.updateUser(id, { name: 'No longer TTL' });
 
       expect(updated).toBeDefined();
       expect(updated?.expiresAt).toBeUndefined();
@@ -349,22 +312,20 @@ describe('User Methods - Database Tests', () => {
 
     test('should invalidate cached auth user documents on update', async () => {
       enableAuthUserDocCache();
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Cached Auth User',
         email: 'cached-auth@example.com',
         provider: 'openid',
       });
-      const indexKey = `${AUTH_USER_DOC_BY_ID_PREFIX}:${user._id?.toString()}`;
+      const indexKey = `${AUTH_USER_DOC_BY_ID_PREFIX}:${id}`;
       const cache = {
         get: jest.fn().mockResolvedValue(['auth-cache-key-a', 'auth-cache-key-b']),
         delete: jest.fn().mockResolvedValue(true),
       };
       const getCache = jest.fn().mockReturnValue(cache);
-      const methodsWithCache = createUserMethods(mongoose, { getCache });
+      const methodsWithCache = createUserMethods({ getCache });
 
-      await methodsWithCache.updateUser(user._id?.toString() ?? '', {
-        name: 'Updated Cached Auth User',
-      });
+      await methodsWithCache.updateUser(id, { name: 'Updated Cached Auth User' });
 
       expect(getCache).toHaveBeenCalledWith(CacheKeys.AUTH_USER_DOC);
       expect(cache.get).toHaveBeenCalledWith(indexKey);
@@ -375,20 +336,20 @@ describe('User Methods - Database Tests', () => {
 
     test('should invalidate cached auth user documents on delete', async () => {
       enableAuthUserDocCache();
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Deleted Cached Auth User',
         email: 'deleted-cached-auth@example.com',
         provider: 'openid',
       });
-      const indexKey = `${AUTH_USER_DOC_BY_ID_PREFIX}:${user._id?.toString()}`;
+      const indexKey = `${AUTH_USER_DOC_BY_ID_PREFIX}:${id}`;
       const cache = {
         get: jest.fn().mockResolvedValue(['auth-cache-key-a']),
         delete: jest.fn().mockResolvedValue(true),
       };
       const getCache = jest.fn().mockReturnValue(cache);
-      const methodsWithCache = createUserMethods(mongoose, { getCache });
+      const methodsWithCache = createUserMethods({ getCache });
 
-      await methodsWithCache.deleteUserById(user._id?.toString() ?? '');
+      await methodsWithCache.deleteUserById(id);
 
       expect(getCache).toHaveBeenCalledWith(CacheKeys.AUTH_USER_DOC);
       expect(cache.get).toHaveBeenCalledWith(indexKey);
@@ -397,8 +358,7 @@ describe('User Methods - Database Tests', () => {
     });
 
     test('should return null for non-existent user', async () => {
-      const fakeId = new mongoose.Types.ObjectId();
-      const result = await methods.updateUser(fakeId.toString(), { name: 'Test' });
+      const result = await methods.updateUser(newId(), { name: 'Test' });
 
       expect(result).toBeNull();
     });
@@ -406,37 +366,34 @@ describe('User Methods - Database Tests', () => {
 
   describe('getUserById', () => {
     test('should get user by ID', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Test User',
         email: 'test@example.com',
         provider: 'local',
       });
 
-      const found = await methods.getUserById(user._id?.toString() || '');
+      const found = await methods.getUserById(id);
 
-      expect(found).toBeDefined();
       expect(found?.name).toBe('Test User');
     });
 
     test('should apply field selection', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Test User',
         email: 'test@example.com',
         provider: 'local',
         username: 'testuser',
       });
 
-      const found = await methods.getUserById(user._id?.toString() || '', 'name email');
+      const found = await methods.getUserById(id, 'name email');
 
-      expect(found).toBeDefined();
       expect(found?.name).toBe('Test User');
       expect(found?.email).toBe('test@example.com');
       expect(found?.username).toBeUndefined();
     });
 
     test('should return null for non-existent ID', async () => {
-      const fakeId = new mongoose.Types.ObjectId();
-      const found = await methods.getUserById(fakeId.toString());
+      const found = await methods.getUserById(newId());
 
       expect(found).toBeNull();
     });
@@ -444,14 +401,14 @@ describe('User Methods - Database Tests', () => {
 
   describe('acceptTerms', () => {
     test('sets termsAccepted and stamps termsAcceptedAt on first acceptance', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Terms User',
         email: 'terms@example.com',
         provider: 'local',
       });
 
       const before = Date.now();
-      const updated = await methods.acceptTerms(user._id?.toString() ?? '');
+      const updated = await methods.acceptTerms(id);
       const after = Date.now();
 
       expect(updated?.termsAccepted).toBe(true);
@@ -463,7 +420,7 @@ describe('User Methods - Database Tests', () => {
 
     test('preserves the original termsAcceptedAt on repeat acceptance', async () => {
       const originalAcceptedAt = new Date('2026-01-01T00:00:00.000Z');
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Repeat User',
         email: 'repeat@example.com',
         provider: 'local',
@@ -471,49 +428,48 @@ describe('User Methods - Database Tests', () => {
         termsAcceptedAt: originalAcceptedAt,
       });
 
-      const updated = await methods.acceptTerms(user._id?.toString() ?? '');
+      const updated = await methods.acceptTerms(id);
 
       expect(updated?.termsAccepted).toBe(true);
       expect((updated?.termsAcceptedAt as Date).getTime()).toBe(originalAcceptedAt.getTime());
     });
 
     test('backfills termsAcceptedAt for a legacy accepted user without a timestamp', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Legacy User',
         email: 'legacy@example.com',
         provider: 'local',
         termsAccepted: true,
       });
 
-      const updated = await methods.acceptTerms(user._id?.toString() ?? '');
+      const updated = await methods.acceptTerms(id);
 
       expect(updated?.termsAccepted).toBe(true);
       expect(updated?.termsAcceptedAt).toBeInstanceOf(Date);
     });
 
     test('returns null for non-existent user', async () => {
-      const fakeId = new mongoose.Types.ObjectId();
-      const result = await methods.acceptTerms(fakeId.toString());
+      const result = await methods.acceptTerms(newId());
 
       expect(result).toBeNull();
     });
 
     test('should invalidate cached auth user documents on acceptance', async () => {
       enableAuthUserDocCache();
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Cached Terms User',
         email: 'cached-terms@example.com',
         provider: 'openid',
       });
-      const indexKey = `${AUTH_USER_DOC_BY_ID_PREFIX}:${user._id?.toString()}`;
+      const indexKey = `${AUTH_USER_DOC_BY_ID_PREFIX}:${id}`;
       const cache = {
         get: jest.fn().mockResolvedValue(['auth-cache-key-a']),
         delete: jest.fn().mockResolvedValue(true),
       };
       const getCache = jest.fn().mockReturnValue(cache);
-      const methodsWithCache = createUserMethods(mongoose, { getCache });
+      const methodsWithCache = createUserMethods({ getCache });
 
-      await methodsWithCache.acceptTerms(user._id?.toString() ?? '');
+      await methodsWithCache.acceptTerms(id);
 
       expect(getCache).toHaveBeenCalledWith(CacheKeys.AUTH_USER_DOC);
       expect(cache.get).toHaveBeenCalledWith(indexKey);
@@ -524,24 +480,23 @@ describe('User Methods - Database Tests', () => {
 
   describe('deleteUserById', () => {
     test('should delete user by ID', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'To Delete',
         email: 'delete@example.com',
         provider: 'local',
       });
 
-      const result = await methods.deleteUserById(user._id?.toString() || '');
+      const result = await methods.deleteUserById(id);
 
       expect(result.deletedCount).toBe(1);
       expect(result.message).toBe('User was deleted successfully.');
 
-      const found = await User.findById(user._id);
-      expect(found).toBeNull();
+      const rows = await t.db.select().from(users).where(eq(users.id, id));
+      expect(rows).toHaveLength(0);
     });
 
     test('should return zero count for non-existent user', async () => {
-      const fakeId = new mongoose.Types.ObjectId();
-      const result = await methods.deleteUserById(fakeId.toString());
+      const result = await methods.deleteUserById(newId());
 
       expect(result.deletedCount).toBe(0);
       expect(result.message).toBe('No user found with that ID.');
@@ -549,30 +504,26 @@ describe('User Methods - Database Tests', () => {
   });
 
   describe('countUsers', () => {
-    test('should count all users', async () => {
-      await User.create([
-        { name: 'User 1', email: 'user1@example.com', provider: 'local' },
-        { name: 'User 2', email: 'user2@example.com', provider: 'local' },
-        { name: 'User 3', email: 'user3@example.com', provider: 'openid' },
-      ]);
+    beforeEach(async () => {
+      await seedUser(t.db, { name: 'User 1', email: 'user1@example.com', provider: 'local' });
+      await seedUser(t.db, { name: 'User 2', email: 'user2@example.com', provider: 'local' });
+      await seedUser(t.db, { name: 'User 3', email: 'user3@example.com', provider: 'openid' });
+    });
 
+    test('should count all users', async () => {
       const count = await methods.countUsers();
 
       expect(count).toBe(3);
     });
 
     test('should count users with filter', async () => {
-      await User.create([
-        { name: 'User 1', email: 'user1@example.com', provider: 'local' },
-        { name: 'User 2', email: 'user2@example.com', provider: 'local' },
-        { name: 'User 3', email: 'user3@example.com', provider: 'openid' },
-      ]);
-
       const count = await methods.countUsers({ provider: 'local' });
 
       expect(count).toBe(2);
     });
+  });
 
+  describe('countUsers empty collection', () => {
     test('should return zero for empty collection', async () => {
       const count = await methods.countUsers();
 
@@ -582,22 +533,30 @@ describe('User Methods - Database Tests', () => {
 
   describe('searchUsers', () => {
     beforeEach(async () => {
-      await User.create([
-        { name: 'John Doe', email: 'john@example.com', username: 'johnd', provider: 'local' },
-        { name: 'Jane Smith', email: 'jane@example.com', username: 'janes', provider: 'local' },
-        {
-          name: 'Bob Johnson',
-          email: 'bob@example.com',
-          username: 'bobbyj',
-          provider: 'local',
-        },
-        {
-          name: 'Alice Wonder',
-          email: 'alice@test.com',
-          username: 'alice',
-          provider: 'openid',
-        },
-      ]);
+      await seedUser(t.db, {
+        name: 'John Doe',
+        email: 'john@example.com',
+        username: 'johnd',
+        provider: 'local',
+      });
+      await seedUser(t.db, {
+        name: 'Jane Smith',
+        email: 'jane@example.com',
+        username: 'janes',
+        provider: 'local',
+      });
+      await seedUser(t.db, {
+        name: 'Bob Johnson',
+        email: 'bob@example.com',
+        username: 'bobbyj',
+        provider: 'local',
+      });
+      await seedUser(t.db, {
+        name: 'Alice Wonder',
+        email: 'alice@test.com',
+        username: 'alice',
+        provider: 'openid',
+      });
     });
 
     test('should search by name', async () => {
@@ -616,7 +575,7 @@ describe('User Methods - Database Tests', () => {
       const results = await methods.searchUsers({ searchPattern: 'alice' });
 
       expect(results).toHaveLength(1);
-      expect((results[0] as unknown as t.IUser)?.username).toBe('alice');
+      expect(results[0]?.username).toBe('alice');
     });
 
     test('should be case-insensitive', async () => {
@@ -643,8 +602,8 @@ describe('User Methods - Database Tests', () => {
       expect(results).toEqual([]);
     });
 
-    test('should treat regex metacharacters as literal search text', async () => {
-      await User.create({
+    test('should treat LIKE metacharacters as literal search text', async () => {
+      await seedUser(t.db, {
         name: 'Literal .* User',
         email: 'literal-star@test.com',
         username: 'literal-star',
@@ -654,11 +613,11 @@ describe('User Methods - Database Tests', () => {
       const results = await methods.searchUsers({ searchPattern: '.*' });
 
       expect(results).toHaveLength(1);
-      expect((results[0] as unknown as t.IUser).name).toBe('Literal .* User');
+      expect(results[0].name).toBe('Literal .* User');
     });
 
-    test('should handle invalid regex syntax as literal search text', async () => {
-      await User.create({
+    test('should handle bracket characters as literal search text', async () => {
+      await seedUser(t.db, {
         name: 'Regex [invalid User',
         email: 'regex-invalid@test.com',
         username: 'regex-invalid',
@@ -668,7 +627,7 @@ describe('User Methods - Database Tests', () => {
       const results = await methods.searchUsers({ searchPattern: '[invalid' });
 
       expect(results).toHaveLength(1);
-      expect((results[0] as unknown as t.IUser).name).toBe('Regex [invalid User');
+      expect(results[0].name).toBe('Regex [invalid User');
     });
 
     test('should apply field selection', async () => {
@@ -687,81 +646,76 @@ describe('User Methods - Database Tests', () => {
       const results = await methods.searchUsers({ searchPattern: 'alice' });
 
       /** 'alice' username should score highest due to exact match */
-      expect((results[0] as unknown as t.IUser).username).toBe('alice');
+      expect(results[0].username).toBe('alice');
     });
   });
 
   describe('toggleUserMemories', () => {
     test('should enable memories for user', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Test User',
         email: 'test@example.com',
         provider: 'local',
       });
 
-      const updated = await methods.toggleUserMemories(user._id?.toString() || '', true);
+      const updated = await methods.toggleUserMemories(id, true);
 
-      expect(updated).toBeDefined();
       expect(updated?.personalization?.memories).toBe(true);
     });
 
     test('should disable memories for user', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Test User',
         email: 'test@example.com',
         provider: 'local',
         personalization: { memories: true },
       });
 
-      const updated = await methods.toggleUserMemories(user._id?.toString() || '', false);
+      const updated = await methods.toggleUserMemories(id, false);
 
-      expect(updated).toBeDefined();
       expect(updated?.personalization?.memories).toBe(false);
     });
 
     test('should update personalization.memories field', async () => {
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Test User',
         email: 'test@example.com',
         provider: 'local',
       });
 
-      /** Toggle memories to true */
-      const updated = await methods.toggleUserMemories(user._id?.toString() || '', true);
+      const updated = await methods.toggleUserMemories(id, true);
 
       expect(updated?.personalization).toBeDefined();
       expect(updated?.personalization?.memories).toBe(true);
 
-      /** Toggle back to false */
-      const updatedAgain = await methods.toggleUserMemories(user._id?.toString() || '', false);
+      const updatedAgain = await methods.toggleUserMemories(id, false);
       expect(updatedAgain?.personalization?.memories).toBe(false);
     });
 
     test('should return null for non-existent user', async () => {
-      const fakeId = new mongoose.Types.ObjectId();
-      const result = await methods.toggleUserMemories(fakeId.toString(), true);
+      const result = await methods.toggleUserMemories(newId(), true);
 
       expect(result).toBeNull();
     });
 
     test('should invalidate cached auth user documents when memories preference changes', async () => {
       enableAuthUserDocCache();
-      const user = await User.create({
+      const id = await seedUser(t.db, {
         name: 'Cached Memory User',
         email: 'cached-memory@example.com',
         provider: 'openid',
         personalization: { memories: true },
       });
-      const indexKey = `${AUTH_USER_DOC_BY_ID_PREFIX}:${user._id?.toString()}`;
+      const indexKey = `${AUTH_USER_DOC_BY_ID_PREFIX}:${id}`;
       const cache = {
         get: jest.fn().mockResolvedValue(['auth-cache-key-a']),
         set: jest.fn().mockResolvedValue(true),
         delete: jest.fn().mockResolvedValue(true),
       };
       const getCache = jest.fn().mockReturnValue(cache);
-      const methodsWithCache = createUserMethods(mongoose, { getCache });
+      const methodsWithCache = createUserMethods({ getCache });
 
-      await methodsWithCache.toggleUserMemories(user._id?.toString() ?? '', false);
+      await methodsWithCache.toggleUserMemories(id, false);
 
       expect(getCache).toHaveBeenCalledWith(CacheKeys.AUTH_USER_DOC);
       expect(cache.get).toHaveBeenCalledWith(indexKey);
@@ -772,24 +726,15 @@ describe('User Methods - Database Tests', () => {
 
   describe('Email Normalization Edge Cases', () => {
     test('should handle email with multiple spaces', async () => {
-      await User.create({
-        name: 'Test User',
-        email: 'test@example.com',
-        provider: 'local',
-      });
+      await seedUser(t.db, { name: 'Test User', email: 'test@example.com', provider: 'local' });
 
       const found = await methods.findUser({ email: '    test@example.com    ' });
 
-      expect(found).toBeDefined();
       expect(found?.email).toBe('test@example.com');
     });
 
     test('should handle mixed case with international characters', async () => {
-      await User.create({
-        name: 'Test User',
-        email: 'user@example.com',
-        provider: 'local',
-      });
+      await seedUser(t.db, { name: 'Test User', email: 'user@example.com', provider: 'local' });
 
       const found = await methods.findUser({ email: 'USER@EXAMPLE.COM' });
 
@@ -797,95 +742,77 @@ describe('User Methods - Database Tests', () => {
     });
 
     test('should handle email normalization in complex $or queries', async () => {
-      const user1 = await User.create({
+      const user1Id = await seedUser(t.db, {
         name: 'User One',
         email: 'user1@example.com',
         provider: 'openid',
         openidId: 'openid-1',
       });
 
-      await User.create({
+      await seedUser(t.db, {
         name: 'User Two',
         email: 'user2@example.com',
         provider: 'openid',
         openidId: 'openid-2',
       });
 
-      /** Search with mixed case email in $or */
       const found = await methods.findUser({
         $or: [{ openidId: 'nonexistent' }, { email: 'USER1@EXAMPLE.COM' }],
       });
 
-      expect(found).toBeDefined();
-      expect(found?._id?.toString()).toBe(user1._id?.toString());
+      expect(found?._id?.toString()).toBe(user1Id);
     });
 
-    test('should not normalize non-string email values', async () => {
-      await User.create({
-        name: 'Test User',
-        email: 'test@example.com',
-        provider: 'local',
-      });
+    test('should not normalize non-string (regex) email values', async () => {
+      await seedUser(t.db, { name: 'Test User', email: 'test@example.com', provider: 'local' });
 
-      /** Using regex for email (should not be normalized) */
       const found = await methods.findUser({ email: /test@example\.com/i });
 
-      expect(found).toBeDefined();
       expect(found?.email).toBe('test@example.com');
     });
 
     test('should handle OpenID provider migration scenario', async () => {
-      /** Simulate user stored with lowercase email */
-      await User.create({
+      await seedUser(t.db, {
         name: 'John Doe',
         email: 'john.doe@company.com',
         provider: 'openid',
         openidId: 'old-provider-id',
       });
 
-      /**
-       * New OpenID provider returns email with different casing
-       * This simulates the exact bug reported in the GitHub issue
-       */
       const emailFromNewProvider = 'John.Doe@Company.COM';
 
       const found = await methods.findUser({ email: emailFromNewProvider });
 
-      expect(found).toBeDefined();
       expect(found?.email).toBe('john.doe@company.com');
       expect(found?.name).toBe('John Doe');
     });
 
     test('should handle SAML provider email normalization', async () => {
-      await User.create({
+      await seedUser(t.db, {
         name: 'SAML User',
         email: 'saml.user@enterprise.com',
         provider: 'saml',
         samlId: 'saml-123',
       });
 
-      /** SAML providers sometimes return emails in different formats */
       const found = await methods.findUser({ email: '  SAML.USER@ENTERPRISE.COM  ' });
 
-      expect(found).toBeDefined();
       expect(found?.provider).toBe('saml');
     });
   });
 
   describe('findUsers with options', () => {
     beforeEach(async () => {
-      await User.create([
-        { name: 'Alice', email: 'alice@example.com', provider: 'local' },
-        { name: 'Bob', email: 'bob@example.com', provider: 'local' },
-        { name: 'Charlie', email: 'charlie@example.com', provider: 'local' },
-        { name: 'Diana', email: 'diana@example.com', provider: 'local' },
-        { name: 'Eve', email: 'eve@example.com', provider: 'local' },
-      ]);
+      await seedUser(t.db, { name: 'Alice', email: 'alice@example.com', provider: 'local' });
+      await seedUser(t.db, { name: 'Bob', email: 'bob@example.com', provider: 'local' });
+      await seedUser(t.db, { name: 'Charlie', email: 'charlie@example.com', provider: 'local' });
+      await seedUser(t.db, { name: 'Diana', email: 'diana@example.com', provider: 'local' });
+      await seedUser(t.db, { name: 'Eve', email: 'eve@example.com', provider: 'local' });
     });
 
     test('limit restricts the number of returned documents', async () => {
-      const users = await methods.findUsers({}, null, { limit: 2 });
-      expect(users).toHaveLength(2);
+      const found = await methods.findUsers({}, null, { limit: 2 });
+      expect(found).toHaveLength(2);
     });
 
     test('offset skips the first N documents', async () => {
@@ -920,13 +847,13 @@ describe('User Methods - Database Tests', () => {
     });
 
     test('limit of 0 does not restrict results', async () => {
-      const users = await methods.findUsers({}, null, { limit: 0 });
-      expect(users).toHaveLength(5);
+      const found = await methods.findUsers({}, null, { limit: 0 });
+      expect(found).toHaveLength(5);
     });
 
     test('returns all documents when no options provided', async () => {
-      const users = await methods.findUsers({});
-      expect(users).toHaveLength(5);
+      const found = await methods.findUsers({});
+      expect(found).toHaveLength(5);
     });
   });
 });

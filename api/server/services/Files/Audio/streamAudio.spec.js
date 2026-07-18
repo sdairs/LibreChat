@@ -15,8 +15,8 @@ jest.mock('~/cache/getLogStores', () => {
     const EventEmitter = require('events');
     const { CacheKeys } = require('librechat-data-provider');
 
-    class KeyvMongo extends EventEmitter {
-      constructor(url = 'mongodb://127.0.0.1:27017', options) {
+    class KeyvStub extends EventEmitter {
+      constructor(url = '', options) {
         super();
         this.ttlSupport = false;
         url = url ?? {};
@@ -48,7 +48,7 @@ jest.mock('~/cache/getLogStores', () => {
       };
     }
 
-    return new KeyvMongo('', {
+    return new KeyvStub('', {
       namespace: CacheKeys.MESSAGES,
       ttl: 0,
     });

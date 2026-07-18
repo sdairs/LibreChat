@@ -19,7 +19,7 @@ import * as net from 'net';
 import { Keyv } from 'keyv';
 import * as http from 'http';
 import { Agent } from 'undici';
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import { randomUUID } from 'crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -42,6 +42,7 @@ jest.mock('@librechat/data-schemas', () => ({
     error: jest.fn(),
     debug: jest.fn(),
   },
+  getTenantId: jest.fn(() => undefined),
 }));
 
 jest.mock('~/auth', () => ({
@@ -75,8 +76,6 @@ jest.mock('~/mcp/registry/db/ServerConfigsDB', () => ({
     reset: jest.fn().mockResolvedValue(undefined),
   })),
 }));
-
-const mockMongoose = {} as typeof import('mongoose');
 
 const allAgentsCreated: Agent[] = [];
 const OriginalAgent = Agent;
@@ -186,7 +185,7 @@ describe('MCP reinitialize recovery – integration (issue #12143)', () => {
 
   beforeEach(async () => {
     (MCPServersRegistry as unknown as { instance: undefined }).instance = undefined;
-    MCPServersRegistry.createInstance(mockMongoose, ['127.0.0.1']);
+    MCPServersRegistry.createInstance(['127.0.0.1']);
     registry = MCPServersRegistry.getInstance();
     await registryStatusCache.reset();
     await registry.reset();
@@ -398,8 +397,8 @@ describe('MCP reinitialize recovery – integration (issue #12143)', () => {
     const flowManager = new FlowStateManager<null>(new Keyv(), { ttl: 60_000 });
     const makeUser = (): IUser =>
       ({
-        _id: new Types.ObjectId(),
-        id: new Types.ObjectId().toString(),
+        _id: uuidv7(),
+        id: uuidv7().toString(),
         username: 'testuser',
         email: 'test@example.com',
         name: 'Test',

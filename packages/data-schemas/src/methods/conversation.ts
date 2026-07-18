@@ -1,25 +1,241 @@
+import {
+  and,
+  arrayOverlaps,
+  asc,
+  desc,
+  eq,
+  getTableColumns,
+  gt,
+  inArray,
+  isNull,
+  lt,
+  or,
+  sql,
+} from 'drizzle-orm';
 import { RetentionMode } from 'librechat-data-provider';
-import type { FilterQuery, Model, SortOrder } from 'mongoose';
-import type { DeleteResult } from 'mongoose';
-import type { AppConfig, IChatProjectDocument, IConversation } from '~/types';
+
+import type { AnyPgColumn, PgUpdateSetSource } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
+import type { TConversation } from 'librechat-data-provider';
+import type { AppConfig, BulkWriteSummary, DeleteResultSummary, IConversation } from '~/types';
+import type { SearchSyncDoc } from '~/clickhouse';
 import type { MessageMethods } from './message';
+
+import {
+  searchConversationsIndex,
+  syncConversationToSearch,
+  purgeConversationsFromSearch,
+} from '~/clickhouse';
 import {
   refreshChatProjectStatsForUser,
   updateChatProjectLastConversationForUser,
 } from './chatProject';
-import { buildRetentionVisibilityFilter, createFallbackRetentionDate } from '~/utils/retention';
+import { getDb, getInsertTenantId, newId, stripNulls, toTimestamp } from '~/db';
 import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
-import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
-import { isValidObjectIdString } from '~/utils/objectId';
+import { createFallbackRetentionDate } from '~/utils/retention';
+import { chatProjects, conversations } from '~/db/schema';
 import { decrementTagCounts } from './conversationTag';
 import logger from '~/config/winston';
+
+/** Typed filter for deleting conversations. */
+export interface ConversationDeleteFilter {
+  conversationId?: string;
+}
+
+type ConversationRow = typeof conversations.$inferSelect;
+type ConversationInsert = typeof conversations.$inferInsert;
+/** INSERT payload that also permits a raw `SQL` value for the `settings` JSONB column. */
+type ConversationInsertValue = Omit<ConversationInsert, 'settings'> & {
+  settings?: TConversation | SQL | null;
+};
+
+/**
+ * Boundary cast: a mapped PG row (plain object with string ids) is
+ * presented as the frozen client-contract type.
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/** A UUID string — used to guard `uuid` columns against invalid-cast errors before querying. */
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string): boolean {
+  return UUID_REGEX.test(value);
+}
+
+/**
+ * Client-contract field → column-value setter. These are the promoted columns; every other key in
+ * a save payload is written to the `settings` JSONB bag (p2-schema §2c, conventions §2.6). Each
+ * setter carries its own cast so the partition stays type-safe without `any`.
+ */
+const COLUMN_SETTERS: Record<string, (cols: Partial<ConversationInsert>, value: unknown) => void> =
+  {
+    title: (c, v) => {
+      c.title = v as string;
+    },
+    endpoint: (c, v) => {
+      c.endpoint = v as string | null;
+    },
+    endpointType: (c, v) => {
+      c.endpointType = v as string | null;
+    },
+    model: (c, v) => {
+      c.model = v as string | null;
+    },
+    agent_id: (c, v) => {
+      c.agentId = v as string | null;
+    },
+    assistant_id: (c, v) => {
+      c.assistantId = v as string | null;
+    },
+    spec: (c, v) => {
+      c.spec = v as string | null;
+    },
+    iconURL: (c, v) => {
+      c.iconUrl = v as string | null;
+    },
+    isArchived: (c, v) => {
+      c.isArchived = v as boolean;
+    },
+    isTemporary: (c, v) => {
+      c.isTemporary = v as boolean;
+    },
+    pinned: (c, v) => {
+      c.pinned = v as boolean | null;
+    },
+    tags: (c, v) => {
+      c.tags = v as string[];
+    },
+    chatProjectId: (c, v) => {
+      c.chatProjectId = v as string | null;
+    },
+    files: (c, v) => {
+      c.files = v as string[] | null;
+    },
+    expiredAt: (c, v) => {
+      /** Coerce ISO/epoch imports to `Date` (date-cast parity); keep an explicit null. */
+      c.expiredAt = toTimestamp(v as Date | string | number | null | undefined) ?? null;
+    },
+  };
+
+/** Contract keys that map to promoted columns. Everything else in a payload goes to `settings`. */
+const NORMALIZED = new Set(Object.keys(COLUMN_SETTERS));
+
+/** Keys never persisted to a column or `settings` — identity, refs, timestamps, dropped fields. */
+const IGNORED_KEYS = new Set([
+  '_id',
+  '__v',
+  'id',
+  'user',
+  'conversationId',
+  'newConversationId',
+  'messages',
+  'createdAt',
+  'updatedAt',
+  'tenantId',
+]);
+
+interface SplitSettings {
+  columns: Partial<ConversationInsert>;
+  settings: Record<string, unknown>;
+}
+
+/** Partitions a save payload into promoted column values and the `settings` JSONB remainder. */
+function splitSettings(data: Record<string, unknown>): SplitSettings {
+  const columns: Partial<ConversationInsert> = {};
+  const settings: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (IGNORED_KEYS.has(key)) {
+      continue;
+    }
+    const setter = COLUMN_SETTERS[key];
+    if (setter) {
+      setter(columns, value);
+      continue;
+    }
+    settings[key] = value;
+  }
+  return { columns, settings };
+}
+
+/** Builds the `settings` merge expression for an UPDATE: existing bag, right-merged, minus unsets. */
+function settingsMergeExpr(settings: Record<string, unknown>, unsetKeys: string[]): SQL {
+  let expr: SQL = sql`coalesce(${conversations.settings}, '{}'::jsonb)`;
+  if (Object.keys(settings).length > 0) {
+    expr = sql`${expr} || ${JSON.stringify(settings)}::jsonb`;
+  }
+  for (const key of unsetKeys) {
+    expr = sql`${expr} - ${key}`;
+  }
+  return expr;
+}
+
+/**
+ * Maps a `conversations` row to a lean, Mongo-parity document: `settings` merged under the
+ * promoted columns (normalized columns win), `id`→`_id`, `user_id`→`user`, `null`s dropped.
+ */
+function mapConvoRow(row: ConversationRow): Record<string, unknown> {
+  const settings = (row.settings ?? {}) as Record<string, unknown>;
+  return stripNulls({
+    ...settings,
+    _id: row.id,
+    conversationId: row.conversationId,
+    user: row.userId,
+    title: row.title,
+    endpoint: row.endpoint,
+    endpointType: row.endpointType,
+    model: row.model,
+    agent_id: row.agentId,
+    assistant_id: row.assistantId,
+    spec: row.spec,
+    iconURL: row.iconUrl,
+    isArchived: row.isArchived,
+    isTemporary: row.isTemporary,
+    pinned: row.pinned,
+    tags: row.tags,
+    chatProjectId: row.chatProjectId,
+    files: row.files,
+    expiredAt: row.expiredAt,
+    tenantId: row.tenantId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  });
+}
+
+/** Maps a `conversations` row to the lean `IConversation` read contract. */
+function toConversationDoc(row: ConversationRow): IConversation {
+  return toLean<IConversation>(mapConvoRow(row));
+}
+
+/** Builds the store-agnostic search-sync doc from a persisted conversation row. */
+function toConversationSearchDoc(row: ConversationRow): SearchSyncDoc {
+  return {
+    conversationId: row.conversationId,
+    user: row.userId,
+    title: row.title,
+    tags: row.tags ?? undefined,
+    isTemporary: row.isTemporary,
+    expiredAt: row.expiredAt,
+    tenantId: row.tenantId,
+    updatedAt: row.updatedAt,
+  };
+}
+
+/** PG retention-visibility predicate: non-temporary and not past its expiry. */
+function visibleConversationCondition(): SQL {
+  return and(
+    eq(conversations.isTemporary, false),
+    or(isNull(conversations.expiredAt), gt(conversations.expiredAt, new Date())),
+  ) as SQL;
+}
 
 export interface ConversationMethods {
   getConvoFiles(conversationId: string): Promise<string[]>;
   searchConversation(conversationId: string): Promise<IConversation | null>;
   deleteNullOrEmptyConversations(): Promise<{
-    conversations: { deletedCount?: number };
-    messages: { deletedCount?: number };
+    conversations: DeleteResultSummary;
+    messages: DeleteResultSummary;
   }>;
   saveConvo(
     ctx: { userId: string; isTemporary?: boolean; interfaceConfig?: AppConfig['interfaceConfig'] },
@@ -31,7 +247,7 @@ export interface ConversationMethods {
       createdAtOnInsert?: Date;
     },
   ): Promise<IConversation | { message: string } | null>;
-  bulkSaveConvos(conversations: Array<Record<string, unknown>>): Promise<unknown>;
+  bulkSaveConvos(conversations: Array<Record<string, unknown>>): Promise<BulkWriteSummary>;
   getConvosByCursor(
     user: string,
     options?: {
@@ -63,66 +279,105 @@ export interface ConversationMethods {
   getConvoTitle(user: string, conversationId: string): Promise<string | null>;
   deleteConvos(
     user: string,
-    filter: FilterQuery<IConversation>,
-  ): Promise<DeleteResult & { messages: DeleteResult; conversationIds: string[] }>;
+    filter?: ConversationDeleteFilter,
+  ): Promise<DeleteResultSummary & { messages: DeleteResultSummary; conversationIds: string[] }>;
 }
 
 export function createConversationMethods(
-  mongoose: typeof import('mongoose'),
   messageMethods?: Pick<MessageMethods, 'getMessages' | 'deleteMessages'>,
 ): ConversationMethods {
-  function getMessageMethods() {
+  function getDeleteMessages(): MessageMethods['deleteMessages'] {
     if (!messageMethods) {
       throw new Error('Message methods not injected into conversation methods');
     }
-    return messageMethods;
+    return messageMethods.deleteMessages;
   }
 
-  function getVisibleConversationRetentionFilter(): FilterQuery<IConversation> {
-    return buildRetentionVisibilityFilter<IConversation>();
+  /** True when a conversation with `conversationId` exists for `user` under a valid uuid project. */
+  async function isOwnedProject(userId: string, projectId: string): Promise<boolean> {
+    if (!isUuid(projectId)) {
+      return false;
+    }
+    const rows = await getDb()
+      .select({ id: chatProjects.id })
+      .from(chatProjects)
+      .where(and(eq(chatProjects.id, projectId), eq(chatProjects.userId, userId)))
+      .limit(1);
+    return rows.length > 0;
   }
 
-  /**
-   * Searches for a conversation by conversationId and returns a lean document with only conversationId and user.
-   */
-  async function searchConversation(conversationId: string) {
+  /** Reads the current `chatProjectId` of a stored conversation (or `null`). */
+  async function readExistingChatProjectId(
+    userId: string,
+    conversationId: string,
+  ): Promise<string | null> {
+    const rows = await getDb()
+      .select({ chatProjectId: conversations.chatProjectId })
+      .from(conversations)
+      .where(
+        and(eq(conversations.userId, userId), eq(conversations.conversationId, conversationId)),
+      )
+      .limit(1);
+    return rows[0]?.chatProjectId ?? null;
+  }
+
+  async function searchConversation(conversationId: string): Promise<IConversation | null> {
     try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      return await Conversation.findOne(
-        { conversationId },
-        'conversationId user',
-      ).lean<IConversation>();
+      const rows = await getDb()
+        .select({
+          id: conversations.id,
+          conversationId: conversations.conversationId,
+          userId: conversations.userId,
+        })
+        .from(conversations)
+        .where(eq(conversations.conversationId, conversationId))
+        .limit(1);
+      if (rows.length === 0) {
+        return null;
+      }
+      return toLean<IConversation>({
+        _id: rows[0].id,
+        conversationId: rows[0].conversationId,
+        user: rows[0].userId,
+      });
     } catch (error) {
       logger.error('[searchConversation] Error searching conversation', error);
       throw new Error('Error searching conversation');
     }
   }
 
-  /**
-   * Retrieves a single conversation for a given user and conversation ID.
-   */
-  async function getConvo(user: string, conversationId: string) {
+  async function getConvo(user: string, conversationId: string): Promise<IConversation | null> {
     try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      return await Conversation.findOne({ user, conversationId }).lean<IConversation>();
+      const rows = await getDb()
+        .select()
+        .from(conversations)
+        .where(
+          and(eq(conversations.userId, user), eq(conversations.conversationId, conversationId)),
+        )
+        .limit(1);
+      return rows.length ? toConversationDoc(rows[0]) : null;
     } catch (error) {
       logger.error('[getConvo] Error getting single conversation', error);
       throw new Error('Error getting single conversation');
     }
   }
 
-  /**
-   * Retrieves only the retention deadline for a conversation.
-   */
   async function getConvoRetention(
     user: string,
     conversationId: string,
   ): Promise<Pick<IConversation, 'expiredAt'> | null> {
     try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      return await Conversation.findOne({ user, conversationId }, 'expiredAt').lean<
-        Pick<IConversation, 'expiredAt'>
-      >();
+      const rows = await getDb()
+        .select({ expiredAt: conversations.expiredAt })
+        .from(conversations)
+        .where(
+          and(eq(conversations.userId, user), eq(conversations.conversationId, conversationId)),
+        )
+        .limit(1);
+      if (rows.length === 0) {
+        return null;
+      }
+      return { expiredAt: rows[0].expiredAt ?? undefined } as Pick<IConversation, 'expiredAt'>;
     } catch (error) {
       logger.error('[getConvoRetention] Error getting conversation retention fields', error);
       throw new Error('Error getting conversation retention fields');
@@ -130,29 +385,21 @@ export function createConversationMethods(
   }
 
   /**
-   * Deletes conversations and messages with null or empty IDs.
+   * `conversation_id` is `NOT NULL` in Postgres, so the null/empty-id cleanup is unrepresentable
+   * (p2-schema §3): the conversation delete is a no-op; only the orphaned-message sweep runs.
    */
-  async function deleteNullOrEmptyConversations() {
+  async function deleteNullOrEmptyConversations(): Promise<{
+    conversations: DeleteResultSummary;
+    messages: DeleteResultSummary;
+  }> {
     try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      const { deleteMessages } = getMessageMethods();
-      const filter = {
-        $or: [
-          { conversationId: null },
-          { conversationId: '' },
-          { conversationId: { $exists: false } },
-        ],
-      };
-
-      const result = await Conversation.deleteMany(filter);
-      const messageDeleteResult = await deleteMessages(filter);
-
+      const deleteMessages = getDeleteMessages();
+      const messageDeleteResult = await deleteMessages({ nullOrEmptyConversationId: true });
       logger.info(
-        `[deleteNullOrEmptyConversations] Deleted ${result.deletedCount} conversations and ${messageDeleteResult.deletedCount} messages`,
+        `[deleteNullOrEmptyConversations] Deleted 0 conversations and ${messageDeleteResult.deletedCount} messages`,
       );
-
       return {
-        conversations: result,
+        conversations: { acknowledged: true, deletedCount: 0 },
         messages: messageDeleteResult,
       };
     } catch (error) {
@@ -161,15 +408,14 @@ export function createConversationMethods(
     }
   }
 
-  /**
-   * Searches for a conversation by conversationId and returns associated file ids.
-   */
   async function getConvoFiles(conversationId: string): Promise<string[]> {
     try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      return (
-        (await Conversation.findOne({ conversationId }, 'files').lean<IConversation>())?.files ?? []
-      );
+      const rows = await getDb()
+        .select({ files: conversations.files })
+        .from(conversations)
+        .where(eq(conversations.conversationId, conversationId))
+        .limit(1);
+      return rows[0]?.files ?? [];
     } catch (error) {
       logger.error('[getConvoFiles] Error getting conversation files', error);
       throw new Error('Error getting conversation files');
@@ -177,8 +423,49 @@ export function createConversationMethods(
   }
 
   /**
-   * Saves a conversation to the database.
+   * Applies the retention (temporary/expiry) rules to the column set, mirroring the P0 logic. Returns
+   * whether this call explicitly wrote `expiredAt = NULL` (used to preserve the `expiredAt: null`
+   * read contract that a bare `NULL` column can no longer distinguish from "never set").
    */
+  function applyRetention(
+    columns: Partial<ConversationInsert>,
+    ctx: {
+      isTemporary?: boolean;
+      interfaceConfig?: AppConfig['interfaceConfig'];
+      context?: string;
+    },
+  ): { wroteExpiredAtNull: boolean } {
+    const { isTemporary, interfaceConfig, context } = ctx;
+    const setExpiry = (): void => {
+      try {
+        columns.expiredAt = createTempChatExpirationDate(interfaceConfig);
+      } catch (err) {
+        logger.error('Error creating temporary chat expiration date:', err);
+        logger.info(`---\`saveConvo\` context: ${context}`);
+        columns.expiredAt = createFallbackRetentionDate();
+      }
+    };
+
+    if (interfaceConfig?.retentionMode === RetentionMode.ALL) {
+      if (typeof isTemporary === 'boolean') {
+        columns.isTemporary = isTemporary;
+      }
+      setExpiry();
+      return { wroteExpiredAtNull: false };
+    }
+    if (isTemporary === true) {
+      columns.isTemporary = true;
+      setExpiry();
+      return { wroteExpiredAtNull: false };
+    }
+    if (isTemporary === false) {
+      columns.isTemporary = false;
+      columns.expiredAt = null;
+      return { wroteExpiredAtNull: true };
+    }
+    return { wroteExpiredAtNull: false };
+  }
+
   async function saveConvo(
     {
       userId,
@@ -204,77 +491,45 @@ export function createConversationMethods(
       noUpsert?: boolean;
       createdAtOnInsert?: Date;
     },
-  ) {
+  ): Promise<IConversation | { message: string } | null> {
     try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      const { getMessages } = getMessageMethods();
-
       if (metadata?.context) {
         logger.debug(`[saveConvo] ${metadata.context}`);
       }
 
-      const messages = await getMessages({ conversationId, user: userId }, '_id');
-      const update: Record<string, unknown> = { ...convo, messages, user: userId };
-      const unsetFields: Record<string, number> = { ...(metadata?.unsetFields ?? {}) };
+      const { columns, settings } = splitSettings(convo);
+      const { wroteExpiredAtNull } = applyRetention(columns, {
+        isTemporary,
+        interfaceConfig,
+        context: metadata?.context,
+      });
 
-      if (Object.prototype.hasOwnProperty.call(update, 'chatProjectId') && update.chatProjectId) {
-        const chatProjectId = typeof update.chatProjectId === 'string' ? update.chatProjectId : '';
-        let isValidChatProject = isValidObjectIdString(chatProjectId);
+      const unsetContractKeys = new Set<string>(Object.keys(metadata?.unsetFields ?? {}));
 
-        if (isValidChatProject) {
-          const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
-          const project = await ChatProject.exists({
-            _id: new mongoose.Types.ObjectId(chatProjectId),
-            user: userId,
-          });
-          isValidChatProject = project != null;
-        }
-
-        if (!isValidChatProject) {
-          delete update.chatProjectId;
-          unsetFields.chatProjectId = 1;
+      if (Object.prototype.hasOwnProperty.call(columns, 'chatProjectId') && columns.chatProjectId) {
+        const owned = await isOwnedProject(userId, columns.chatProjectId);
+        if (!owned) {
+          delete columns.chatProjectId;
+          unsetContractKeys.add('chatProjectId');
         }
       }
 
       const mayChangeProjectMembership =
-        Object.prototype.hasOwnProperty.call(update, 'chatProjectId') ||
-        Object.prototype.hasOwnProperty.call(unsetFields, 'chatProjectId');
+        Object.prototype.hasOwnProperty.call(columns, 'chatProjectId') ||
+        unsetContractKeys.has('chatProjectId');
       let previousChatProjectId: string | null = null;
       if (mayChangeProjectMembership) {
-        const existing = await Conversation.findOne(
-          { conversationId, user: userId },
-          'chatProjectId',
-        ).lean<{ chatProjectId?: string | null } | null>();
-        previousChatProjectId = existing?.chatProjectId ?? null;
+        previousChatProjectId = await readExistingChatProjectId(userId, conversationId);
       }
 
-      if (newConversationId) {
-        update.conversationId = newConversationId;
-      }
-
-      if (interfaceConfig?.retentionMode === RetentionMode.ALL) {
-        if (typeof isTemporary === 'boolean') {
-          update.isTemporary = isTemporary;
+      const settingsUnsetKeys: string[] = [];
+      const updateColumns: Partial<ConversationInsert> = { ...columns };
+      for (const key of unsetContractKeys) {
+        if (NORMALIZED.has(key)) {
+          COLUMN_SETTERS[key](updateColumns, null);
+        } else if (!IGNORED_KEYS.has(key)) {
+          settingsUnsetKeys.push(key);
         }
-        try {
-          update.expiredAt = createTempChatExpirationDate(interfaceConfig);
-        } catch (err) {
-          logger.error('Error creating temporary chat expiration date:', err);
-          logger.info(`---\`saveConvo\` context: ${metadata?.context}`);
-          update.expiredAt = createFallbackRetentionDate();
-        }
-      } else if (isTemporary === true) {
-        update.isTemporary = true;
-        try {
-          update.expiredAt = createTempChatExpirationDate(interfaceConfig);
-        } catch (err) {
-          logger.error('Error creating temporary chat expiration date:', err);
-          logger.info(`---\`saveConvo\` context: ${metadata?.context}`);
-          update.expiredAt = createFallbackRetentionDate();
-        }
-      } else if (isTemporary === false) {
-        update.isTemporary = false;
-        update.expiredAt = null;
       }
 
       const createdAtOnInsert =
@@ -282,114 +537,125 @@ export function createConversationMethods(
         !Number.isNaN(metadata.createdAtOnInsert.getTime())
           ? metadata.createdAtOnInsert
           : undefined;
-      if (createdAtOnInsert) {
-        update.updatedAt = new Date();
-      }
 
-      const updateOperation: Record<string, unknown> = { $set: update };
-      if (Object.keys(unsetFields).length > 0) {
-        updateOperation.$unset = unsetFields;
-      }
-      if (createdAtOnInsert) {
-        updateOperation.$setOnInsert = { createdAt: createdAtOnInsert };
-      }
+      const settingsHasKeys = Object.keys(settings).length > 0;
+      const touchesSettings = settingsHasKeys || settingsUnsetKeys.length > 0;
 
-      const conversationResult = (await Conversation.findOneAndUpdate(
-        { conversationId, user: userId },
-        updateOperation,
-        {
-          new: true,
-          upsert: metadata?.noUpsert !== true,
-          includeResultMetadata: true,
-          ...(createdAtOnInsert ? { timestamps: false } : {}),
-        },
-      )) as unknown as {
-        value:
-          | (IConversation & {
-              _id: unknown;
-              $isDefault: (path: string) => boolean;
-              toObject: () => IConversation;
-            })
-          | null;
-        lastErrorObject?: {
-          updatedExisting?: boolean;
-        };
+      const updateSet: PgUpdateSetSource<typeof conversations> = {
+        ...updateColumns,
+        updatedAt: new Date(),
       };
-      const conversation = conversationResult.value;
+      if (touchesSettings) {
+        updateSet.settings = settingsMergeExpr(settings, settingsUnsetKeys);
+      }
 
-      if (!conversation) {
+      const renaming = newConversationId != null && newConversationId !== conversationId;
+      const persistedConversationId = newConversationId || conversationId;
+
+      let row: ConversationRow | undefined;
+      let updatedExisting = false;
+
+      if (renaming || metadata?.noUpsert === true) {
+        const renameSet: PgUpdateSetSource<typeof conversations> = { ...updateSet };
+        if (renaming) {
+          renameSet.conversationId = persistedConversationId;
+        }
+        const updated = await getDb()
+          .update(conversations)
+          .set(renameSet)
+          .where(
+            and(eq(conversations.userId, userId), eq(conversations.conversationId, conversationId)),
+          )
+          .returning();
+        row = updated[0];
+        updatedExisting = updated.length > 0;
+      }
+
+      if (!row && metadata?.noUpsert === true) {
         logger.debug('[saveConvo] Conversation not found, skipping update');
         return null;
       }
 
-      if (
-        interfaceConfig?.retentionMode === RetentionMode.ALL &&
-        typeof isTemporary !== 'boolean' &&
-        (conversation.isTemporary == null ||
-          (conversation.isTemporary === false && conversation.$isDefault('isTemporary')))
-      ) {
-        await Conversation.updateOne(
-          { _id: conversation._id, isTemporary: { $ne: false } },
-          { $set: { isTemporary: false } },
-        );
-        conversation.isTemporary = false;
+      if (!row && renaming) {
+        const inserted = await getDb()
+          .insert(conversations)
+          .values(
+            buildInsertValues({
+              conversationId: persistedConversationId,
+              userId,
+              columns,
+              settingsHasKeys,
+              settings,
+              createdAtOnInsert,
+            }),
+          )
+          .returning();
+        row = inserted[0];
+        updatedExisting = false;
       }
 
-      const newChatProjectId = conversation.chatProjectId ?? null;
-      const projectMembershipChanged = previousChatProjectId !== newChatProjectId;
+      if (!row) {
+        const inserted = await getDb()
+          .insert(conversations)
+          .values(
+            buildInsertValues({
+              conversationId: persistedConversationId,
+              userId,
+              columns,
+              settingsHasKeys,
+              settings,
+              createdAtOnInsert,
+            }),
+          )
+          .onConflictDoUpdate({
+            target: [conversations.conversationId, conversations.userId, conversations.tenantId],
+            set: updateSet,
+          })
+          .returning({
+            ...getTableColumns(conversations),
+            wasUpdated: sql<boolean>`xmax::text::bigint <> 0`,
+          });
+        const [returnedRow] = inserted;
+        row = returnedRow;
+        updatedExisting = returnedRow?.wasUpdated ?? false;
+      }
 
+      if (!row) {
+        logger.debug('[saveConvo] Conversation not found, skipping update');
+        return null;
+      }
+
+      await syncConversationToSearch(toConversationSearchDoc(row));
+
+      const doc = mapConvoRow(row);
       /**
-       * A chat that moved between projects (e.g. a stale tab re-submitting an
-       * older project id) must fully recompute the stats of the project it left;
-       * the incremental path only ever touches the project it now belongs to.
+       * A bare `NULL` `expired_at` cannot distinguish "explicitly non-temporary" (read contract:
+       * `expiredAt: null`) from "never set" (`expiredAt` absent). Re-add the literal only when this
+       * save set it null, or when updating an existing non-temporary conversation.
        */
-      if (projectMembershipChanged && previousChatProjectId) {
-        await refreshChatProjectStatsForUser(mongoose, userId, previousChatProjectId);
+      if (
+        row.expiredAt == null &&
+        row.isTemporary === false &&
+        (wroteExpiredAtNull || updatedExisting)
+      ) {
+        doc.expiredAt = null;
       }
+      const savedConvo = toLean<IConversation>(doc);
 
-      if (conversation.chatProjectId) {
-        const isRetentionVisibilityUpdate =
-          typeof update.isTemporary === 'boolean' ||
-          Object.prototype.hasOwnProperty.call(convo, 'expiredAt') ||
-          Object.prototype.hasOwnProperty.call(unsetFields, 'isTemporary') ||
-          Object.prototype.hasOwnProperty.call(unsetFields, 'expiredAt');
-        /**
-         * Saving a conversation that is itself archived or retention-hidden (e.g.
-         * renaming or title generation on an archived project chat) must recompute
-         * stats rather than take the incremental fast path, otherwise the project's
-         * lastConversationAt/Id would point at a chat the project workspace hides.
-         */
-        const isConversationHidden =
-          conversation.isArchived === true ||
-          conversation.isTemporary === true ||
-          (conversation.expiredAt != null &&
-            new Date(conversation.expiredAt).getTime() <= Date.now());
-        /**
-         * A move into this project (projectMembershipChanged) also needs a full
-         * refresh: the incremental path only bumps the count for brand-new inserts,
-         * so a pre-existing chat joining the project would otherwise be uncounted.
-         */
-        const shouldRefreshProjectStats =
-          projectMembershipChanged ||
-          typeof update.isArchived === 'boolean' ||
-          Object.prototype.hasOwnProperty.call(unsetFields, 'isArchived') ||
-          isRetentionVisibilityUpdate ||
-          isConversationHidden;
+      await refreshProjectStatsAfterSave(userId, row, {
+        previousChatProjectId,
+        mayChangeProjectMembership,
+        updatedExisting,
+        wroteIsTemporary: columns.isTemporary !== undefined,
+        wroteIsArchived: columns.isArchived !== undefined,
+        wroteExpiredAt:
+          Object.prototype.hasOwnProperty.call(convo, 'expiredAt') || wroteExpiredAtNull,
+        unsetIsArchived: unsetContractKeys.has('isArchived'),
+        unsetIsTemporary: unsetContractKeys.has('isTemporary'),
+        unsetExpiredAt: unsetContractKeys.has('expiredAt'),
+      });
 
-        if (shouldRefreshProjectStats) {
-          await refreshChatProjectStatsForUser(mongoose, userId, conversation.chatProjectId);
-        } else {
-          await updateChatProjectLastConversationForUser(
-            mongoose,
-            userId,
-            conversation.chatProjectId,
-            conversation,
-            conversationResult.lastErrorObject?.updatedExisting === false,
-          );
-        }
-      }
-
-      return conversation.toObject();
+      return savedConvo;
     } catch (error) {
       logger.error('[saveConvo] Error saving conversation', error);
       if (metadata?.context) {
@@ -399,26 +665,71 @@ export function createConversationMethods(
     }
   }
 
-  /**
-   * Saves multiple conversations in bulk.
-   */
-  async function bulkSaveConvos(conversations: Array<Record<string, unknown>>) {
-    try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
+  /** Recomputes/increments chat-project stats after a save, mirroring the P0 branching. */
+  async function refreshProjectStatsAfterSave(
+    userId: string,
+    row: ConversationRow,
+    flags: {
+      previousChatProjectId: string | null;
+      mayChangeProjectMembership: boolean;
+      updatedExisting: boolean;
+      wroteIsTemporary: boolean;
+      wroteIsArchived: boolean;
+      wroteExpiredAt: boolean;
+      unsetIsArchived: boolean;
+      unsetIsTemporary: boolean;
+      unsetExpiredAt: boolean;
+    },
+  ): Promise<void> {
+    const newChatProjectId = row.chatProjectId ?? null;
+    const projectMembershipChanged = flags.previousChatProjectId !== newChatProjectId;
 
-      /**
-       * Validate project ownership before persisting (mirrors saveConvo). Bulk
-       * paths like import/duplicate/fork can carry a chatProjectId that does not
-       * belong to the user; persisting it would create an orphan assignment that
-       * is hidden from both the project and the unassigned filter.
-       */
+    if (projectMembershipChanged && flags.previousChatProjectId) {
+      await refreshChatProjectStatsForUser(userId, flags.previousChatProjectId);
+    }
+
+    if (!row.chatProjectId) {
+      return;
+    }
+
+    const isRetentionVisibilityUpdate =
+      flags.wroteIsTemporary ||
+      flags.wroteExpiredAt ||
+      flags.unsetIsTemporary ||
+      flags.unsetExpiredAt;
+    const isConversationHidden =
+      row.isArchived === true ||
+      row.isTemporary === true ||
+      (row.expiredAt != null && new Date(row.expiredAt).getTime() <= Date.now());
+    const shouldRefreshProjectStats =
+      projectMembershipChanged ||
+      flags.wroteIsArchived ||
+      flags.unsetIsArchived ||
+      isRetentionVisibilityUpdate ||
+      isConversationHidden;
+
+    if (shouldRefreshProjectStats) {
+      await refreshChatProjectStatsForUser(userId, row.chatProjectId);
+      return;
+    }
+    await updateChatProjectLastConversationForUser(
+      userId,
+      row.chatProjectId,
+      { conversationId: row.conversationId, createdAt: row.createdAt, updatedAt: row.updatedAt },
+      !flags.updatedExisting,
+    );
+  }
+
+  async function bulkSaveConvos(
+    convosToSave: Array<Record<string, unknown>>,
+  ): Promise<BulkWriteSummary> {
+    try {
       const candidatePairs = new Map<string, { user: string; projectId: string }>();
-      for (const convo of conversations) {
+      for (const convo of convosToSave) {
         if (
           typeof convo.user === 'string' &&
           typeof convo.chatProjectId === 'string' &&
-          isValidObjectIdString(convo.chatProjectId)
+          isUuid(convo.chatProjectId)
         ) {
           candidatePairs.set(`${convo.user}:${convo.chatProjectId}`, {
             user: convo.user,
@@ -428,39 +739,40 @@ export function createConversationMethods(
       }
 
       const ownedProjects = new Set<string>();
-      if (candidatePairs.size > 0) {
-        const owned = await ChatProject.find({
-          $or: [...candidatePairs.values()].map(({ user, projectId }) => ({
-            _id: new mongoose.Types.ObjectId(projectId),
-            user,
-          })),
-        })
-          .select('_id user')
-          .lean<Array<{ _id: { toString: () => string }; user: string }>>();
-        for (const project of owned) {
-          ownedProjects.add(`${project.user}:${project._id.toString()}`);
-        }
-      }
+      await Promise.all(
+        [...candidatePairs.values()].map(async ({ user, projectId }) => {
+          if (await isOwnedProject(user, projectId)) {
+            ownedProjects.add(`${user}:${projectId}`);
+          }
+        }),
+      );
 
-      /**
-       * Capture each conversation's existing project so a bulk move (import that
-       * overwrites an existing (user, conversationId), duplicate/fork) also refreshes
-       * the project it leaves, not just the one it joins. One batched read keeps this
-       * O(1) in round-trips regardless of batch size.
-       */
-      const previousProjectByConversation = new Map<string, string>();
-      const conversationPairs = conversations
+      const conversationPairs = convosToSave
         .filter((c) => typeof c.user === 'string' && typeof c.conversationId === 'string')
         .map((c) => ({ user: c.user as string, conversationId: c.conversationId as string }));
+      const previousProjectByConversation = new Map<string, string>();
       if (conversationPairs.length > 0) {
-        const existing = await Conversation.find(
-          { $or: conversationPairs },
-          'user conversationId chatProjectId',
-        ).lean<Array<{ user: string; conversationId: string; chatProjectId?: string | null }>>();
+        const existing = await getDb()
+          .select({
+            userId: conversations.userId,
+            conversationId: conversations.conversationId,
+            chatProjectId: conversations.chatProjectId,
+          })
+          .from(conversations)
+          .where(
+            or(
+              ...conversationPairs.map((p) =>
+                and(
+                  eq(conversations.userId, p.user),
+                  eq(conversations.conversationId, p.conversationId),
+                ),
+              ),
+            ),
+          );
         for (const doc of existing) {
           if (doc.chatProjectId) {
             previousProjectByConversation.set(
-              `${doc.user}:${doc.conversationId}`,
+              `${doc.userId}:${doc.conversationId}`,
               doc.chatProjectId,
             );
           }
@@ -468,60 +780,114 @@ export function createConversationMethods(
       }
 
       const affectedProjectStats = new Map<string, { user: string; projectId: string }>();
-      const bulkOps = conversations.map((convo) => {
+      let matchedCount = 0;
+      let insertedCount = 0;
+
+      for (const convo of convosToSave) {
+        const user = typeof convo.user === 'string' ? convo.user : undefined;
+        const conversationId =
+          typeof convo.conversationId === 'string' ? convo.conversationId : undefined;
+        if (!user || !conversationId || !isUuid(conversationId)) {
+          continue;
+        }
+
         const sanitized = { ...convo };
-        if (typeof sanitized.user === 'string' && typeof sanitized.chatProjectId === 'string') {
-          if (ownedProjects.has(`${sanitized.user}:${sanitized.chatProjectId}`)) {
-            affectedProjectStats.set(`${sanitized.user}:${sanitized.chatProjectId}`, {
-              user: sanitized.user,
+        if (typeof sanitized.chatProjectId === 'string') {
+          if (ownedProjects.has(`${user}:${sanitized.chatProjectId}`)) {
+            affectedProjectStats.set(`${user}:${sanitized.chatProjectId}`, {
+              user,
               projectId: sanitized.chatProjectId,
             });
           } else {
             sanitized.chatProjectId = null;
           }
         }
-        if (typeof sanitized.user === 'string' && typeof sanitized.conversationId === 'string') {
-          const previousProjectId = previousProjectByConversation.get(
-            `${sanitized.user}:${sanitized.conversationId}`,
-          );
-          const newProjectId =
-            typeof sanitized.chatProjectId === 'string' ? sanitized.chatProjectId : null;
-          if (previousProjectId && previousProjectId !== newProjectId) {
-            affectedProjectStats.set(`${sanitized.user}:${previousProjectId}`, {
-              user: sanitized.user,
-              projectId: previousProjectId,
-            });
-          }
-        }
-        return {
-          updateOne: {
-            filter: {
-              conversationId: sanitized.conversationId,
-              user: sanitized.user,
-            },
-            update: sanitized,
-            upsert: true,
-            timestamps: false,
-          },
-        };
-      });
 
-      const result = await tenantSafeBulkWrite(Conversation, bulkOps);
+        const newProjectId =
+          typeof sanitized.chatProjectId === 'string' ? sanitized.chatProjectId : null;
+        const previousProjectId = previousProjectByConversation.get(`${user}:${conversationId}`);
+        if (previousProjectId && previousProjectId !== newProjectId) {
+          affectedProjectStats.set(`${user}:${previousProjectId}`, {
+            user,
+            projectId: previousProjectId,
+          });
+        }
+
+        const wasInserted = await upsertBulkConvo(user, conversationId, sanitized);
+        if (wasInserted) {
+          insertedCount += 1;
+        } else {
+          matchedCount += 1;
+        }
+      }
+
       await Promise.all(
         [...affectedProjectStats.values()].map(({ user, projectId }) =>
-          refreshChatProjectStatsForUser(mongoose, user, projectId),
+          refreshChatProjectStatsForUser(user, projectId),
         ),
       );
-      return result;
+
+      return {
+        insertedCount,
+        matchedCount,
+        modifiedCount: matchedCount,
+        deletedCount: 0,
+        upsertedCount: insertedCount,
+      };
     } catch (error) {
       logger.error('[bulkSaveConvos] Error saving conversations in bulk', error);
       throw new Error('Failed to save conversations in bulk.');
     }
   }
 
-  /**
-   * Retrieves conversations using cursor-based pagination.
-   */
+  /** Upserts one bulk conversation row, preserving caller timestamps; resolves to `true` on insert. */
+  async function upsertBulkConvo(
+    userId: string,
+    conversationId: string,
+    convo: Record<string, unknown>,
+  ): Promise<boolean> {
+    const { columns, settings } = splitSettings(convo);
+    const settingsHasKeys = Object.keys(settings).length > 0;
+    const createdAt = toTimestamp(convo.createdAt as Date | string | number | null | undefined);
+    const updatedAt = toTimestamp(convo.updatedAt as Date | string | number | null | undefined);
+
+    const insertValues = buildInsertValues({
+      conversationId,
+      userId,
+      columns,
+      settingsHasKeys,
+      settings,
+      createdAtOnInsert: createdAt,
+    });
+    if (updatedAt) {
+      insertValues.updatedAt = updatedAt;
+    }
+
+    const updateSet: PgUpdateSetSource<typeof conversations> = { ...columns };
+    if (settingsHasKeys) {
+      updateSet.settings = settingsMergeExpr(settings, []);
+    }
+    /** Bulk import preserves caller timestamps (no `$onUpdate` bump). */
+    updateSet.updatedAt = updatedAt ?? new Date();
+
+    const rows = await getDb()
+      .insert(conversations)
+      .values(insertValues)
+      .onConflictDoUpdate({
+        target: [conversations.conversationId, conversations.userId, conversations.tenantId],
+        set: updateSet,
+      })
+      .returning({
+        ...getTableColumns(conversations),
+        wasUpdated: sql<boolean>`xmax::text::bigint <> 0`,
+      });
+    const [row] = rows;
+    if (row) {
+      await syncConversationToSearch(toConversationSearchDoc(row));
+    }
+    return row?.wasUpdated === false;
+  }
+
   async function getConvosByCursor(
     user: string,
     {
@@ -543,293 +909,287 @@ export function createConversationMethods(
       sortDirection?: string;
       projectId?: string;
     } = {},
-  ) {
-    const Conversation = mongoose.models.Conversation as Model<IConversation>;
-    const filters: FilterQuery<IConversation>[] = [{ user } as FilterQuery<IConversation>];
-    if (isArchived) {
-      filters.push({ isArchived: true } as FilterQuery<IConversation>);
-    } else {
-      filters.push({
-        $or: [{ isArchived: false }, { isArchived: { $exists: false } }],
-      } as FilterQuery<IConversation>);
+  ): Promise<{ conversations: IConversation[]; nextCursor: string | null }> {
+    const validSortFields = new Set(['title', 'createdAt', 'updatedAt']);
+    if (!validSortFields.has(sortBy)) {
+      throw new Error(
+        `Invalid sortBy field: ${sortBy}. Must be one of title, createdAt, updatedAt`,
+      );
     }
+    const finalSortDirection = sortDirection === 'asc' ? 'asc' : 'desc';
+
+    const conds: SQL[] = [eq(conversations.userId, user)];
+    conds.push(eq(conversations.isArchived, isArchived === true));
 
     if (Array.isArray(tags) && tags.length > 0) {
-      filters.push({ tags: { $in: tags } } as FilterQuery<IConversation>);
+      conds.push(arrayOverlaps(conversations.tags, tags));
     }
 
     if (projectId === 'unassigned') {
-      filters.push({
-        $or: [{ chatProjectId: null }, { chatProjectId: { $exists: false } }],
-      } as FilterQuery<IConversation>);
+      conds.push(isNull(conversations.chatProjectId));
     } else if (projectId) {
-      filters.push({ chatProjectId: projectId } as FilterQuery<IConversation>);
+      conds.push(eq(conversations.chatProjectId, projectId));
     }
 
-    filters.push(getVisibleConversationRetentionFilter());
+    conds.push(visibleConversationCondition());
 
     if (search) {
+      let matchingIds: string[];
       try {
-        const meiliResults = await (
-          Conversation as unknown as {
-            meiliSearch: (
-              query: string,
-              options: Record<string, string>,
-            ) => Promise<{
-              hits: Array<{ conversationId: string }>;
-            }>;
-          }
-        ).meiliSearch(search, { filter: `user = "${user}"` });
-        const matchingIds = Array.isArray(meiliResults.hits)
-          ? meiliResults.hits.map((result) => result.conversationId)
-          : [];
-        if (!matchingIds.length) {
-          return { conversations: [], nextCursor: null };
-        }
-        filters.push({ conversationId: { $in: matchingIds } } as FilterQuery<IConversation>);
+        matchingIds = await searchConversationsIndex(search, { user });
       } catch (error) {
-        logger.error('[getConvosByCursor] Error during meiliSearch', error);
-        throw new Error('Error during meiliSearch');
+        logger.error('[getConvosByCursor] Error during search', error);
+        throw new Error('Error during search');
       }
+      if (!matchingIds.length) {
+        return { conversations: [], nextCursor: null };
+      }
+      conds.push(inArray(conversations.conversationId, matchingIds));
     }
 
-    const validSortFields = ['title', 'createdAt', 'updatedAt'];
-    if (!validSortFields.includes(sortBy)) {
-      throw new Error(
-        `Invalid sortBy field: ${sortBy}. Must be one of ${validSortFields.join(', ')}`,
-      );
-    }
-    const finalSortBy = sortBy;
-    const finalSortDirection = sortDirection === 'asc' ? 'asc' : 'desc';
+    const sortColumnByField: Record<string, AnyPgColumn> = {
+      title: conversations.title,
+      createdAt: conversations.createdAt,
+      updatedAt: conversations.updatedAt,
+    };
+    const sortColumn: AnyPgColumn = sortColumnByField[sortBy];
+    const cmp = finalSortDirection === 'asc' ? gt : lt;
 
-    let cursorFilter: FilterQuery<IConversation> | null = null;
     if (cursor) {
-      try {
-        const decoded = JSON.parse(Buffer.from(cursor, 'base64').toString());
-        const { primary, secondary } = decoded;
-        const primaryValue = finalSortBy === 'title' ? primary : new Date(primary);
-        const secondaryValue = new Date(secondary);
-        const op = finalSortDirection === 'asc' ? '$gt' : '$lt';
-
-        cursorFilter = {
-          $or: [
-            { [finalSortBy]: { [op]: primaryValue } },
-            {
-              [finalSortBy]: primaryValue,
-              updatedAt: { [op]: secondaryValue },
-            },
-          ],
-        } as FilterQuery<IConversation>;
-      } catch {
-        logger.warn('[getConvosByCursor] Invalid cursor format, starting from beginning');
-      }
-      if (cursorFilter) {
-        filters.push(cursorFilter);
+      const keyset = decodeCursor(cursor, sortBy);
+      if (keyset) {
+        conds.push(
+          or(
+            cmp(sortColumn, keyset.primary),
+            and(eq(sortColumn, keyset.primary), cmp(conversations.updatedAt, keyset.secondary)),
+            and(
+              eq(sortColumn, keyset.primary),
+              eq(conversations.updatedAt, keyset.secondary),
+              gt(conversations.id, keyset.id),
+            ),
+          ) as SQL,
+        );
       }
     }
 
-    const query: FilterQuery<IConversation> =
-      filters.length === 1 ? filters[0] : ({ $and: filters } as FilterQuery<IConversation>);
+    const dirFn = finalSortDirection === 'asc' ? asc : desc;
+    const orderBy: SQL[] = [dirFn(sortColumn)];
+    if (sortBy !== 'updatedAt') {
+      orderBy.push(dirFn(conversations.updatedAt));
+    }
+    orderBy.push(asc(conversations.id));
 
     try {
-      const sortOrder: SortOrder = finalSortDirection === 'asc' ? 1 : -1;
-      const sortObj: Record<string, SortOrder> = { [finalSortBy]: sortOrder };
-
-      if (finalSortBy !== 'updatedAt') {
-        sortObj.updatedAt = sortOrder;
-      }
-
-      const convos = await Conversation.find(query)
-        .select(
-          'conversationId endpoint title createdAt updatedAt user model agent_id assistant_id spec iconURL chatProjectId pinned',
-        )
-        .sort(sortObj)
-        .limit(limit + 1)
-        .lean<IConversation[]>();
+      const rows = await getDb()
+        .select({
+          id: conversations.id,
+          conversationId: conversations.conversationId,
+          endpoint: conversations.endpoint,
+          title: conversations.title,
+          createdAt: conversations.createdAt,
+          updatedAt: conversations.updatedAt,
+          userId: conversations.userId,
+          model: conversations.model,
+          agentId: conversations.agentId,
+          assistantId: conversations.assistantId,
+          spec: conversations.spec,
+          iconUrl: conversations.iconUrl,
+          chatProjectId: conversations.chatProjectId,
+          pinned: conversations.pinned,
+        })
+        .from(conversations)
+        .where(and(...conds))
+        .orderBy(...orderBy)
+        .limit(limit + 1);
 
       let nextCursor: string | null = null;
-      if (convos.length > limit) {
-        convos.pop();
-        const lastReturned = convos[convos.length - 1];
-        let primaryValue: string | Date | undefined = lastReturned.updatedAt;
-        if (finalSortBy === 'title') {
-          primaryValue = lastReturned.title;
-        } else if (finalSortBy === 'createdAt') {
-          primaryValue = lastReturned.createdAt;
+      if (rows.length > limit) {
+        rows.pop();
+        const last = rows[rows.length - 1];
+        let primary: string;
+        if (sortBy === 'title') {
+          primary = last.title;
+        } else if (sortBy === 'createdAt') {
+          primary = new Date(last.createdAt ?? 0).toISOString();
+        } else {
+          primary = new Date(last.updatedAt ?? 0).toISOString();
         }
-        const primaryStr =
-          finalSortBy === 'title' ? primaryValue : new Date(primaryValue ?? 0).toISOString();
-        const secondaryStr = new Date(lastReturned.updatedAt ?? 0).toISOString();
-        const composite = { primary: primaryStr, secondary: secondaryStr };
-        nextCursor = Buffer.from(JSON.stringify(composite)).toString('base64');
+        nextCursor = Buffer.from(
+          JSON.stringify({
+            primary,
+            secondary: new Date(last.updatedAt ?? 0).toISOString(),
+            id: last.id,
+          }),
+        ).toString('base64');
       }
 
-      return { conversations: convos, nextCursor };
+      const docs = rows.map((row) =>
+        toLean<IConversation>(
+          stripNulls({
+            _id: row.id,
+            conversationId: row.conversationId,
+            endpoint: row.endpoint,
+            title: row.title,
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+            user: row.userId,
+            model: row.model,
+            agent_id: row.agentId,
+            assistant_id: row.assistantId,
+            spec: row.spec,
+            iconURL: row.iconUrl,
+            chatProjectId: row.chatProjectId,
+            pinned: row.pinned,
+          }),
+        ),
+      );
+
+      return { conversations: docs, nextCursor };
     } catch (error) {
       logger.error('[getConvosByCursor] Error getting conversations', error);
       throw new Error('Error getting conversations');
     }
   }
 
-  /**
-   * Fetches specific conversations by ID array with pagination.
-   */
   async function getConvosQueried(
     user: string,
     convoIds: Array<{ conversationId: string }> | null,
     cursor: string | null = null,
     limit = 25,
-  ) {
+  ): Promise<{
+    conversations: IConversation[];
+    nextCursor: string | null;
+    convoMap: Record<string, unknown>;
+  }> {
     try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
       if (!convoIds?.length) {
         return { conversations: [], nextCursor: null, convoMap: {} };
       }
-
       const conversationIds = convoIds.map((convo) => convo.conversationId);
 
-      const results = await Conversation.find({
-        user,
-        conversationId: { $in: conversationIds },
-        ...getVisibleConversationRetentionFilter(),
-      }).lean<IConversation[]>();
+      const rows = await getDb()
+        .select()
+        .from(conversations)
+        .where(
+          and(
+            eq(conversations.userId, user),
+            inArray(conversations.conversationId, conversationIds),
+            visibleConversationCondition(),
+          ),
+        )
+        .orderBy(desc(conversations.updatedAt));
 
-      results.sort(
-        (a, b) => new Date(b.updatedAt ?? 0).getTime() - new Date(a.updatedAt ?? 0).getTime(),
-      );
-
-      let filtered = results;
+      let filtered = rows;
       if (cursor && cursor !== 'start') {
         const cursorDate = new Date(cursor);
-        filtered = results.filter((convo) => new Date(convo.updatedAt ?? 0) < cursorDate);
+        filtered = rows.filter((row) => new Date(row.updatedAt ?? 0) < cursorDate);
       }
 
       const limited = filtered.slice(0, limit + 1);
       let nextCursor: string | null = null;
       if (limited.length > limit) {
         limited.pop();
-        nextCursor = (limited[limited.length - 1].updatedAt as Date).toISOString();
+        nextCursor = new Date(limited[limited.length - 1].updatedAt ?? 0).toISOString();
       }
 
       const convoMap: Record<string, unknown> = {};
-      limited.forEach((convo) => {
-        convoMap[convo.conversationId] = convo;
+      const docs = limited.map((row) => {
+        const doc = toConversationDoc(row);
+        convoMap[row.conversationId] = doc;
+        return doc;
       });
 
-      return { conversations: limited, nextCursor, convoMap };
+      return { conversations: docs, nextCursor, convoMap };
     } catch (error) {
       logger.error('[getConvosQueried] Error getting conversations', error);
       throw new Error('Error fetching conversations');
     }
   }
 
-  /**
-   * Gets conversation title, returning 'New Chat' as default.
-   */
-  async function getConvoTitle(user: string, conversationId: string) {
+  async function getConvoTitle(user: string, conversationId: string): Promise<string | null> {
     try {
       const convo = await getConvo(user, conversationId);
       if (convo && !convo.title) {
         return null;
-      } else {
-        return convo?.title || 'New Chat';
       }
+      return convo?.title || 'New Chat';
     } catch (error) {
       logger.error('[getConvoTitle] Error getting conversation title', error);
       throw new Error('Error getting conversation title');
     }
   }
 
-  /**
-   * Deletes conversations and their associated messages for a given user and filter.
-   */
-  async function deleteConvos(user: string, filter: FilterQuery<IConversation>) {
+  async function deleteConvos(
+    user: string,
+    filter: ConversationDeleteFilter = {},
+  ): Promise<DeleteResultSummary & { messages: DeleteResultSummary; conversationIds: string[] }> {
     try {
-      const Conversation = mongoose.models.Conversation as Model<IConversation>;
-      const { deleteMessages } = getMessageMethods();
-      const userFilter = { ...filter, user };
-      const conversations = await Conversation.find(userFilter).select(
-        'conversationId chatProjectId tags',
-      );
-      const conversationIds = conversations.map((c) => c.conversationId);
-      const projectIds = new Set(
-        conversations
-          .map((conversation) => conversation.chatProjectId)
-          .filter((projectId): projectId is string => Boolean(projectId)),
-      );
-
-      /**
-       * One entry per (conversation, tag) association: each conversation's tags are
-       * deduped so a duplicate tag entry within a single conversation only decrements
-       * the bookmark count once.
-       */
-      const tagDecrements: string[] = [];
-      for (const conversation of conversations) {
-        if (!conversation.tags?.length) {
-          continue;
-        }
-        for (const tag of new Set(conversation.tags)) {
-          tagDecrements.push(tag);
-        }
+      const deleteMessages = getDeleteMessages();
+      const conds: SQL[] = [eq(conversations.userId, user)];
+      if (filter.conversationId != null) {
+        conds.push(eq(conversations.conversationId, filter.conversationId));
       }
 
+      const deleted = await getDb()
+        .delete(conversations)
+        .where(and(...conds))
+        .returning({
+          conversationId: conversations.conversationId,
+          chatProjectId: conversations.chatProjectId,
+          tags: conversations.tags,
+        });
+
+      const conversationIds = deleted.map((d) => d.conversationId);
       if (!conversationIds.length) {
         throw new Error('Conversation not found or already deleted.');
       }
 
-      const deleteConvoResult = await Conversation.deleteMany(userFilter);
-      const deleted = deleteConvoResult.deletedCount > 0;
+      const projectIds = new Set(
+        deleted.map((d) => d.chatProjectId).filter((id): id is string => Boolean(id)),
+      );
 
-      /**
-       * Reconcile bookmark counts from the deletion before message cleanup: if
-       * `deleteMessages` later throws, the conversation is already gone and a retry
-       * finds nothing, so the count must be reconciled here or it would stay stale.
-       * The decrement is best-effort and never throws, so it cannot block message
-       * cleanup. The `deletedCount` guard skips a losing concurrent delete whose
-       * pre-delete snapshot would otherwise decrement a conversation it did not
-       * actually remove.
-       */
-      if (deleted) {
-        await decrementTagCounts(mongoose, user, tagDecrements);
+      /** One decrement per (conversation, distinct tag). */
+      const tagDecrements: string[] = [];
+      for (const d of deleted) {
+        if (!d.tags?.length) {
+          continue;
+        }
+        for (const tag of new Set(d.tags)) {
+          tagDecrements.push(tag);
+        }
       }
 
       /**
-       * Post-delete cleanup is best-effort: the conversations are already gone, so a
-       * thrown error here would hide the deletion from the caller — dropping the
-       * `conversationIds` that downstream cleanup (e.g. agent-checkpoint pruning)
-       * needs, with no way to recover them on retry (the query finds nothing).
+       * Ownership rule (§3.3): purge only `convos_search` here; the paired `deleteMessages` call
+       * below purges `messages_search` — never both tables from one method (prevents double
+       * lightweight DELETEs on the same conversation ids).
        */
-      let deleteMessagesResult: DeleteResult = { acknowledged: false, deletedCount: 0 };
+      await purgeConversationsFromSearch(conversationIds);
+      await decrementTagCounts(user, tagDecrements);
+
+      let deleteMessagesResult: DeleteResultSummary = { acknowledged: false, deletedCount: 0 };
       try {
-        deleteMessagesResult = await deleteMessages({
-          conversationId: { $in: conversationIds },
-          user,
-        });
+        deleteMessagesResult = await deleteMessages({ conversationIds, user });
       } catch (error) {
         logger.error('[deleteConvos] Conversations deleted but message cleanup failed', error);
       }
 
-      /**
-       * Refresh project stats after message cleanup so a stats-refresh error cannot
-       * prevent `deleteMessages` from running, which would orphan the deleted
-       * conversations' messages.
-       */
-      if (deleted && projectIds.size > 0) {
+      if (projectIds.size > 0) {
         try {
           await Promise.all(
-            [...projectIds].map((projectId) =>
-              refreshChatProjectStatsForUser(mongoose, user, projectId),
-            ),
+            [...projectIds].map((projectId) => refreshChatProjectStatsForUser(user, projectId)),
           );
         } catch (error) {
           logger.error('[deleteConvos] Conversations deleted but stats refresh failed', error);
         }
       }
 
-      // conversationIds lets callers run sibling cleanup that lives in higher layers
-      // (e.g. pruning the conversations' durable agent checkpoints) without re-querying
-      // documents that no longer exist.
-      return { ...deleteConvoResult, messages: deleteMessagesResult, conversationIds };
+      return {
+        acknowledged: true,
+        deletedCount: conversationIds.length,
+        messages: deleteMessagesResult,
+        conversationIds,
+      };
     } catch (error) {
       logger.error('[deleteConvos] Error deleting conversations and messages', error);
       throw error;
@@ -849,4 +1209,53 @@ export function createConversationMethods(
     getConvoTitle,
     deleteConvos,
   };
+}
+
+/** Assembles the INSERT `.values()` payload shared by the upsert and rename-insert paths. */
+function buildInsertValues(params: {
+  conversationId: string;
+  userId: string;
+  columns: Partial<ConversationInsert>;
+  settingsHasKeys: boolean;
+  settings: Record<string, unknown>;
+  createdAtOnInsert?: Date;
+}): ConversationInsertValue {
+  const { conversationId, userId, columns, settingsHasKeys, settings, createdAtOnInsert } = params;
+  const values: ConversationInsertValue = {
+    ...columns,
+    id: newId(),
+    conversationId,
+    userId,
+    tenantId: getInsertTenantId(),
+  };
+  if (settingsHasKeys) {
+    values.settings = sql`${JSON.stringify(settings)}::jsonb`;
+  }
+  if (createdAtOnInsert) {
+    values.createdAt = createdAtOnInsert;
+    values.updatedAt = new Date();
+  }
+  return values;
+}
+
+/** Decodes a base64-JSON cursor into typed keyset bounds (title string or `Date` primary). */
+function decodeCursor(
+  cursor: string,
+  sortBy: string,
+): { primary: string | Date; secondary: Date; id: string } | null {
+  try {
+    const decoded = JSON.parse(Buffer.from(cursor, 'base64').toString()) as {
+      primary: string;
+      secondary: string;
+      id: string;
+    };
+    if (!decoded.id) {
+      return null;
+    }
+    const primary: string | Date = sortBy === 'title' ? decoded.primary : new Date(decoded.primary);
+    return { primary, secondary: new Date(decoded.secondary), id: decoded.id };
+  } catch {
+    logger.warn('[getConvosByCursor] Invalid cursor format, starting from beginning');
+    return null;
+  }
 }

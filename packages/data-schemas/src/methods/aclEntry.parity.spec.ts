@@ -1,106 +1,75 @@
-import mongoose from 'mongoose';
-import { performance } from 'node:perf_hooks';
 import {
   ResourceType,
   PrincipalType,
   PrincipalModel,
   PermissionBits,
 } from 'librechat-data-provider';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import type * as t from '~/types';
+
+import type { TestDb } from '~/testing';
+
+import { createTestDb, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
 import { createAclEntryMethods } from './aclEntry';
-import aclEntrySchema from '~/schema/aclEntry';
+import { aclEntries } from '~/db/schema';
+
+jest.mock('~/config/winston', () => ({
+  error: jest.fn(),
+  warn: jest.fn(),
+  info: jest.fn(),
+  debug: jest.fn(),
+}));
 
 /**
- * Parity spec — verifies the `$in`-based queries added in #12729 are behaviorally
- * equivalent to the legacy `$bitsAllSet` queries on MongoDB, and measures whether
- * the new path is competitive on wall-clock time.
- *
- * Uses `mongodb-memory-server`, which supports both `$bitsAllSet` (legacy) and
- * `$in` (new). Cosmos DB for MongoDB supports only the latter — this spec proves
- * the rewrite produces identical results on the backend we can actually run in
- * CI, then leaves the Cosmos-only behavior to manual smoke testing against a
- * real Cosmos instance.
+ * Parity spec — the ACL read paths filter `permBits` with an `IN` expansion
+ * (`permissionBitSupersets`) rather than a native bitwise operator (the fork was migrated off
+ * Mongo's `$bitsAllSet`, unsupported on some backends). These cases assert the SQL results match a
+ * pure JS oracle for superset semantics: a query for mask `R` matches exactly the entries whose
+ * `permBits & R === R`.
  */
 
-let mongoServer: MongoMemoryServer;
-let AclEntry: mongoose.Model<t.IAclEntry>;
+let t: TestDb;
 let methods: ReturnType<typeof createAclEntryMethods>;
 
 /** Enough entries to exercise real query planning without bloating CI runtime. */
-const FIXTURE_SIZE = 800;
-/** Enough iterations for a reasonably stable median; still finishes in <2s total. */
-const PERF_ITERATIONS = 20;
+const FIXTURE_SIZE = 256;
+
+const ALL_BITS =
+  PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-  AclEntry = mongoose.models.AclEntry || mongoose.model('AclEntry', aclEntrySchema);
-  methods = createAclEntryMethods(mongoose);
-  await mongoose.connect(mongoUri);
+  t = await createTestDb();
+  setDbForTests(t.app);
+  methods = createAclEntryMethods();
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(t);
 });
 
-function idsToSortedStrings(ids: mongoose.Types.ObjectId[]): string[] {
+function sortedStrings(ids: Array<{ toString(): string }>): string[] {
   return ids.map((id) => id.toString()).sort();
 }
 
-function buildPrincipalsQuery(
-  principals: Array<{ principalType: string; principalId?: mongoose.Types.ObjectId }>,
-) {
-  return principals.map((p) => ({
-    principalType: p.principalType,
-    ...(p.principalType !== PrincipalType.PUBLIC && { principalId: p.principalId }),
-  }));
-}
-
-async function seedVariedPermissions(
-  userId: mongoose.Types.ObjectId,
-  grantedBy: mongoose.Types.ObjectId,
-  count: number,
-): Promise<void> {
-  /** Every permBits value from 0..15 appears roughly `count/16` times, giving
-   *  a uniform distribution for parity + perf assertions. */
-  const docs: Partial<t.IAclEntry>[] = [];
-  for (let i = 0; i < count; i++) {
-    docs.push({
-      principalType: PrincipalType.USER,
-      principalId: userId,
-      principalModel: PrincipalModel.USER,
-      resourceType: ResourceType.AGENT,
-      resourceId: new mongoose.Types.ObjectId(),
-      permBits: i % 16,
-      grantedBy,
-    });
+/** The literal superset oracle: every `v` in `[0, 15]` whose bits include `required`. */
+function oracleSupersets(required: number): number[] {
+  const out: number[] = [];
+  for (let v = 0; v <= ALL_BITS; v++) {
+    if ((v & required) === required) {
+      out.push(v);
+    }
   }
-  await AclEntry.insertMany(docs);
+  return out;
 }
 
-async function median<T>(fn: () => Promise<T>, iterations: number): Promise<number> {
-  const samples: number[] = [];
-  for (let i = 0; i < iterations; i++) {
-    const t0 = performance.now();
-    await fn();
-    samples.push(performance.now() - t0);
-  }
-  samples.sort((a, b) => a - b);
-  return samples[Math.floor(samples.length / 2)];
-}
+describe('ACL superset-filter parity (issue #12729, ported to Postgres)', () => {
+  const userId = newId();
 
-describe('ACL $bitsAllSet vs $in parity (issue #12729)', () => {
-  const userId = new mongoose.Types.ObjectId();
-  const grantedById = new mongoose.Types.ObjectId();
-  const principalsList = [{ principalType: PrincipalType.USER, principalId: userId }];
-
-  describe('correctness', () => {
+  describe('findAccessibleResources', () => {
     test.each([
       PermissionBits.VIEW,
       PermissionBits.EDIT,
@@ -108,299 +77,168 @@ describe('ACL $bitsAllSet vs $in parity (issue #12729)', () => {
       PermissionBits.SHARE,
       PermissionBits.VIEW | PermissionBits.EDIT,
       PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE,
-      PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
-    ])(
-      'findAccessibleResources returns the same set as `$bitsAllSet` for bits=%i',
-      async (bits) => {
-        await seedVariedPermissions(userId, grantedById, FIXTURE_SIZE);
+      ALL_BITS,
+    ])('returns exactly the superset-matching resources for bits=%i', async (bits) => {
+      /** One resource per permBits value 0..15, repeated to FIXTURE_SIZE. */
+      const rows = Array.from({ length: FIXTURE_SIZE }, (_, i) => ({
+        id: newId(),
+        principalType: PrincipalType.USER,
+        principalId: userId,
+        principalModel: PrincipalModel.USER,
+        resourceType: ResourceType.AGENT,
+        resourceId: newId(),
+        permBits: i % 16,
+        tenantId: getInsertTenantId(),
+      }));
+      const expectedPermBits = new Set(oracleSupersets(bits));
+      const expectedResourceIds = rows
+        .filter((r) => expectedPermBits.has(r.permBits))
+        .map((r) => r.resourceId);
+      await t.db.insert(aclEntries).values(rows);
 
-        const legacy = await AclEntry.find({
-          $or: buildPrincipalsQuery(principalsList),
-          resourceType: ResourceType.AGENT,
-          permBits: { $bitsAllSet: bits },
-        }).distinct('resourceId');
+      const current = await methods.findAccessibleResources(
+        [{ principalType: PrincipalType.USER, principalId: userId }],
+        ResourceType.AGENT,
+        bits,
+      );
 
-        const current = await methods.findAccessibleResources(
-          principalsList,
-          ResourceType.AGENT,
-          bits,
-        );
+      expect(sortedStrings(current)).toEqual(expectedResourceIds.sort());
+    });
+  });
 
-        expect(idsToSortedStrings(current)).toEqual(idsToSortedStrings(legacy));
-      },
-    );
-
+  describe('findPublicResourceIds', () => {
     test.each([
       PermissionBits.VIEW,
       PermissionBits.EDIT | PermissionBits.DELETE,
       PermissionBits.SHARE,
-    ])('findPublicResourceIds returns the same set as `$bitsAllSet` for bits=%i', async (bits) => {
-      /** Public entries have no principalId — seed those separately. */
-      const docs: Partial<t.IAclEntry>[] = [];
-      for (let i = 0; i < FIXTURE_SIZE; i++) {
-        docs.push({
-          principalType: PrincipalType.PUBLIC,
-          resourceType: ResourceType.AGENT,
-          resourceId: new mongoose.Types.ObjectId(),
-          permBits: i % 16,
-          grantedBy: grantedById,
-        });
-      }
-      await AclEntry.insertMany(docs);
-
-      const legacy = await AclEntry.find({
+    ])('returns exactly the superset-matching public resources for bits=%i', async (bits) => {
+      const rows = Array.from({ length: FIXTURE_SIZE }, (_, i) => ({
+        id: newId(),
         principalType: PrincipalType.PUBLIC,
         resourceType: ResourceType.AGENT,
-        permBits: { $bitsAllSet: bits },
-      }).distinct('resourceId');
+        resourceId: newId(),
+        permBits: i % 16,
+        tenantId: getInsertTenantId(),
+      }));
+      const expectedPermBits = new Set(oracleSupersets(bits));
+      const expectedResourceIds = rows
+        .filter((r) => expectedPermBits.has(r.permBits))
+        .map((r) => r.resourceId);
+      await t.db.insert(aclEntries).values(rows);
 
       const current = await methods.findPublicResourceIds(ResourceType.AGENT, bits);
-
-      expect(idsToSortedStrings(current)).toEqual(idsToSortedStrings(legacy));
+      expect(sortedStrings(current)).toEqual(expectedResourceIds.sort());
     });
+  });
 
-    test('hasPermission returns the same boolean as `$bitsAllSet` across all permBits patterns', async () => {
-      const sharedResourceId = new mongoose.Types.ObjectId();
-      /** One entry per permBits value (0..15) on the same resource. */
-      for (let permBits = 0; permBits <= 15; permBits++) {
-        await AclEntry.create({
+  describe('hasPermission', () => {
+    test('matches the superset oracle across every permBits pattern', async () => {
+      const sharedResourceId = newId();
+      /** One entry per permBits value (0..15) on the same resource, distinct principals. */
+      const principalByBits = new Map<number, string>();
+      const rows = [];
+      for (let permBits = 0; permBits <= ALL_BITS; permBits++) {
+        const principalId = newId();
+        principalByBits.set(permBits, principalId);
+        rows.push({
+          id: newId(),
           principalType: PrincipalType.USER,
-          principalId: new mongoose.Types.ObjectId(),
+          principalId,
           principalModel: PrincipalModel.USER,
           resourceType: ResourceType.AGENT,
           resourceId: sharedResourceId,
           permBits,
-          grantedBy: grantedById,
+          tenantId: getInsertTenantId(),
         });
       }
+      await t.db.insert(aclEntries).values(rows);
 
-      /** For each required bit, enumerate which principalIds satisfy the mask
-       *  via legacy and current and verify they match. */
       for (const required of [
         PermissionBits.VIEW,
         PermissionBits.EDIT,
         PermissionBits.DELETE,
         PermissionBits.SHARE,
         PermissionBits.VIEW | PermissionBits.EDIT,
-        PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
+        ALL_BITS,
       ]) {
-        const legacyMatches = await AclEntry.find({
-          resourceType: ResourceType.AGENT,
-          resourceId: sharedResourceId,
-          permBits: { $bitsAllSet: required },
-        })
-          .select('principalId')
-          .lean();
-
-        for (const entry of legacyMatches) {
-          const pid = entry.principalId as mongoose.Types.ObjectId;
-          const current = await methods.hasPermission(
-            [{ principalType: PrincipalType.USER, principalId: pid }],
+        for (let permBits = 0; permBits <= ALL_BITS; permBits++) {
+          const principalId = principalByBits.get(permBits)!;
+          const expected = (permBits & required) === required;
+          const actual = await methods.hasPermission(
+            [{ principalType: PrincipalType.USER, principalId }],
             ResourceType.AGENT,
             sharedResourceId,
             required,
           );
-          expect(current).toBe(true);
-        }
-
-        const allEntries = await AclEntry.find({
-          resourceType: ResourceType.AGENT,
-          resourceId: sharedResourceId,
-        })
-          .select('principalId permBits')
-          .lean();
-        const matchingIds = new Set(
-          legacyMatches.map((e) => (e.principalId as mongoose.Types.ObjectId).toString()),
-        );
-        for (const entry of allEntries) {
-          if (matchingIds.has((entry.principalId as mongoose.Types.ObjectId).toString())) continue;
-          const current = await methods.hasPermission(
-            [
-              {
-                principalType: PrincipalType.USER,
-                principalId: entry.principalId as mongoose.Types.ObjectId,
-              },
-            ],
-            ResourceType.AGENT,
-            sharedResourceId,
-            required,
-          );
-          expect(current).toBe(false);
+          expect(actual).toBe(expected);
         }
       }
     });
+  });
 
-    test('getSoleOwnedResourceIds returns the same set as the legacy aggregation', async () => {
-      /** Seed a mixed fixture where `userId` owns (has DELETE on) some resources
-       *  solely, shares ownership of others, and lacks DELETE on a third group. */
-      const soleOwnedA = new mongoose.Types.ObjectId();
-      const soleOwnedB = new mongoose.Types.ObjectId();
-      const sharedOwned = new mongoose.Types.ObjectId();
-      const nonOwnedView = new mongoose.Types.ObjectId();
+  describe('getSoleOwnedResourceIds', () => {
+    test('matches the reference two-pass sole-ownership computation', async () => {
+      const soleOwnedA = newId();
+      const soleOwnedB = newId();
+      const sharedOwned = newId();
+      const nonOwnedView = newId();
+      const otherUserId = newId();
 
-      const otherUserId = new mongoose.Types.ObjectId();
-
-      await AclEntry.insertMany([
+      await t.db.insert(aclEntries).values([
         {
+          id: newId(),
           principalType: PrincipalType.USER,
           principalId: userId,
           principalModel: PrincipalModel.USER,
           resourceType: ResourceType.AGENT,
           resourceId: soleOwnedA,
           permBits: PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE,
-          grantedBy: grantedById,
+          tenantId: getInsertTenantId(),
         },
         {
+          id: newId(),
           principalType: PrincipalType.USER,
           principalId: userId,
           principalModel: PrincipalModel.USER,
           resourceType: ResourceType.AGENT,
           resourceId: soleOwnedB,
           permBits: PermissionBits.DELETE | PermissionBits.SHARE,
-          grantedBy: grantedById,
+          tenantId: getInsertTenantId(),
         },
         {
+          id: newId(),
           principalType: PrincipalType.USER,
           principalId: userId,
           principalModel: PrincipalModel.USER,
           resourceType: ResourceType.AGENT,
           resourceId: sharedOwned,
           permBits: PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE,
-          grantedBy: grantedById,
+          tenantId: getInsertTenantId(),
         },
         {
+          id: newId(),
           principalType: PrincipalType.USER,
           principalId: otherUserId,
           principalModel: PrincipalModel.USER,
           resourceType: ResourceType.AGENT,
           resourceId: sharedOwned,
           permBits: PermissionBits.VIEW | PermissionBits.DELETE,
-          grantedBy: grantedById,
+          tenantId: getInsertTenantId(),
         },
         {
+          id: newId(),
           principalType: PrincipalType.USER,
           principalId: userId,
           principalModel: PrincipalModel.USER,
           resourceType: ResourceType.AGENT,
           resourceId: nonOwnedView,
           permBits: PermissionBits.VIEW | PermissionBits.EDIT,
-          grantedBy: grantedById,
+          tenantId: getInsertTenantId(),
         },
       ]);
-
-      /** Legacy reference: the original two-pass algorithm from #11830. */
-      const legacyOwned = await AclEntry.find({
-        principalType: PrincipalType.USER,
-        principalId: userId,
-        resourceType: { $in: [ResourceType.AGENT] },
-        permBits: { $bitsAllSet: PermissionBits.DELETE },
-      })
-        .select('resourceId')
-        .lean();
-      const legacyIds = legacyOwned.map((e) => e.resourceId);
-      const legacyOthers = await AclEntry.aggregate([
-        {
-          $match: {
-            resourceType: { $in: [ResourceType.AGENT] },
-            resourceId: { $in: legacyIds },
-            permBits: { $bitsAllSet: PermissionBits.DELETE },
-            $or: [{ principalId: { $ne: userId } }, { principalType: { $ne: PrincipalType.USER } }],
-          },
-        },
-        { $group: { _id: '$resourceId' } },
-      ]);
-      const legacyMultiOwner = new Set(
-        legacyOthers.map((doc: { _id: mongoose.Types.ObjectId }) => doc._id.toString()),
-      );
-      const legacyResult = legacyIds.filter((id) => !legacyMultiOwner.has(id.toString()));
 
       const current = await methods.getSoleOwnedResourceIds(userId, ResourceType.AGENT);
-
-      expect(idsToSortedStrings(current)).toEqual(idsToSortedStrings(legacyResult));
-      expect(idsToSortedStrings(current)).toEqual(
-        [soleOwnedA.toString(), soleOwnedB.toString()].sort(),
-      );
-    });
-  });
-
-  describe('performance (wall-clock, median over 20 runs)', () => {
-    /**
-     * These tests don't assert on absolute timings (CI variance) — they log
-     * numbers so reviewers can verify no gross regression and, if curious,
-     * see the `$in` path is typically at least as fast as `$bitsAllSet`
-     * because `$in` is indexable while `$bitsAllSet` is not.
-     *
-     * The `expect` guard is `Math.max(legacyMs * 5, 50)` — a multiplicative
-     * ceiling of 5× with an absolute floor of 50ms. The earlier
-     * `legacyMs * 3 + 50` form was dominated by the `+ 50` additive term at
-     * sub-ms latencies and would have let a 50× regression pass silently.
-     */
-    test('findAccessibleResources: $bitsAllSet vs $in', async () => {
-      await seedVariedPermissions(userId, grantedById, FIXTURE_SIZE);
-      const requiredBits = PermissionBits.VIEW | PermissionBits.EDIT;
-
-      const legacyMs = await median(
-        () =>
-          AclEntry.find({
-            $or: buildPrincipalsQuery(principalsList),
-            resourceType: ResourceType.AGENT,
-            permBits: { $bitsAllSet: requiredBits },
-          })
-            .distinct('resourceId')
-            .then(() => void 0),
-        PERF_ITERATIONS,
-      );
-      const currentMs = await median(
-        () =>
-          methods
-            .findAccessibleResources(principalsList, ResourceType.AGENT, requiredBits)
-            .then(() => void 0),
-        PERF_ITERATIONS,
-      );
-
-      console.log(
-        `[perf] findAccessibleResources — legacy $bitsAllSet: ${legacyMs.toFixed(2)}ms, ` +
-          `current $in: ${currentMs.toFixed(2)}ms (median of ${PERF_ITERATIONS} runs, ${FIXTURE_SIZE} entries)`,
-      );
-      expect(currentMs).toBeLessThan(Math.max(legacyMs * 5, 50));
-    });
-
-    test('findPublicResourceIds: $bitsAllSet vs $in', async () => {
-      const docs: Partial<t.IAclEntry>[] = [];
-      for (let i = 0; i < FIXTURE_SIZE; i++) {
-        docs.push({
-          principalType: PrincipalType.PUBLIC,
-          resourceType: ResourceType.AGENT,
-          resourceId: new mongoose.Types.ObjectId(),
-          permBits: i % 16,
-          grantedBy: grantedById,
-        });
-      }
-      await AclEntry.insertMany(docs);
-
-      const requiredBits = PermissionBits.VIEW;
-
-      const legacyMs = await median(
-        () =>
-          AclEntry.find({
-            principalType: PrincipalType.PUBLIC,
-            resourceType: ResourceType.AGENT,
-            permBits: { $bitsAllSet: requiredBits },
-          })
-            .distinct('resourceId')
-            .then(() => void 0),
-        PERF_ITERATIONS,
-      );
-      const currentMs = await median(
-        () => methods.findPublicResourceIds(ResourceType.AGENT, requiredBits).then(() => void 0),
-        PERF_ITERATIONS,
-      );
-
-      console.log(
-        `[perf] findPublicResourceIds — legacy $bitsAllSet: ${legacyMs.toFixed(2)}ms, ` +
-          `current $in: ${currentMs.toFixed(2)}ms (median of ${PERF_ITERATIONS} runs, ${FIXTURE_SIZE} entries)`,
-      );
-      expect(currentMs).toBeLessThan(Math.max(legacyMs * 5, 50));
+      expect(sortedStrings(current)).toEqual([soleOwnedA, soleOwnedB].sort());
     });
   });
 });

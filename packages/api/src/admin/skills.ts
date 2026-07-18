@@ -15,12 +15,11 @@ import type {
   SystemCapability,
 } from '@librechat/data-schemas';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
-import type { Types } from 'mongoose';
 import type { GitHubSkillSyncRunner } from '~/skills/sync';
 
 export type AdminSkillsRequest = Request & {
   user?: {
-    _id?: Types.ObjectId;
+    _id?: string;
     id?: string;
     tenantId?: string;
   };
@@ -37,7 +36,7 @@ type SkillSyncConfigContainer = {
 
 type AdminSkillSyncAccessRequest = Request & {
   user?: {
-    _id?: Types.ObjectId | { toString(): string };
+    _id?: string | { toString(): string };
     id?: string;
     role?: string;
     tenantId?: string;
@@ -177,7 +176,7 @@ function isCredentialKey(value: unknown): value is string {
   return typeof value === 'string' && CREDENTIAL_KEY_PATTERN.test(value);
 }
 
-function getUserObjectId(req: AdminSkillsRequest): Types.ObjectId | undefined {
+function getUserObjectId(req: AdminSkillsRequest): string | undefined {
   return req.user?._id;
 }
 

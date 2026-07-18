@@ -1,4 +1,3 @@
-const mongoose = require('mongoose');
 const { logger, getTenantId, webSearchKeys } = require('@librechat/data-schemas');
 const {
   getNewS3URL,
@@ -136,27 +135,16 @@ const deleteUserFiles = async (req) => {
  */
 const deleteUserMcpServers = async (userId) => {
   try {
-    const MCPServer = mongoose.models.MCPServer;
-    const AclEntry = mongoose.models.AclEntry;
-    if (!MCPServer) {
-      return;
-    }
+    const soleOwnedIds = await db.getSoleOwnedResourceIds(userId, ResourceType.MCPSERVER);
 
-    const userObjectId = new mongoose.Types.ObjectId(userId);
-    const soleOwnedIds = await db.getSoleOwnedResourceIds(userObjectId, ResourceType.MCPSERVER);
-
-    const authoredServers = await MCPServer.find({ author: userObjectId })
-      .select('_id serverName')
-      .lean();
+    const authoredServers = await db.findMCPServersByAuthor(userId);
 
     const migratedEntries =
       authoredServers.length > 0
-        ? await AclEntry.find({
-            resourceType: ResourceType.MCPSERVER,
-            resourceId: { $in: authoredServers.map((s) => s._id) },
-          })
-            .select('resourceId')
-            .lean()
+        ? await db.findEntriesByResources(
+            ResourceType.MCPSERVER,
+            authoredServers.map((s) => s._id),
+          )
         : [];
     const migratedIds = new Set(migratedEntries.map((e) => e.resourceId.toString()));
     const legacyServers = authoredServers.filter((s) => !migratedIds.has(s._id.toString()));
@@ -170,9 +158,7 @@ const deleteUserMcpServers = async (userId) => {
 
     const aclOwnedServers =
       soleOwnedIds.length > 0
-        ? await MCPServer.find({ _id: { $in: soleOwnedIds } })
-            .select('serverName')
-            .lean()
+        ? (await db.getListMCPServersByIds({ ids: soleOwnedIds, limit: null })).data
         : [];
     const allServersToDelete = [...aclOwnedServers, ...legacyServers];
 
@@ -186,12 +172,12 @@ const deleteUserMcpServers = async (userId) => {
       );
     }
 
-    await AclEntry.deleteMany({
+    await db.deleteAclEntries({
       resourceType: ResourceType.MCPSERVER,
       resourceId: { $in: allServerIdsToDelete },
     });
 
-    await MCPServer.deleteMany({ _id: { $in: allServerIdsToDelete } });
+    await db.deleteMCPServersByIds(allServerIdsToDelete);
   } catch (error) {
     logger.error('[deleteUserMcpServers] General error:', error);
   }

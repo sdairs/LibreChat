@@ -1,9 +1,10 @@
-import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import type { IAgentCategory } from '..';
+import type { TestDb } from '~/testing';
+
+import { tenantStorage } from '~/config/tenantContext';
+import { createTestDb, truncateAllTables } from '~/testing';
+import { getDb, getInsertTenantId, newId, setDbForTests } from '~/db';
 import { createAgentCategoryMethods } from './agentCategory';
-import { createModels } from '../models';
-import { tenantStorage } from '../config/tenantContext';
+import { agentCategories } from '~/db/schema';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -15,38 +16,38 @@ jest.mock('~/config/winston', () => ({
 const TENANT_A = 'tenant-aaaaaaaaaaaaaaaaaaaa';
 const TENANT_B = 'tenant-bbbbbbbbbbbbbbbbbbbb';
 
-let mongoServer: MongoMemoryServer;
-let AgentCategory: mongoose.Model<IAgentCategory>;
+let t: TestDb;
 let methods: ReturnType<typeof createAgentCategoryMethods>;
 
 function runAs<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
   return tenantStorage.run({ tenantId }, fn);
 }
 
+/** Inserts a category under the given tenant context so RLS stamps the row's `tenant_id`. */
 async function seedCategory(tenantId: string, value: string): Promise<void> {
   await runAs(tenantId, async () => {
-    await new AgentCategory({ value, label: value, isActive: true }).save();
+    await getDb()
+      .insert(agentCategories)
+      .values({ id: newId(), value, label: value, isActive: true, tenantId: getInsertTenantId() });
   });
 }
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  createModels(mongoose);
-  AgentCategory = mongoose.models.AgentCategory as mongoose.Model<IAgentCategory>;
-  methods = createAgentCategoryMethods(mongoose);
+  t = await createTestDb();
+  setDbForTests(t.app);
+  methods = createAgentCategoryMethods();
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await AgentCategory.deleteMany({});
+  await truncateAllTables(t);
 });
 
-describe('getValidCategoryValues is scoped to the active tenant', () => {
+describe('getValidCategoryValues is scoped to the active tenant (RLS)', () => {
   it('returns only the current tenant category values', async () => {
     await seedCategory(TENANT_A, 'alpha');
     await seedCategory(TENANT_B, 'beta');

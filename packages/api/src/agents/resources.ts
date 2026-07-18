@@ -1,21 +1,20 @@
 import { logger } from '@librechat/data-schemas';
 import { EModelEndpoint, EToolResources, AgentCapabilities } from 'librechat-data-provider';
 import type { AgentToolResources, TFile, AgentBaseResource } from 'librechat-data-provider';
-import type { IMongoFile, AppConfig, IUser } from '@librechat/data-schemas';
-import type { FilterQuery, QueryOptions, ProjectionType } from 'mongoose';
+import type { IMongoFile, AppConfig, IUser, QueryFilter, SortSpec } from '@librechat/data-schemas';
 import type { Request as ServerRequest } from 'express';
 
 /**
  * Function type for retrieving files from the database
- * @param filter - MongoDB filter query for files
+ * @param filter - Filter query for files
  * @param _sortOptions - Sorting options (currently unused)
  * @param selectFields - Field selection options
  * @returns Promise resolving to array of files
  */
 export type TGetFiles = (
-  filter: FilterQuery<IMongoFile>,
-  _sortOptions: ProjectionType<IMongoFile> | null | undefined,
-  selectFields: QueryOptions<IMongoFile> | null | undefined,
+  filter: QueryFilter<IMongoFile>,
+  _sortOptions: SortSpec | null | undefined,
+  selectFields: Record<string, 0 | 1> | string | null | undefined,
 ) => Promise<Array<TFile>>;
 
 /**

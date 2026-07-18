@@ -1,4 +1,6 @@
-const mongoose = require('mongoose');
+const { randomBytes } = require('crypto');
+
+const newObjectId = () => randomBytes(12).toString('hex');
 
 const mockLogger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
 const mockGetTenantId = jest.fn();
@@ -36,7 +38,8 @@ jest.mock('~/server/services/PermissionService', () => ({
 const mockRemoveAgentFromUserFavorites = jest.fn();
 
 jest.mock('~/models', () => ({
-  aggregateAclEntries: jest.fn(),
+  getResourcePermissionsPrincipals: jest.fn(),
+  findResourceOwnersWithUser: jest.fn(),
   searchPrincipals: jest.fn(),
   sortPrincipalsByRelevance: jest.fn(),
   calculateRelevanceScore: jest.fn(),
@@ -152,12 +155,12 @@ describe('PermissionsController', () => {
   describe('getResourcePermissions — principal details', () => {
     const currentTenantId = 'tenant-a';
     const otherTenantId = 'tenant-b';
-    const userId = new mongoose.Types.ObjectId();
-    const groupId = new mongoose.Types.ObjectId();
+    const userId = newObjectId();
+    const groupId = newObjectId();
 
     it('omits joined user and group details outside the current request context', async () => {
       mockGetTenantId.mockReturnValue(currentTenantId);
-      db.aggregateAclEntries.mockResolvedValue([
+      db.getResourcePermissionsPrincipals.mockResolvedValue([
         {
           principalType: PrincipalType.USER,
           accessRoleId: AccessRoleIds.AGENT_VIEWER,
@@ -205,7 +208,7 @@ describe('PermissionsController', () => {
 
     it('includes joined user and group details in the current request context', async () => {
       mockGetTenantId.mockReturnValue(currentTenantId);
-      db.aggregateAclEntries.mockResolvedValue([
+      db.getResourcePermissionsPrincipals.mockResolvedValue([
         {
           principalType: PrincipalType.USER,
           accessRoleId: AccessRoleIds.AGENT_VIEWER,
@@ -252,8 +255,8 @@ describe('PermissionsController', () => {
   });
 
   describe('updateResourcePermissions — favorites cleanup', () => {
-    const agentObjectId = new mongoose.Types.ObjectId().toString();
-    const revokedUserId = new mongoose.Types.ObjectId().toString();
+    const agentObjectId = newObjectId().toString();
+    const revokedUserId = newObjectId().toString();
 
     beforeEach(() => {
       mockBulkUpdateResourcePermissions.mockResolvedValue({
@@ -302,7 +305,7 @@ describe('PermissionsController', () => {
     });
 
     it('uses results.revoked (validated) not raw request payload', async () => {
-      const validId = new mongoose.Types.ObjectId().toString();
+      const validId = newObjectId().toString();
       const invalidId = 'not-a-valid-id';
 
       mockBulkUpdateResourcePermissions.mockResolvedValue({

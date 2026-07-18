@@ -1,8 +1,36 @@
-import type { Model, Types } from 'mongoose';
-import type { IAgentCategory } from '~/types';
-import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { and, asc, eq, isNotNull, sql } from 'drizzle-orm';
 
-export function createAgentCategoryMethods(mongoose: typeof import('mongoose')): {
+import type { BulkWriteSummary, IAgentCategory } from '~/types';
+
+import { agentCategories, agents } from '~/db/schema';
+import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
+
+type AgentCategoryRow = typeof agentCategories.$inferSelect;
+
+/** Boundary cast to the lean read contract. */
+function toLean(doc: object): IAgentCategory {
+  return doc as IAgentCategory;
+}
+
+/** Maps an `agent_categories` row to a lean, Mongo-parity document (`id`→`_id`). */
+function toCategoryDoc(row: AgentCategoryRow): IAgentCategory {
+  return toLean(
+    stripNulls({
+      _id: row.id,
+      value: row.value,
+      label: row.label,
+      description: row.description,
+      order: row.order,
+      isActive: row.isActive,
+      custom: row.custom,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
+}
+
+export function createAgentCategoryMethods(): {
   getActiveCategories: () => Promise<IAgentCategory[]>;
   getCategoriesWithCounts: () => Promise<(IAgentCategory & { agentCount: number })[]>;
   getValidCategoryValues: () => Promise<string[]>;
@@ -14,7 +42,7 @@ export function createAgentCategoryMethods(mongoose: typeof import('mongoose')):
       order?: number;
       custom?: boolean;
     }>,
-  ) => Promise<import('mongoose').mongo.BulkWriteResult>;
+  ) => Promise<BulkWriteSummary>;
   findCategoryByValue: (value: string) => Promise<IAgentCategory | null>;
   createCategory: (categoryData: Partial<IAgentCategory>) => Promise<IAgentCategory>;
   updateCategory: (
@@ -22,55 +50,55 @@ export function createAgentCategoryMethods(mongoose: typeof import('mongoose')):
     updateData: Partial<IAgentCategory>,
   ) => Promise<IAgentCategory | null>;
   deleteCategory: (value: string) => Promise<boolean>;
-  findCategoryById: (id: string | Types.ObjectId) => Promise<IAgentCategory | null>;
+  findCategoryById: (id: string) => Promise<IAgentCategory | null>;
   getAllCategories: () => Promise<IAgentCategory[]>;
   ensureDefaultCategories: () => Promise<boolean>;
 } {
   /**
-   * Get all active categories sorted by order
-   * @returns Array of active categories
+   * Get all active categories sorted by order.
    */
   async function getActiveCategories(): Promise<IAgentCategory[]> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
-    return await AgentCategory.find({ isActive: true })
-      .sort({ order: 1, label: 1 })
-      .lean<IAgentCategory[]>();
+    const rows = await getDb()
+      .select()
+      .from(agentCategories)
+      .where(eq(agentCategories.isActive, true))
+      .orderBy(asc(agentCategories.order), asc(agentCategories.label));
+    return rows.map(toCategoryDoc);
   }
 
   /**
-   * Get categories with agent counts
-   * @returns Categories with agent counts
+   * Get active categories, each annotated with the number of agents in that category.
    */
   async function getCategoriesWithCounts(): Promise<(IAgentCategory & { agentCount: number })[]> {
-    const Agent = mongoose.models.Agent;
+    const counts = await getDb()
+      .select({ category: agents.category, count: sql<number>`count(*)::int` })
+      .from(agents)
+      .where(isNotNull(agents.category))
+      .groupBy(agents.category);
 
-    const categoryCounts = await Agent.aggregate([
-      { $match: { category: { $exists: true, $ne: null } } },
-      { $group: { _id: '$category', count: { $sum: 1 } } },
-    ]);
-
-    const countMap = new Map(categoryCounts.map((c) => [c._id, c.count]));
+    const countMap = new Map(counts.map((c) => [c.category, c.count]));
     const categories = await getActiveCategories();
 
     return categories.map((category) => ({
       ...category,
-      agentCount: countMap.get(category.value) || (0 as number),
+      agentCount: countMap.get(category.value) ?? 0,
     })) as (IAgentCategory & { agentCount: number })[];
   }
 
   /**
-   * Get valid category values for Agent model validation
-   * @returns Array of valid category values
+   * Get valid (active) category values. RLS scopes the read to the active tenant.
    */
   async function getValidCategoryValues(): Promise<string[]> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
-    return await AgentCategory.find({ isActive: true }).distinct('value').lean();
+    const rows = await getDb()
+      .selectDistinct({ value: agentCategories.value })
+      .from(agentCategories)
+      .where(eq(agentCategories.isActive, true));
+    return rows.map((row) => row.value);
   }
 
   /**
-   * Seed initial categories from existing constants
-   * @param categories - Array of category data to seed
-   * @returns Bulk write result
+   * Seed initial categories, inserting only those that do not already exist
+   * (`ON CONFLICT (value, tenant_id) DO NOTHING`, replacing the `$setOnInsert` bulk upsert).
    */
   async function seedCategories(
     categories: Array<{
@@ -80,105 +108,147 @@ export function createAgentCategoryMethods(mongoose: typeof import('mongoose')):
       order?: number;
       custom?: boolean;
     }>,
-  ): Promise<import('mongoose').mongo.BulkWriteResult> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
+  ): Promise<BulkWriteSummary> {
+    if (categories.length === 0) {
+      return {
+        insertedCount: 0,
+        matchedCount: 0,
+        modifiedCount: 0,
+        deletedCount: 0,
+        upsertedCount: 0,
+      };
+    }
 
-    const operations = categories.map((category, index) => ({
-      updateOne: {
-        filter: { value: category.value },
-        update: {
-          $setOnInsert: {
-            value: category.value,
-            label: category.label || category.value,
-            description: category.description || '',
-            order: category.order || index,
-            isActive: true,
-            custom: category.custom || false,
-          },
-        },
-        upsert: true,
-      },
+    const values = categories.map((category, index) => ({
+      id: newId(),
+      value: category.value,
+      label: category.label || category.value,
+      description: category.description || '',
+      order: category.order || index,
+      isActive: true,
+      custom: category.custom || false,
+      tenantId: getInsertTenantId(),
     }));
 
-    return await tenantSafeBulkWrite(AgentCategory, operations);
+    const inserted = await getDb()
+      .insert(agentCategories)
+      .values(values)
+      .onConflictDoNothing({ target: [agentCategories.value, agentCategories.tenantId] })
+      .returning({ id: agentCategories.id });
+
+    return {
+      insertedCount: 0,
+      matchedCount: categories.length - inserted.length,
+      modifiedCount: 0,
+      deletedCount: 0,
+      upsertedCount: inserted.length,
+    };
   }
 
   /**
-   * Find a category by value
-   * @param value - The category value to search for
-   * @returns The category document or null
+   * Find a category by value.
    */
   async function findCategoryByValue(value: string): Promise<IAgentCategory | null> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
-    return await AgentCategory.findOne({ value }).lean<IAgentCategory>();
+    const rows = await getDb()
+      .select()
+      .from(agentCategories)
+      .where(eq(agentCategories.value, value))
+      .limit(1);
+    return rows.length > 0 ? toCategoryDoc(rows[0]) : null;
   }
 
   /**
-   * Create a new category
-   * @param categoryData - The category data to create
-   * @returns The created category
+   * Create a new category.
    */
   async function createCategory(categoryData: Partial<IAgentCategory>): Promise<IAgentCategory> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
-    const category = await AgentCategory.create(categoryData);
-    return category.toObject() as IAgentCategory;
+    if (!categoryData.value || !categoryData.label) {
+      throw new Error('[createCategory] value and label are required');
+    }
+    const rows = await getDb()
+      .insert(agentCategories)
+      .values({
+        id: newId(),
+        value: categoryData.value,
+        label: categoryData.label,
+        description: categoryData.description ?? '',
+        order: categoryData.order ?? 0,
+        isActive: categoryData.isActive ?? true,
+        custom: categoryData.custom ?? false,
+        tenantId: getInsertTenantId(),
+      })
+      .returning();
+    return toCategoryDoc(rows[0]);
   }
 
   /**
-   * Update a category by value
-   * @param value - The category value to update
-   * @param updateData - The data to update
-   * @returns The updated category or null
+   * Update a category by value.
    */
   async function updateCategory(
     value: string,
     updateData: Partial<IAgentCategory>,
   ): Promise<IAgentCategory | null> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
-    return await AgentCategory.findOneAndUpdate(
-      { value },
-      { $set: updateData },
-      { new: true, runValidators: true },
-    ).lean<IAgentCategory>();
+    const set: Partial<typeof agentCategories.$inferInsert> = {};
+    if (updateData.label !== undefined) {
+      set.label = updateData.label;
+    }
+    if (updateData.description !== undefined) {
+      set.description = updateData.description;
+    }
+    if (updateData.order !== undefined) {
+      set.order = updateData.order;
+    }
+    if (updateData.isActive !== undefined) {
+      set.isActive = updateData.isActive;
+    }
+    if (updateData.custom !== undefined) {
+      set.custom = updateData.custom;
+    }
+    const rows = await getDb()
+      .update(agentCategories)
+      .set(set)
+      .where(eq(agentCategories.value, value))
+      .returning();
+    return rows.length > 0 ? toCategoryDoc(rows[0]) : null;
   }
 
   /**
-   * Delete a category by value
-   * @param value - The category value to delete
-   * @returns Whether the deletion was successful
+   * Delete a category by value.
    */
   async function deleteCategory(value: string): Promise<boolean> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
-    const result = await AgentCategory.deleteOne({ value });
-    return result.deletedCount > 0;
+    const rows = await getDb()
+      .delete(agentCategories)
+      .where(eq(agentCategories.value, value))
+      .returning({ id: agentCategories.id });
+    return rows.length > 0;
   }
 
   /**
-   * Find a category by ID
-   * @param id - The category ID to search for
-   * @returns The category document or null
+   * Find a category by primary-key uuid.
    */
-  async function findCategoryById(id: string | Types.ObjectId): Promise<IAgentCategory | null> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
-    return await AgentCategory.findById(id).lean<IAgentCategory>();
+  async function findCategoryById(id: string): Promise<IAgentCategory | null> {
+    const rows = await getDb()
+      .select()
+      .from(agentCategories)
+      .where(eq(agentCategories.id, String(id)))
+      .limit(1);
+    return rows.length > 0 ? toCategoryDoc(rows[0]) : null;
   }
 
   /**
-   * Get all categories (active and inactive)
-   * @returns Array of all categories
+   * Get all categories (active and inactive), sorted by order.
    */
   async function getAllCategories(): Promise<IAgentCategory[]> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
-    return await AgentCategory.find({}).sort({ order: 1, label: 1 }).lean<IAgentCategory[]>();
+    const rows = await getDb()
+      .select()
+      .from(agentCategories)
+      .orderBy(asc(agentCategories.order), asc(agentCategories.label));
+    return rows.map(toCategoryDoc);
   }
 
   /**
-   * Ensure default categories exist and update them if they don't have localization keys
-   * @returns Promise<boolean> - true if categories were created/updated, false if no changes
+   * Ensure default categories exist and refresh non-custom labels that lack localization keys.
    */
   async function ensureDefaultCategories(): Promise<boolean> {
-    const AgentCategory = mongoose.models.AgentCategory as Model<IAgentCategory>;
-
     const defaultCategories = [
       {
         value: 'general',
@@ -227,7 +297,7 @@ export function createAgentCategoryMethods(mongoose: typeof import('mongoose')):
     const existingCategories = await getAllCategories();
     const existingCategoryMap = new Map(existingCategories.map((cat) => [cat.value, cat]));
 
-    const updates = [];
+    const updates: Array<{ value: string; label: string; description: string }> = [];
     let created = 0;
 
     for (const defaultCategory of defaultCategories) {
@@ -254,20 +324,11 @@ export function createAgentCategoryMethods(mongoose: typeof import('mongoose')):
       }
     }
 
-    if (updates.length > 0) {
-      const bulkOps = updates.map((update) => ({
-        updateOne: {
-          filter: { value: update.value, custom: { $ne: true } },
-          update: {
-            $set: {
-              label: update.label,
-              description: update.description,
-            },
-          },
-        },
-      }));
-
-      await tenantSafeBulkWrite(AgentCategory, bulkOps, { ordered: false });
+    for (const update of updates) {
+      await getDb()
+        .update(agentCategories)
+        .set({ label: update.label, description: update.description })
+        .where(and(eq(agentCategories.value, update.value), eq(agentCategories.custom, false)));
     }
 
     return updates.length > 0 || created > 0;

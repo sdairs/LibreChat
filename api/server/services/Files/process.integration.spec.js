@@ -2,7 +2,7 @@
  * Integration test for the delete-time path of issue #12776.
  *
  * Covers the full flow through `processDeleteRequest`:
- *   1. Real Agent + File docs in an in-memory Mongo.
+ *   1. Real Agent + File rows in a PG test database.
  *   2. Invoke the delete service.
  *   3. Assert both the File record is gone and every agent's
  *      tool_resources.*.file_ids no longer references the deleted id.
@@ -12,9 +12,9 @@
  * reference cleanup, which is what issue #12776 is about.
  */
 
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const { agentSchema, fileSchema, createMethods } = require('@librechat/data-schemas');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 const { FileSources } = require('librechat-data-provider');
 
 jest.mock('@librechat/data-schemas', () => {
@@ -34,6 +34,12 @@ jest.mock('@librechat/api', () => ({
   parseText: jest.fn().mockResolvedValue({ text: '', bytes: 0 }),
   processAudioFile: jest.fn(),
 }));
+
+// `~/models` pulls in `~/cache/getLogStores`, which imports `violationCache` from the (mocked)
+// `@librechat/api`. Stub the cache factory so the real store graph never loads.
+jest.mock('~/cache/getLogStores', () =>
+  jest.fn(() => ({ get: jest.fn(), set: jest.fn(), delete: jest.fn() })),
+);
 
 jest.mock('~/server/controllers/assistants/v2', () => ({
   addResourceFileId: jest.fn(),
@@ -60,52 +66,30 @@ jest.mock('~/server/services/Config', () => ({
   checkCapability: jest.fn().mockResolvedValue(true),
 }));
 
-jest.mock('~/cache', () => ({
-  getLogStores: jest.fn(() => ({ get: jest.fn(), set: jest.fn(), delete: jest.fn() })),
-}));
-
-// Replace the mocked `~/models` from the sibling process.spec.js with real,
-// mongoose-backed methods. All our in-memory models share this module.
-jest.mock('~/models', () => {
-  const mongoose = require('mongoose');
-  const { createMethods } = require('@librechat/data-schemas');
-  return createMethods(mongoose, {
-    removeAllPermissions: jest.fn().mockResolvedValue(undefined),
-  });
-});
-
 require('module-alias/register');
 const { processDeleteRequest } = require('./process');
+const db = require('~/models');
+const { createFile, findFileById, createAgent, getAgent } = db;
 
 describe('processDeleteRequest — agent reference cleanup (issue #12776)', () => {
-  let mongoServer;
-  let Agent;
-  let File;
+  let t;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    await mongoose.connect(mongoServer.getUri());
-
-    // createMethods (via ~/models) registers the File model as a side-effect,
-    // but we also need the Agent model registered before any queries run.
-    Agent = mongoose.models.Agent || mongoose.model('Agent', agentSchema);
-    File = mongoose.models.File || mongoose.model('File', fileSchema);
-    // Touch createMethods once so the migration/setup side-effects run.
-    createMethods(mongoose, { removeAllPermissions: jest.fn() });
+    t = await createTestDb();
+    setDbForTests(t.app);
   }, 30000);
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await Agent.deleteMany({});
-    await File.deleteMany({});
+    await truncateAllTables(t);
   });
 
   const seedFile = async (file_id, userId) =>
-    File.create({
+    createFile({
       file_id,
       user: userId,
       filename: `${file_id}.txt`,
@@ -117,7 +101,7 @@ describe('processDeleteRequest — agent reference cleanup (issue #12776)', () =
     });
 
   const seedAgent = async (authorId, tool_resources) =>
-    Agent.create({
+    createAgent({
       id: `agent_${Math.random().toString(36).slice(2, 10)}`,
       name: 'Integration Test Agent',
       provider: 'test',
@@ -133,9 +117,9 @@ describe('processDeleteRequest — agent reference cleanup (issue #12776)', () =
   });
 
   test('strips deleted file_ids from every agent that referenced them', async () => {
-    const userId = new mongoose.Types.ObjectId();
-    const keeperId = `file_keeper_${Math.random().toString(36).slice(2, 10)}`;
-    const deletedId = `file_deleted_${Math.random().toString(36).slice(2, 10)}`;
+    const userId = await seedUser(t.db);
+    const keeperId = uuidv7();
+    const deletedId = uuidv7();
 
     const deletedFile = await seedFile(deletedId, userId);
     await seedFile(keeperId, userId);
@@ -153,14 +137,14 @@ describe('processDeleteRequest — agent reference cleanup (issue #12776)', () =
       context: { file_ids: [keeperId] },
     });
 
-    await processDeleteRequest({ req: buildReq([deletedFile.toObject()]), files: [deletedFile] });
+    await processDeleteRequest({ req: buildReq([deletedFile]), files: [deletedFile] });
 
-    expect(await File.findOne({ file_id: deletedId })).toBeNull();
-    expect(await File.findOne({ file_id: keeperId })).not.toBeNull();
+    expect(await findFileById(deletedId)).toBeNull();
+    expect(await findFileById(keeperId)).not.toBeNull();
 
-    const updatedA = await Agent.findOne({ id: agentA.id }).lean();
-    const updatedB = await Agent.findOne({ id: agentB.id }).lean();
-    const updatedUntouched = await Agent.findOne({ id: untouchedAgent.id }).lean();
+    const updatedA = await getAgent({ id: agentA.id });
+    const updatedB = await getAgent({ id: agentB.id });
+    const updatedUntouched = await getAgent({ id: untouchedAgent.id });
 
     expect(updatedA.tool_resources.file_search.file_ids).toEqual([keeperId]);
     expect(updatedB.tool_resources.execute_code.file_ids).toEqual([]);
@@ -168,34 +152,33 @@ describe('processDeleteRequest — agent reference cleanup (issue #12776)', () =
   });
 
   test('is a no-op when no agent references the deleted file', async () => {
-    const userId = new mongoose.Types.ObjectId();
-    const loneId = `file_lone_${Math.random().toString(36).slice(2, 10)}`;
+    const userId = await seedUser(t.db);
+    const loneId = uuidv7();
     const loneFile = await seedFile(loneId, userId);
     const unrelatedAgent = await seedAgent(userId, {
       file_search: { file_ids: ['other_id'] },
     });
 
-    await processDeleteRequest({ req: buildReq([loneFile.toObject()]), files: [loneFile] });
+    await processDeleteRequest({ req: buildReq([loneFile]), files: [loneFile] });
 
-    expect(await File.findOne({ file_id: loneId })).toBeNull();
-    const after = await Agent.findOne({ id: unrelatedAgent.id }).lean();
+    expect(await findFileById(loneId)).toBeNull();
+    const after = await getAgent({ id: unrelatedAgent.id });
     expect(after.tool_resources.file_search.file_ids).toEqual(['other_id']);
   });
 
   test('still deletes the file when the agent cleanup step throws', async () => {
-    const userId = new mongoose.Types.ObjectId();
-    const targetId = `file_target_${Math.random().toString(36).slice(2, 10)}`;
+    const userId = await seedUser(t.db);
+    const targetId = uuidv7();
     const targetFile = await seedFile(targetId, userId);
 
-    const db = require('~/models');
     const original = db.removeAgentResourceFilesFromAllAgents;
     db.removeAgentResourceFilesFromAllAgents = jest
       .fn()
       .mockRejectedValue(new Error('simulated cleanup failure'));
 
     try {
-      await processDeleteRequest({ req: buildReq([targetFile.toObject()]), files: [targetFile] });
-      expect(await File.findOne({ file_id: targetId })).toBeNull();
+      await processDeleteRequest({ req: buildReq([targetFile]), files: [targetFile] });
+      expect(await findFileById(targetId)).toBeNull();
     } finally {
       db.removeAgentResourceFilesFromAllAgents = original;
     }

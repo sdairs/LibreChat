@@ -13,11 +13,11 @@ jest.mock('./run', () => ({
 }));
 
 import { Readable } from 'stream';
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import { primeInvokedSkills, primeSkillFiles } from './skillFiles';
 import type { PrimeInvokedSkillsDeps, PrimeSkillFilesParams } from './skillFiles';
 
-const SKILL_ID = new Types.ObjectId();
+const SKILL_ID = uuidv7();
 const SKILL_VERSION = 7;
 
 function makeDeps(overrides: Partial<PrimeInvokedSkillsDeps> = {}): PrimeInvokedSkillsDeps {

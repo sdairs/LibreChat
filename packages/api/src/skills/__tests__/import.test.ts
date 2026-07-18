@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 
 import type { ISkill, ISkillFile, CreateSkillResult } from '@librechat/data-schemas';
 import type { Response } from 'express';
@@ -34,13 +34,13 @@ function mockResponse(): MockResponse {
 }
 
 function mockImportDeps(limits?: ImportSkillDeps['limits']): ImportSkillDeps {
-  const skillId = new Types.ObjectId();
+  const skillId = uuidv7();
   const skill = {
     _id: skillId,
     name: 'tiny-limit-skill',
     description: 'A skill used by import handler tests.',
-  } as ISkill & { _id: Types.ObjectId };
-  const skillFile = { _id: new Types.ObjectId() } as ISkillFile & { _id: Types.ObjectId };
+  } as ISkill & { _id: string };
+  const skillFile = { _id: uuidv7() } as ISkillFile & { _id: string };
 
   return {
     limits,
@@ -57,7 +57,7 @@ function mockZipRequest(buffer: Buffer): ImportRequest {
   return {
     user: {
       id: 'user-1',
-      _id: new Types.ObjectId(),
+      _id: uuidv7(),
       username: 'tester',
     },
     file: {
@@ -71,7 +71,7 @@ function mockMarkdownRequest(content: string, originalname = 'bad-frontmatter.md
   return {
     user: {
       id: 'user-1',
-      _id: new Types.ObjectId(),
+      _id: uuidv7(),
       username: 'tester',
     },
     file: {

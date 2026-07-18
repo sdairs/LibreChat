@@ -1,13 +1,12 @@
 import { createHash } from 'crypto';
-import type { Model, Types } from 'mongoose';
-import type {
-  ISkillSyncStatus,
-  SkillSyncProvider,
-  SkillSyncRunStatus,
-  ISkillSyncStatusDocument,
-  ISkillSyncCredential,
-  ISkillSyncCredentialDocument,
-} from '~/types/skillSync';
+import { and, asc, eq, gt, ne, or, sql } from 'drizzle-orm';
+
+import type { SQL } from 'drizzle-orm';
+import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
+import type { ISkillSyncStatus, SkillSyncProvider, SkillSyncRunStatus } from '~/types/skillSync';
+
+import { skillSyncCredentials, skillSyncStatuses } from '~/db/schema';
+import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
 import { encryptV2, decryptV2 } from '~/crypto';
 
 const LOCK_SOURCE_ID = '__global_lock__';
@@ -25,7 +24,7 @@ export type UpsertSkillSyncCredentialInput = {
   provider: SkillSyncProvider;
   credentialKey: string;
   token: string;
-  userId?: Types.ObjectId;
+  userId?: string;
 };
 
 export type SkillSyncStatusInput = {
@@ -90,22 +89,61 @@ export type SkillSyncMethods = {
   releaseSkillSyncLock: (params: SkillSyncReleaseLockInput) => Promise<void>;
 };
 
+type CredentialRow = typeof skillSyncCredentials.$inferSelect;
+type StatusRow = typeof skillSyncStatuses.$inferSelect;
+
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
-function tenantStatusCondition(tenantId?: string) {
-  return tenantId ? { tenantId } : { tenantId: { $exists: false } };
+/**
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
+ * presented as the P0 client-contract type (a plain object with string ids at runtime).
+ */
+function toLean<T>(value: object): T {
+  return value as T;
+}
+
+/** Maps a `skill_sync_statuses` row to the lean {@link ISkillSyncStatus} read contract. */
+function toStatusDoc(row: StatusRow): ISkillSyncStatus {
+  return toLean<ISkillSyncStatus>(
+    stripNulls({
+      _id: row.id,
+      provider: row.provider,
+      sourceId: row.sourceId,
+      tenantId: row.tenantId,
+      status: row.status,
+      credentialKey: row.credentialKey,
+      owner: row.owner,
+      repo: row.repo,
+      ref: row.ref,
+      paths: row.paths,
+      startedAt: row.startedAt,
+      finishedAt: row.finishedAt,
+      lastSuccessAt: row.lastSuccessAt,
+      lastFailureAt: row.lastFailureAt,
+      errorCode: row.errorCode,
+      errorMessage: row.errorMessage,
+      syncedSkillCount: row.syncedSkillCount,
+      syncedFileCount: row.syncedFileCount,
+      deletedSkillCount: row.deletedSkillCount,
+      deletedFileCount: row.deletedFileCount,
+      lockOwner: row.lockOwner,
+      lockExpiresAt: row.lockExpiresAt,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
 }
 
 function summarizeCredential(
   credential: Pick<
-    ISkillSyncCredential,
+    CredentialRow,
     'provider' | 'credentialKey' | 'tokenHash' | 'createdAt' | 'updatedAt'
   >,
 ): SkillSyncCredentialSummary {
   return {
-    provider: credential.provider,
+    provider: credential.provider as SkillSyncProvider,
     credentialKey: credential.credentialKey,
     credentialPresent: true,
     tokenFingerprint: credential.tokenHash.slice(0, 12),
@@ -114,89 +152,137 @@ function summarizeCredential(
   };
 }
 
-export function createSkillSyncMethods(mongoose: typeof import('mongoose')): SkillSyncMethods {
+export function createSkillSyncMethods(): SkillSyncMethods {
+  /** Read-scope predicate: an explicit tenant matches its own rows; absent tenant matches `''`. */
+  function statusTenant(tenantId?: string): SQL {
+    return eq(skillSyncStatuses.tenantId, tenantId ?? '');
+  }
+
   async function upsertSkillSyncCredential(
     input: UpsertSkillSyncCredentialInput,
   ): Promise<SkillSyncCredentialSummary> {
-    const Credential = mongoose.models.SkillSyncCredential as Model<ISkillSyncCredentialDocument>;
     const encryptedToken = await encryptV2(input.token);
     const tokenHash = hashToken(input.token);
-    const update = {
-      $set: {
-        encryptedToken,
-        tokenHash,
-        updatedBy: input.userId,
-      },
-      $setOnInsert: {
+    const [row] = await getDb()
+      .insert(skillSyncCredentials)
+      .values({
+        id: newId(),
         provider: input.provider,
         credentialKey: input.credentialKey,
-        createdBy: input.userId,
-      },
-    };
-    const credential = await Credential.findOneAndUpdate(
-      { provider: input.provider, credentialKey: input.credentialKey },
-      update,
-      { upsert: true, new: true, setDefaultsOnInsert: true },
-    )
-      .select('+tokenHash')
-      .lean();
-    return summarizeCredential(credential as ISkillSyncCredential);
+        encryptedToken,
+        tokenHash,
+        createdBy: input.userId ? String(input.userId) : null,
+        updatedBy: input.userId ? String(input.userId) : null,
+        tenantId: getInsertTenantId(),
+      })
+      .onConflictDoUpdate({
+        target: [skillSyncCredentials.provider, skillSyncCredentials.credentialKey],
+        set: {
+          encryptedToken,
+          tokenHash,
+          updatedBy: input.userId ? String(input.userId) : null,
+        },
+      })
+      .returning({
+        provider: skillSyncCredentials.provider,
+        credentialKey: skillSyncCredentials.credentialKey,
+        tokenHash: skillSyncCredentials.tokenHash,
+        createdAt: skillSyncCredentials.createdAt,
+        updatedAt: skillSyncCredentials.updatedAt,
+      });
+    return summarizeCredential(row);
   }
 
   async function deleteSkillSyncCredential(
     provider: SkillSyncProvider,
     credentialKey: string,
   ): Promise<{ deleted: boolean }> {
-    const Credential = mongoose.models.SkillSyncCredential as Model<ISkillSyncCredentialDocument>;
-    const result = await Credential.deleteOne({ provider, credentialKey });
-    return { deleted: (result.deletedCount ?? 0) > 0 };
+    const result = await getDb()
+      .delete(skillSyncCredentials)
+      .where(
+        and(
+          eq(skillSyncCredentials.provider, provider),
+          eq(skillSyncCredentials.credentialKey, credentialKey),
+        ),
+      );
+    return { deleted: (result.rowCount ?? 0) > 0 };
   }
 
   async function listSkillSyncCredentials(
     provider: SkillSyncProvider,
   ): Promise<SkillSyncCredentialSummary[]> {
-    const Credential = mongoose.models.SkillSyncCredential as Model<ISkillSyncCredentialDocument>;
-    const rows = await Credential.find({ provider })
-      .select('+tokenHash')
-      .sort({ credentialKey: 1 })
-      .lean();
-    return rows.map((row) => summarizeCredential(row as ISkillSyncCredential));
+    const rows = await getDb()
+      .select({
+        provider: skillSyncCredentials.provider,
+        credentialKey: skillSyncCredentials.credentialKey,
+        tokenHash: skillSyncCredentials.tokenHash,
+        createdAt: skillSyncCredentials.createdAt,
+        updatedAt: skillSyncCredentials.updatedAt,
+      })
+      .from(skillSyncCredentials)
+      .where(eq(skillSyncCredentials.provider, provider))
+      .orderBy(asc(skillSyncCredentials.credentialKey));
+    return rows.map(summarizeCredential);
   }
 
   async function getSkillSyncCredentialToken(
     provider: SkillSyncProvider,
     credentialKey: string,
   ): Promise<string | null> {
-    const Credential = mongoose.models.SkillSyncCredential as Model<ISkillSyncCredentialDocument>;
-    const credential = await Credential.findOne({ provider, credentialKey })
-      .select('+encryptedToken')
-      .lean();
-    if (!credential) {
+    const [row] = await getDb()
+      .select({ encryptedToken: skillSyncCredentials.encryptedToken })
+      .from(skillSyncCredentials)
+      .where(
+        and(
+          eq(skillSyncCredentials.provider, provider),
+          eq(skillSyncCredentials.credentialKey, credentialKey),
+        ),
+      )
+      .limit(1);
+    if (!row) {
       return null;
     }
-    return decryptV2((credential as ISkillSyncCredential).encryptedToken);
+    return decryptV2(row.encryptedToken);
   }
 
   async function getSkillSyncCredentialSummary(
     provider: SkillSyncProvider,
     credentialKey: string,
   ): Promise<SkillSyncCredentialSummary | null> {
-    const Credential = mongoose.models.SkillSyncCredential as Model<ISkillSyncCredentialDocument>;
-    const credential = await Credential.findOne({ provider, credentialKey })
-      .select('+tokenHash')
-      .lean();
-    if (!credential) {
+    const [row] = await getDb()
+      .select({
+        provider: skillSyncCredentials.provider,
+        credentialKey: skillSyncCredentials.credentialKey,
+        tokenHash: skillSyncCredentials.tokenHash,
+        createdAt: skillSyncCredentials.createdAt,
+        updatedAt: skillSyncCredentials.updatedAt,
+      })
+      .from(skillSyncCredentials)
+      .where(
+        and(
+          eq(skillSyncCredentials.provider, provider),
+          eq(skillSyncCredentials.credentialKey, credentialKey),
+        ),
+      )
+      .limit(1);
+    if (!row) {
       return null;
     }
-    return summarizeCredential(credential as ISkillSyncCredential);
+    return summarizeCredential(row);
   }
 
   async function listSkillSyncStatuses(provider: SkillSyncProvider): Promise<ISkillSyncStatus[]> {
-    const Status = mongoose.models.SkillSyncStatus as Model<ISkillSyncStatusDocument>;
-    const rows = await Status.find({ provider, sourceId: { $ne: LOCK_SOURCE_ID } })
-      .sort({ sourceId: 1 })
-      .lean<ISkillSyncStatus[]>();
-    return rows;
+    const rows = await getDb()
+      .select()
+      .from(skillSyncStatuses)
+      .where(
+        and(
+          eq(skillSyncStatuses.provider, provider),
+          ne(skillSyncStatuses.sourceId, LOCK_SOURCE_ID),
+        ),
+      )
+      .orderBy(asc(skillSyncStatuses.sourceId));
+    return rows.map(toStatusDoc);
   }
 
   async function getSkillSyncStatus(
@@ -204,166 +290,168 @@ export function createSkillSyncMethods(mongoose: typeof import('mongoose')): Ski
     sourceId: string,
     tenantId?: string,
   ): Promise<ISkillSyncStatus | null> {
-    const Status = mongoose.models.SkillSyncStatus as Model<ISkillSyncStatusDocument>;
-    const row = await Status.findOne({
-      provider,
-      sourceId,
-      ...tenantStatusCondition(tenantId),
-    }).lean<ISkillSyncStatus | null>();
-    return row ?? null;
+    const [row] = await getDb()
+      .select()
+      .from(skillSyncStatuses)
+      .where(
+        and(
+          eq(skillSyncStatuses.provider, provider),
+          eq(skillSyncStatuses.sourceId, sourceId),
+          statusTenant(tenantId),
+        ),
+      )
+      .limit(1);
+    return row ? toStatusDoc(row) : null;
   }
 
   async function upsertSkillSyncStatus(input: SkillSyncStatusInput): Promise<ISkillSyncStatus> {
-    const Status = mongoose.models.SkillSyncStatus as Model<ISkillSyncStatusDocument>;
     const now = new Date();
     const success = input.status === 'succeeded';
     const failure = input.status === 'failed';
-    const setPayload: Partial<ISkillSyncStatus> = {
+    const tenantId = input.tenantId ?? getInsertTenantId();
+
+    const set: PgUpdateSetSource<typeof skillSyncStatuses> = {
       status: input.status,
-      credentialKey: input.credentialKey,
-      owner: input.owner,
-      repo: input.repo,
-      ref: input.ref,
-      paths: input.paths,
-      startedAt: input.startedAt,
-      finishedAt: input.finishedAt,
+      credentialKey: input.credentialKey ?? null,
+      owner: input.owner ?? null,
+      repo: input.repo ?? null,
+      ref: input.ref ?? null,
+      paths: input.paths ?? null,
+      startedAt: input.startedAt ?? null,
+      finishedAt: input.finishedAt ?? null,
       syncedSkillCount: input.syncedSkillCount ?? 0,
       syncedFileCount: input.syncedFileCount ?? 0,
       deletedSkillCount: input.deletedSkillCount ?? 0,
       deletedFileCount: input.deletedFileCount ?? 0,
-      ...(success ? { lastSuccessAt: input.finishedAt ?? now } : {}),
-      ...(failure ? { lastFailureAt: input.finishedAt ?? now } : {}),
+      /* Success/failure stamp their respective timestamps; a non-failure run clears stale errors. */
+      errorCode: failure ? (input.errorCode ?? null) : null,
+      errorMessage: failure ? (input.errorMessage ?? null) : null,
     };
-    if (failure) {
-      setPayload.errorCode = input.errorCode;
-      setPayload.errorMessage = input.errorMessage;
+    if (success) {
+      set.lastSuccessAt = input.finishedAt ?? now;
     }
-    const unsetPayload = failure ? {} : { errorCode: '', errorMessage: '' };
-    const row = await Status.findOneAndUpdate(
-      {
+    if (failure) {
+      set.lastFailureAt = input.finishedAt ?? now;
+    }
+
+    const [row] = await getDb()
+      .insert(skillSyncStatuses)
+      .values({
+        id: newId(),
         provider: input.provider,
         sourceId: input.sourceId,
-        ...tenantStatusCondition(input.tenantId),
-      },
-      {
-        $set: setPayload,
-        ...(failure ? {} : { $unset: unsetPayload }),
-        $setOnInsert: {
-          provider: input.provider,
-          sourceId: input.sourceId,
-          ...(input.tenantId ? { tenantId: input.tenantId } : {}),
-        },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true },
-    ).lean<ISkillSyncStatus>();
-    return row;
+        status: input.status,
+        credentialKey: input.credentialKey,
+        owner: input.owner,
+        repo: input.repo,
+        ref: input.ref,
+        paths: input.paths,
+        startedAt: input.startedAt,
+        finishedAt: input.finishedAt,
+        lastSuccessAt: success ? (input.finishedAt ?? now) : undefined,
+        lastFailureAt: failure ? (input.finishedAt ?? now) : undefined,
+        errorCode: failure ? input.errorCode : undefined,
+        errorMessage: failure ? input.errorMessage : undefined,
+        syncedSkillCount: input.syncedSkillCount ?? 0,
+        syncedFileCount: input.syncedFileCount ?? 0,
+        deletedSkillCount: input.deletedSkillCount ?? 0,
+        deletedFileCount: input.deletedFileCount ?? 0,
+        tenantId,
+      })
+      .onConflictDoUpdate({
+        target: [
+          skillSyncStatuses.provider,
+          skillSyncStatuses.sourceId,
+          skillSyncStatuses.tenantId,
+        ],
+        set,
+      })
+      .returning();
+    return toStatusDoc(row);
   }
 
   async function tryAcquireSkillSyncLock(params: SkillSyncLockInput): Promise<boolean> {
-    const Status = mongoose.models.SkillSyncStatus as Model<ISkillSyncStatusDocument>;
     const now = new Date();
     const lockExpiresAt = new Date(now.getTime() + params.leaseMs);
-    const existing = await Status.findOne({
-      provider: params.provider,
-      sourceId: LOCK_SOURCE_ID,
-      ...tenantStatusCondition(params.tenantId),
-    }).lean<ISkillSyncStatus | null>();
-    if (existing?.lockOwner && existing.lockExpiresAt && existing.lockExpiresAt > now) {
-      return false;
-    }
-    if (!existing) {
-      try {
-        await Status.create({
-          provider: params.provider,
-          sourceId: LOCK_SOURCE_ID,
-          ...(params.tenantId ? { tenantId: params.tenantId } : {}),
+    const tenantId = params.tenantId ?? getInsertTenantId();
+    /**
+     * Atomic acquire: insert the lock row if absent, or steal it on conflict only when the current
+     * lease is unheld/expired (`WHERE` guard on the DO UPDATE). `RETURNING lock_owner` reflects the
+     * post-write owner — a caller that lost the race gets a row unchanged by them, so the
+     * `lockOwner === params.lockOwner` check reports acquisition truthfully. Race-safe without a
+     * dup-key catch (single atomic statement).
+     */
+    const [row] = await getDb()
+      .insert(skillSyncStatuses)
+      .values({
+        id: newId(),
+        provider: params.provider,
+        sourceId: LOCK_SOURCE_ID,
+        status: 'running',
+        lockOwner: params.lockOwner,
+        lockExpiresAt,
+        startedAt: now,
+        tenantId,
+      })
+      .onConflictDoUpdate({
+        target: [
+          skillSyncStatuses.provider,
+          skillSyncStatuses.sourceId,
+          skillSyncStatuses.tenantId,
+        ],
+        set: {
           status: 'running',
           lockOwner: params.lockOwner,
           lockExpiresAt,
           startedAt: now,
-        });
-        return true;
-      } catch (error) {
-        if ((error as { code?: number }).code === 11000) {
-          return false;
-        }
-        throw error;
-      }
-    }
-    try {
-      const row = await Status.findOneAndUpdate(
-        {
-          provider: params.provider,
-          sourceId: LOCK_SOURCE_ID,
-          ...tenantStatusCondition(params.tenantId),
-          $or: [{ lockExpiresAt: { $exists: false } }, { lockExpiresAt: { $lte: now } }],
         },
-        {
-          $set: {
-            status: 'running',
-            lockOwner: params.lockOwner,
-            lockExpiresAt,
-            startedAt: now,
-          },
-          $setOnInsert: {
-            provider: params.provider,
-            sourceId: LOCK_SOURCE_ID,
-            ...(params.tenantId ? { tenantId: params.tenantId } : {}),
-          },
-        },
-        { upsert: true, new: true, setDefaultsOnInsert: true },
-      ).lean();
-      return (row as ISkillSyncStatus | null)?.lockOwner === params.lockOwner;
-    } catch (error) {
-      if ((error as { code?: number }).code === 11000) {
-        return false;
-      }
-      throw error;
-    }
+        setWhere: or(
+          sql`${skillSyncStatuses.lockExpiresAt} IS NULL`,
+          sql`${skillSyncStatuses.lockExpiresAt} <= ${now}`,
+        ),
+      })
+      .returning({ lockOwner: skillSyncStatuses.lockOwner });
+    return row?.lockOwner === params.lockOwner;
   }
 
   async function refreshSkillSyncLock(params: SkillSyncLockInput): Promise<boolean> {
-    const Status = mongoose.models.SkillSyncStatus as Model<ISkillSyncStatusDocument>;
     const now = new Date();
-    const row = await Status.findOneAndUpdate(
-      {
-        provider: params.provider,
-        sourceId: LOCK_SOURCE_ID,
-        ...tenantStatusCondition(params.tenantId),
-        lockOwner: params.lockOwner,
-        lockExpiresAt: { $gt: now },
-      },
-      {
-        $set: {
-          status: 'running',
-          lockExpiresAt: new Date(now.getTime() + params.leaseMs),
-        },
-      },
-      { new: true },
-    ).lean<ISkillSyncStatus | null>();
-    return Boolean(row);
+    const rows = await getDb()
+      .update(skillSyncStatuses)
+      .set({
+        status: 'running',
+        lockExpiresAt: new Date(now.getTime() + params.leaseMs),
+      })
+      .where(
+        and(
+          eq(skillSyncStatuses.provider, params.provider),
+          eq(skillSyncStatuses.sourceId, LOCK_SOURCE_ID),
+          statusTenant(params.tenantId),
+          eq(skillSyncStatuses.lockOwner, params.lockOwner),
+          gt(skillSyncStatuses.lockExpiresAt, now),
+        ),
+      )
+      .returning({ id: skillSyncStatuses.id });
+    return rows.length > 0;
   }
 
   async function releaseSkillSyncLock(params: SkillSyncReleaseLockInput): Promise<void> {
-    const Status = mongoose.models.SkillSyncStatus as Model<ISkillSyncStatusDocument>;
-    await Status.updateOne(
-      {
-        provider: params.provider,
-        sourceId: LOCK_SOURCE_ID,
-        ...tenantStatusCondition(params.tenantId),
-        lockOwner: params.lockOwner,
-      },
-      {
-        $set: {
-          status: 'idle',
-          finishedAt: new Date(),
-        },
-        $unset: {
-          lockOwner: '',
-          lockExpiresAt: '',
-        },
-      },
-    );
+    await getDb()
+      .update(skillSyncStatuses)
+      .set({
+        status: 'idle',
+        finishedAt: new Date(),
+        lockOwner: null,
+        lockExpiresAt: null,
+      })
+      .where(
+        and(
+          eq(skillSyncStatuses.provider, params.provider),
+          eq(skillSyncStatuses.sourceId, LOCK_SOURCE_ID),
+          statusTenant(params.tenantId),
+          eq(skillSyncStatuses.lockOwner, params.lockOwner),
+        ),
+      );
   }
 
   return {

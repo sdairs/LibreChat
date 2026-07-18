@@ -1,5 +1,4 @@
-import { Types } from 'mongoose';
-import { createMethods, logger } from '@librechat/data-schemas';
+import { createMethods, logger, isUuidString } from '@librechat/data-schemas';
 import {
   CacheKeys,
   AccessRoleIds,
@@ -7,8 +6,7 @@ import {
   PrincipalType,
   ResourceType,
 } from 'librechat-data-provider';
-import type { AllMethods, IAclEntry } from '@librechat/data-schemas';
-import type { ClientSession, DeleteResult } from 'mongoose';
+import type { AllMethods, IAclEntry, DeleteResultSummary } from '@librechat/data-schemas';
 
 import type { ResolvedPrincipal } from '~/types/principal';
 import { userPrincipalsCache } from '~/cache';
@@ -16,8 +14,8 @@ import { userPrincipalsCache } from '~/cache';
 export class AccessControlService {
   private _dbMethods: AllMethods;
 
-  constructor(mongoose: typeof import('mongoose')) {
-    this._dbMethods = createMethods(mongoose, {
+  constructor() {
+    this._dbMethods = createMethods({
       getCache: (key) => (key === CacheKeys.USER_PRINCIPALS ? userPrincipalsCache() : undefined),
     });
   }
@@ -26,25 +24,24 @@ export class AccessControlService {
    * Grant a permission to a principal for a resource using a role
    * @param {Object} params - Parameters for granting role-based permission
    * @param {string} params.principalType - PrincipalType.USER, PrincipalType.GROUP, or PrincipalType.PUBLIC
-   * @param {string|mongoose.Types.ObjectId|null} params.principalId - The ID of the principal (null for PrincipalType.PUBLIC)
+   * @param {string|null} params.principalId - The ID of the principal (null for PrincipalType.PUBLIC)
    * @param {string} params.resourceType - Type of resource (e.g., 'agent')
-   * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+   * @param {string} params.resourceId - The ID of the resource
    * @param {string} params.accessRoleId - The ID of the role (e.g., AccessRoleIds.AGENT_VIEWER, AccessRoleIds.AGENT_EDITOR)
-   * @param {Types.ObjectId} params.grantedBy - User ID granting the permission
-   * @param {ClientSession} [params.session] - Optional MongoDB session for transactions
+   * @param {string} params.grantedBy - User ID granting the permission
    * @param {Date} [params.expiredAt] - Optional expiration for resource-tied permissions
    * @returns {Promise<IAclEntry>} The created or updated ACL entry
    */
   public async grantPermission(args: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId | null;
+    principalId: string | null;
     resourceType: string;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
     accessRoleId: AccessRoleIds;
 
-    grantedBy?: string | Types.ObjectId;
-    session?: ClientSession;
-    roleId?: string | Types.ObjectId;
+    grantedBy?: string;
+    session?: unknown;
+    roleId?: string;
     expiredAt?: Date;
   }): Promise<IAclEntry | null> {
     const {
@@ -75,13 +72,13 @@ export class AccessControlService {
       } else if (
         principalType &&
         principalType !== PrincipalType.PUBLIC &&
-        (!principalId || !Types.ObjectId.isValid(principalId))
+        (!principalId || !isUuidString(String(principalId)))
       ) {
-        // User and Group IDs must be valid ObjectIds
+        // User and Group IDs must be valid UUIDs
         throw new Error(`Invalid principal ID: ${principalId}`);
       }
 
-      if (!resourceId || !Types.ObjectId.isValid(resourceId)) {
+      if (!resourceId || !isUuidString(String(resourceId))) {
         throw new Error(`Invalid resource ID: ${resourceId}`);
       }
 
@@ -122,7 +119,7 @@ export class AccessControlService {
   /**
    * Find all resources of a specific type that a user has access to with specific permission bits
    * @param {Object} params - Parameters for finding accessible resources
-   * @param {string | Types.ObjectId} params.userId - The ID of the user
+   * @param {string} params.userId - The ID of the user
    * @param {string} [params.role] - Optional user role (if not provided, will query from DB)
    * @param {string} params.resourceType - Type of resource (e.g., 'agent')
    * @param {number} params.requiredPermissions - The minimum permission bits required (e.g., 1 for VIEW, 3 for VIEW+EDIT)
@@ -134,11 +131,11 @@ export class AccessControlService {
     resourceType,
     requiredPermissions,
   }: {
-    userId: string | Types.ObjectId;
+    userId: string;
     role?: string;
     resourceType: string;
     requiredPermissions: number;
-  }): Promise<Types.ObjectId[]> {
+  }): Promise<string[]> {
     try {
       const principalsList = await this.getUserPrincipals({ userId, role });
       return await this.findAccessibleResourcesForPrincipals({
@@ -162,7 +159,7 @@ export class AccessControlService {
     userId,
     role,
   }: {
-    userId: string | Types.ObjectId;
+    userId: string;
     role?: string;
   }): Promise<ResolvedPrincipal[]> {
     return await this._dbMethods.getUserPrincipals({ userId, role });
@@ -176,7 +173,7 @@ export class AccessControlService {
     principalsList: ResolvedPrincipal[];
     resourceType: string;
     requiredPermissions: number;
-  }): Promise<Types.ObjectId[]> {
+  }): Promise<string[]> {
     try {
       if (typeof requiredPermissions !== 'number' || requiredPermissions < 1) {
         throw new Error('requiredPermissions must be a positive number');
@@ -211,7 +208,7 @@ export class AccessControlService {
    * @param {Object} params - Parameters for finding publicly accessible resources
    * @param {ResourceType} params.resourceType - Type of resource (e.g., 'agent')
    * @param {number} params.requiredPermissions - The minimum permission bits required (e.g., 1 for VIEW, 3 for VIEW+EDIT)
-   * @returns {Promise<Types.ObjectId[]>} Array of resource IDs
+   * @returns {Promise<string[]>} Array of resource IDs
    */
   public async findPubliclyAccessibleResources({
     resourceType,
@@ -219,7 +216,7 @@ export class AccessControlService {
   }: {
     resourceType: ResourceType;
     requiredPermissions: number;
-  }): Promise<Types.ObjectId[]> {
+  }): Promise<string[]> {
     try {
       if (typeof requiredPermissions !== 'number' || requiredPermissions < 1) {
         throw new Error('requiredPermissions must be a positive number');
@@ -245,10 +242,10 @@ export class AccessControlService {
    * Returns map of resourceId → effectivePermissionBits
    *
    * @param {Object} params - Parameters
-   * @param {string|mongoose.Types.ObjectId} params.userId - User ID
+   * @param {string} params.userId - User ID
    * @param {string} [params.role] - User role (for group membership)
    * @param {string} params.resourceType - Resource type (must be valid ResourceType)
-   * @param {Array<mongoose.Types.ObjectId>} params.resourceIds - Array of resource IDs
+   * @param {Array<string>} params.resourceIds - Array of resource IDs
    * @returns {Promise<Map<string, number>>} Map of resourceId string → permission bits
    * @throws {Error} If resourceType is invalid
    */
@@ -258,10 +255,10 @@ export class AccessControlService {
     resourceType,
     resourceIds,
   }: {
-    userId: string | Types.ObjectId;
+    userId: string;
     role: string;
     resourceType: ResourceType;
-    resourceIds: (string | Types.ObjectId)[];
+    resourceIds: string[];
   }): Promise<Map<string, number>> {
     // Validate resource type - throw on invalid type
     this.validateResourceType(resourceType);
@@ -302,20 +299,20 @@ export class AccessControlService {
    * Remove all permissions for a resource (cleanup when resource is deleted)
    * @param {Object} params - Parameters for removing all permissions
    * @param {string} params.resourceType - Type of resource (e.g., 'agent', 'prompt')
-   * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
-   * @returns {Promise<DeleteResult>} Result of the deletion operation
+   * @param {string} params.resourceId - The ID of the resource
+   * @returns {Promise<DeleteResultSummary>} Result of the deletion operation
    */
   public async removeAllPermissions({
     resourceType,
     resourceId,
   }: {
     resourceType: ResourceType;
-    resourceId: string | Types.ObjectId;
-  }): Promise<DeleteResult> {
+    resourceId: string;
+  }): Promise<DeleteResultSummary> {
     try {
       this.validateResourceType(resourceType);
 
-      if (!resourceId || !Types.ObjectId.isValid(resourceId)) {
+      if (!resourceId || !isUuidString(String(resourceId))) {
         throw new Error(`Invalid resource ID: ${resourceId}`);
       }
 
@@ -336,10 +333,10 @@ export class AccessControlService {
   /**
    * Check if a user has specific permission bits on a resource
    * @param {Object} params - Parameters for checking permissions
-   * @param {string|mongoose.Types.ObjectId} params.userId - The ID of the user
+   * @param {string} params.userId - The ID of the user
    * @param {string} [params.role] - Optional user role (if not provided, will query from DB)
    * @param {string} params.resourceType - Type of resource (e.g., 'agent')
-   * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+   * @param {string} params.resourceId - The ID of the resource
    * @param {number} params.requiredPermissions - The permission bits required (e.g., 1 for VIEW, 3 for VIEW+EDIT)
    * @returns {Promise<boolean>} Whether the user has the required permission bits
    */
@@ -353,7 +350,7 @@ export class AccessControlService {
     userId: string;
     role?: string | null;
     resourceType: ResourceType;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
     requiredPermission: number;
   }): Promise<boolean> {
     try {
@@ -397,7 +394,7 @@ export class AccessControlService {
     resourceId,
   }: {
     resourceType: ResourceType;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
   }): Promise<boolean> {
     try {
       this.validateResourceType(resourceType);

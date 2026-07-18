@@ -3,7 +3,7 @@
  *
  * Each test uses the actual getMultiplier/getCacheMultiplier pricing functions
  * (the same ones the legacy createTransaction path uses) and runs the bulk path
- * against a real MongoMemoryServer instance.
+ * against a real Postgres instance (per-file isolated DB, p2-conventions §7).
  *
  * The assertion pattern: compute the expected tokenValue/rate/rawAmount from the
  * pricing functions directly, then verify the DB state matches exactly. Since both
@@ -11,16 +11,16 @@
  * call the same pricing functions with the same inputs, their outputs must be
  * numerically identical.
  */
-import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { v7 as uuidv7 } from 'uuid';
 import {
   tokenValues,
   CANCEL_RATE,
   createMethods,
-  balanceSchema,
-  transactionSchema,
+  setDbForTests,
   premiumTokenValues,
 } from '@librechat/data-schemas';
+import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
+import type { IBalance, ITransaction } from '@librechat/data-schemas';
 import type { PricingFns, TxMetadata } from './transactions';
 import {
   prepareStructuredTokenSpend,
@@ -56,32 +56,35 @@ jest.mock('@librechat/data-schemas', () => {
   };
 });
 
-let mongoServer: MongoMemoryServer;
-let Transaction: mongoose.Model<unknown>;
-let Balance: mongoose.Model<unknown>;
+// The published `./testing` subpath ships no `.d.ts`, so `createTestDb`'s handle loses the opaque
+// brand that `setDbForTests` expects. Bridge the two views with one widening assertion.
+const injectTestDb = setDbForTests as (handle: unknown) => void;
+
+let t: Awaited<ReturnType<typeof createTestDb>>;
 let dbMethods: ReturnType<typeof createMethods>;
 let pricing: PricingFns;
 let getMultiplier: ReturnType<typeof createMethods>['getMultiplier'];
 let getCacheMultiplier: ReturnType<typeof createMethods>['getCacheMultiplier'];
 
+/** `conversation_id` is a `uuid` column now — fixtures must be valid uuids. */
+const testConversationId = uuidv7();
+
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  Transaction = mongoose.models.Transaction || mongoose.model('Transaction', transactionSchema);
-  Balance = mongoose.models.Balance || mongoose.model('Balance', balanceSchema);
-  dbMethods = createMethods(mongoose, { matchModelName, findMatchingPattern });
+  t = await createTestDb();
+  injectTestDb(t.app);
+  dbMethods = createMethods({ matchModelName, findMatchingPattern });
   getMultiplier = dbMethods.getMultiplier;
   getCacheMultiplier = dbMethods.getCacheMultiplier;
   pricing = { getMultiplier, getCacheMultiplier };
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  injectTestDb(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(t);
 });
 
 const dbOps = () => ({
@@ -89,10 +92,21 @@ const dbOps = () => ({
   updateBalance: dbMethods.updateBalance,
 });
 
+/** `Balance.create` parity: seed a user's balance row via the DAL upsert. */
+const createBalance = (user: string, tokenCredits: number): Promise<IBalance | null> =>
+  dbMethods.upsertBalanceFields(user, { tokenCredits });
+
+/** `Balance.findOne({ user }).lean()` parity. */
+const findBalance = (user: string): Promise<IBalance | null> => dbMethods.findBalanceByUser(user);
+
+/** `Transaction.find({ user }).lean()` parity. */
+const findTransactions = (user: string): Promise<ITransaction[]> =>
+  dbMethods.getTransactions({ user });
+
 function txMeta(user: string, extra: Partial<TxMetadata> = {}): TxMetadata {
   return {
     user,
-    conversationId: 'test-convo',
+    conversationId: testConversationId,
     context: 'test',
     balance: { enabled: true },
     transactions: { enabled: true },
@@ -102,9 +116,9 @@ function txMeta(user: string, extra: Partial<TxMetadata> = {}): TxMetadata {
 
 describe('Standard token parity', () => {
   test('balance should decrease by promptCost + completionCost — identical to legacy path', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const promptTokens = 100;
@@ -130,10 +144,10 @@ describe('Standard token parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(balance.tokenCredits).toBeCloseTo(expectedBalance, 0);
 
-    const txns = (await Transaction.find({ user: userId }).lean()) as Record<string, unknown>[];
+    const txns = await findTransactions(userId);
     expect(txns).toHaveLength(2);
     const promptTx = txns.find((t) => t.tokenType === 'prompt');
     const completionTx = txns.find((t) => t.tokenType === 'completion');
@@ -146,9 +160,9 @@ describe('Standard token parity', () => {
   });
 
   test('balance unchanged when balance.enabled is false — identical to legacy path', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const entries = prepareTokenSpend(
       txMeta(userId, { model: 'gpt-3.5-turbo', balance: { enabled: false } }),
@@ -157,16 +171,16 @@ describe('Standard token parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(balance.tokenCredits).toBe(initialBalance);
-    const txns = await Transaction.find({ user: userId }).lean();
+    const txns = await findTransactions(userId);
     expect(txns).toHaveLength(2); // transactions still inserted
   });
 
   test('no docs when transactions.enabled is false — identical to legacy path', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const entries = prepareTokenSpend(
       txMeta(userId, { model: 'gpt-3.5-turbo', transactions: { enabled: false } }),
@@ -175,16 +189,16 @@ describe('Standard token parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const txns = await Transaction.find({ user: userId }).lean();
+    const txns = await findTransactions(userId);
     expect(txns).toHaveLength(0);
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(balance.tokenCredits).toBe(initialBalance);
   });
 
   test('abort context — transactions inserted, no balance update when balance not passed', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gpt-3.5-turbo';
     const entries = prepareTokenSpend(
@@ -194,16 +208,16 @@ describe('Standard token parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const txns = await Transaction.find({ user: userId }).lean();
+    const txns = await findTransactions(userId);
     expect(txns).toHaveLength(2);
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(balance.tokenCredits).toBe(initialBalance);
   });
 
   test('NaN promptTokens — only completion doc inserted, identical to legacy', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const entries = prepareTokenSpend(
       txMeta(userId, { model: 'gpt-3.5-turbo' }),
@@ -212,14 +226,14 @@ describe('Standard token parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const txns = (await Transaction.find({ user: userId }).lean()) as Record<string, unknown>[];
+    const txns = await findTransactions(userId);
     expect(txns).toHaveLength(1);
     expect(txns[0].tokenType).toBe('completion');
   });
 
   test('zero tokens produce docs with rawAmount=0, tokenValue=0', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
-    await Balance.create({ user: userId, tokenCredits: 10000 });
+    const userId = await seedUser(t.db);
+    await createBalance(userId, 10000);
 
     const entries = prepareTokenSpend(
       txMeta(userId, { model: 'gpt-3.5-turbo' }),
@@ -228,7 +242,7 @@ describe('Standard token parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const txns = (await Transaction.find({ user: userId }).lean()) as Record<string, unknown>[];
+    const txns = await findTransactions(userId);
     expect(txns).toHaveLength(2);
     expect(txns.every((t) => t.rawAmount === 0)).toBe(true);
     expect(txns.every((t) => t.tokenValue === 0)).toBe(true);
@@ -237,8 +251,8 @@ describe('Standard token parity', () => {
 
 describe('CANCEL_RATE parity (incomplete context)', () => {
   test('CANCEL_RATE applied to completion token — same tokenValue as legacy', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
-    await Balance.create({ user: userId, tokenCredits: 10000000 });
+    const userId = await seedUser(t.db);
+    await createBalance(userId, 10000000);
 
     const model = 'claude-3-5-sonnet';
     const completionTokens = 50;
@@ -260,15 +274,15 @@ describe('CANCEL_RATE parity (incomplete context)', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const txns = (await Transaction.find({ user: userId }).lean()) as Record<string, unknown>[];
+    const txns = await findTransactions(userId);
     const completionTx = txns.find((t) => t.tokenType === 'completion');
     expect(completionTx!.tokenValue).toBe(expectedCompletionTokenValue);
     expect(completionTx!.rate).toBeCloseTo(completionMultiplier * CANCEL_RATE, 5);
   });
 
   test('CANCEL_RATE NOT applied to prompt tokens in incomplete context', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
-    await Balance.create({ user: userId, tokenCredits: 10000000 });
+    const userId = await seedUser(t.db);
+    await createBalance(userId, 10000000);
 
     const model = 'claude-3-5-sonnet';
     const promptTokens = 100;
@@ -286,7 +300,7 @@ describe('CANCEL_RATE parity (incomplete context)', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const txns = (await Transaction.find({ user: userId }).lean()) as Record<string, unknown>[];
+    const txns = await findTransactions(userId);
     const promptTx = txns.find((t) => t.tokenType === 'prompt');
     expect(promptTx!.rate).toBe(promptMultiplier); // no CANCEL_RATE
   });
@@ -294,9 +308,9 @@ describe('CANCEL_RATE parity (incomplete context)', () => {
 
 describe('Structured token parity', () => {
   test('balance deduction identical to legacy spendStructuredTokens', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 17613154.55;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-3-5-sonnet';
     const tokenUsage = {
@@ -328,10 +342,10 @@ describe('Structured token parity', () => {
     const entries = prepareStructuredTokenSpend(txMeta(userId, { model }), tokenUsage, pricing);
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(Math.abs((balance.tokenCredits as number) - expectedBalance)).toBeLessThan(100);
 
-    const txns = (await Transaction.find({ user: userId }).lean()) as Record<string, unknown>[];
+    const txns = await findTransactions(userId);
     const promptTx = txns.find((t) => t.tokenType === 'prompt');
     expect(promptTx!.inputTokens).toBe(-11);
     expect(promptTx!.writeTokens).toBe(-140522);
@@ -339,9 +353,9 @@ describe('Structured token parity', () => {
   });
 
   test('structured tokens with both cache_creation and cache_read', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 10000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-3-5-sonnet';
     const tokenUsage = {
@@ -369,22 +383,22 @@ describe('Structured token parity', () => {
     const entries = prepareStructuredTokenSpend(txMeta(userId, { model }), tokenUsage, pricing);
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const txns = (await Transaction.find({ user: userId }).lean()) as Record<string, unknown>[];
+    const txns = await findTransactions(userId);
     expect(txns).toHaveLength(2);
     const promptTx = txns.find((t) => t.tokenType === 'prompt');
     expect(promptTx!.inputTokens).toBe(-100);
     expect(promptTx!.writeTokens).toBe(-50);
     expect(promptTx!.readTokens).toBe(-30);
 
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(
       Math.abs((balance.tokenCredits as number) - (initialBalance - expectedCost)),
     ).toBeLessThan(1);
   });
 
   test('CANCEL_RATE applied to completion in structured incomplete context', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
-    await Balance.create({ user: userId, tokenCredits: 17613154.55 });
+    const userId = await seedUser(t.db);
+    await createBalance(userId, 17613154.55);
 
     const model = 'claude-3-5-sonnet';
     const tokenUsage = {
@@ -406,7 +420,7 @@ describe('Structured token parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const txns = (await Transaction.find({ user: userId }).lean()) as Record<string, unknown>[];
+    const txns = await findTransactions(userId);
     const completionTx = txns.find((t) => t.tokenType === 'completion');
     expect(completionTx!.tokenValue).toBeCloseTo(expectedCompletionTokenValue, 0);
   });
@@ -414,9 +428,9 @@ describe('Structured token parity', () => {
 
 describe('Premium pricing parity', () => {
   test('standard pricing below threshold — identical to legacy', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1';
     const promptTokens = 100000;
@@ -436,14 +450,14 @@ describe('Premium pricing parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(balance.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('premium pricing above threshold — identical to legacy', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1';
     const promptTokens = 250000;
@@ -464,14 +478,14 @@ describe('Premium pricing parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(balance.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 
   test('standard pricing at exactly the threshold — identical to legacy', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1';
     const promptTokens = (premiumTokenValues as Record<string, Record<string, number>>)[model]
@@ -492,16 +506,16 @@ describe('Premium pricing parity', () => {
     );
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(balance.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
   });
 });
 
 describe('Multi-entry batch parity', () => {
   test('real-world sequential tool calls — total balance deduction identical to N individual legacy calls', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'claude-opus-4-5-20251101';
     const calls = [
@@ -528,17 +542,17 @@ describe('Multi-entry batch parity', () => {
 
     await bulkWriteTransactions({ user: userId, docs: allEntries }, dbOps());
 
-    const txns = await Transaction.find({ user: userId }).lean();
+    const txns = await findTransactions(userId);
     expect(txns).toHaveLength(10); // 5 calls × 2 docs
 
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(balance.tokenCredits).toBeCloseTo(initialBalance - expectedTotalCost, 0);
   });
 
   test('structured premium above threshold — batch vs individual produce same balance deduction', async () => {
-    const userId = new mongoose.Types.ObjectId().toString();
+    const userId = await seedUser(t.db);
     const initialBalance = 100000000;
-    await Balance.create({ user: userId, tokenCredits: initialBalance });
+    await createBalance(userId, initialBalance);
 
     const model = 'gemini-3.1';
     const tokenUsage = {
@@ -574,7 +588,7 @@ describe('Multi-entry batch parity', () => {
     const entries = prepareStructuredTokenSpend(txMeta(userId, { model }), tokenUsage, pricing);
     await bulkWriteTransactions({ user: userId, docs: entries }, dbOps());
 
-    const balance = (await Balance.findOne({ user: userId }).lean()) as Record<string, unknown>;
+    const balance = (await findBalance(userId))!;
     expect(balance.tokenCredits).toBeCloseTo(initialBalance - expectedTotalCost, 0);
   });
 });

@@ -849,15 +849,16 @@ export type TToolApprovalPolicy = z.infer<typeof toolApprovalPolicySchema>;
  * saver, not the SDK's process-local `MemorySaver` fallback.
  *
  * Defaults are zero-config: with `toolApproval.enabled` on and no `checkpointer`
- * block, LibreChat persists checkpoints to its primary MongoDB, so resume works
- * across replicas out of the box.
+ * block, LibreChat persists checkpoints to its primary Postgres database, so resume
+ * works across replicas out of the box.
  *
- * - `type: 'mongo'` (default) — persist to the app database; survives restarts and
- *   resolves on any replica. A TTL index reclaims runs that are never resolved.
+ * - `type: 'postgres'` (default) — persist to the app database; survives restarts and
+ *   resolves on any replica. The approval-window sweeper reclaims runs that are never
+ *   resolved.
  * - `type: 'memory'` — process-local only. Paused runs do NOT survive a restart and
  *   can only be resolved on the originating worker. Single-process / dev only.
  */
-export const checkpointerTypeSchema = z.enum(['mongo', 'memory']);
+export const checkpointerTypeSchema = z.enum(['postgres', 'memory']);
 export type TCheckpointerType = z.infer<typeof checkpointerTypeSchema>;
 
 export const checkpointerSchema = z
@@ -865,12 +866,15 @@ export const checkpointerSchema = z
     type: checkpointerTypeSchema.optional(),
     /**
      * Approval window, in seconds: how long a paused run waits for a decision
-     * before it is reclaimed. Drives both the Mongo TTL index on checkpoints and
-     * the pending-action expiry, keeping the two layers in lockstep. Defaults to
+     * before it is reclaimed. Drives both checkpoint reclamation and the
+     * pending-action expiry, keeping the two layers in lockstep. Defaults to
      * 86400 (24h). Raise it for longer review windows.
      */
     ttl: z.number().int().positive().optional(),
-    /** Advanced: override the Mongo collection names used for checkpoints. */
+    /**
+     * Deprecated no-ops retained for config compatibility: Postgres checkpoint
+     * tables are library-managed and these names are never read.
+     */
     checkpointCollectionName: z.string().optional(),
     checkpointWritesCollectionName: z.string().optional(),
   })
@@ -902,8 +906,8 @@ export const agentsEndpointSchema = baseEndpointSchema
       remoteApi: remoteApiSchema.optional(),
       /** Human-in-the-loop tool approval policy. Off by default. */
       toolApproval: toolApprovalPolicySchema,
-      /** Durable checkpointer backing HITL resume. Defaults to the app's MongoDB
-       *  when `toolApproval.enabled` is set; ignored otherwise. */
+      /** Durable checkpointer backing HITL resume. Defaults to the app's Postgres
+       *  database when `toolApproval.enabled` is set; ignored otherwise. */
       checkpointer: checkpointerSchema,
     }),
   )

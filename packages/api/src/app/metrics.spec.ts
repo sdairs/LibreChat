@@ -5,13 +5,11 @@ import { EventEmitter } from 'events';
 import type { Request, Response } from 'express';
 import {
   createMetrics,
-  instrumentMongooseQueryMetrics,
   normalizePath,
   recordGenerationJob,
   recordGenerationStreamResumePendingEvents,
   recordGenerationStreamSubscription,
   recordOpenIDUserLookup,
-  recordRedisOperation,
   recordRumProxyRequest,
   setGenerationJobsInFlight,
 } from './metrics';
@@ -273,31 +271,6 @@ describe('createMetrics', () => {
     expect(response.text).toMatch(/openid_user_lookup_duration_seconds_sum\{result="found"\} 0.2/);
   });
 
-  it('tracks Redis operation outcomes and latency by use case', async () => {
-    const app = express();
-    process.env.METRICS_SECRET = 'test-secret';
-    const { metricsRouter } = createMetrics();
-    app.use('/metrics', metricsRouter);
-
-    recordRedisOperation('keyv', 'auth_user_doc', 'get', 'success', 0.02);
-    recordRedisOperation('ioredis', 'rate_limit', 'eval', 'error', 0.05);
-
-    const response = await request(app)
-      .get('/metrics')
-      .set('Authorization', 'Bearer test-secret')
-      .expect(200);
-
-    expect(response.text).toMatch(
-      /redis_operations_total\{client="keyv",use_case="auth_user_doc",operation="get",status="success"\} 1/,
-    );
-    expect(response.text).toMatch(
-      /redis_operation_duration_seconds_count\{client="ioredis",use_case="rate_limit",operation="eval",status="error"\} 1/,
-    );
-    expect(response.text).toMatch(
-      /redis_operation_duration_seconds_sum\{client="ioredis",use_case="rate_limit",operation="eval",status="error"\} 0.05/,
-    );
-  });
-
   it('tracks RUM proxy request outcomes', async () => {
     const app = express();
     process.env.METRICS_SECRET = 'test-secret';
@@ -325,85 +298,6 @@ describe('createMetrics', () => {
     );
     expect(response.text).toMatch(
       /rum_proxy_requests_total\{endpoint="logs",result="collector_5xx"\} 1/,
-    );
-  });
-
-  it('tracks mongoose query counts and latency by model and operation', async () => {
-    class FakeQuery {
-      model = { modelName: 'User' };
-      op = 'findOne';
-
-      exec() {
-        return Promise.resolve({ _id: 'user-1' });
-      }
-    }
-
-    const app = express();
-    process.env.METRICS_SECRET = 'test-secret';
-    const { metricsRouter } = createMetrics();
-    app.use('/metrics', metricsRouter);
-
-    instrumentMongooseQueryMetrics({ Query: FakeQuery } as never);
-    await new FakeQuery().exec();
-
-    const response = await request(app)
-      .get('/metrics')
-      .set('Authorization', 'Bearer test-secret')
-      .expect(200);
-
-    expect(response.text).toMatch(
-      /mongoose_queries_total\{model="User",operation="findOne",status="success"\} 1/,
-    );
-    expect(response.text).toMatch(
-      /mongoose_query_duration_seconds_count\{model="User",operation="findOne",status="success"\} 1/,
-    );
-  });
-
-  it('does not instrument mongoose queries when metrics are not configured', async () => {
-    class FakeQuery {
-      model = { modelName: 'User' };
-      op = 'findOne';
-
-      exec() {
-        return Promise.resolve({ _id: 'user-1' });
-      }
-    }
-
-    const originalExec = FakeQuery.prototype.exec;
-
-    instrumentMongooseQueryMetrics({ Query: FakeQuery } as never);
-
-    expect(FakeQuery.prototype.exec).toBe(originalExec);
-  });
-
-  it('tracks mongoose query errors thrown before a promise is returned', async () => {
-    class ThrowingQuery {
-      model = { modelName: 'User' };
-      op = 'findOne';
-
-      exec() {
-        throw new Error('sync database error');
-      }
-    }
-
-    const app = express();
-    process.env.METRICS_SECRET = 'test-secret';
-    const { metricsRouter } = createMetrics();
-    app.use('/metrics', metricsRouter);
-
-    instrumentMongooseQueryMetrics({ Query: ThrowingQuery } as never);
-    expect(() => new ThrowingQuery().exec()).toThrow('sync database error');
-
-    const response = await request(app)
-      .get('/metrics')
-      .set('Authorization', 'Bearer test-secret')
-      .expect(200);
-
-    expect(response.text).toMatch(
-      /mongoose_queries_total\{model="User",operation="findOne",status="error"\} 1/,
-    );
-    expect(response.text).toMatch(
-      /mongoose_query_duration_seconds_count\{model="User",operation="findOne",status="error"\} 1/,
     );
   });
 

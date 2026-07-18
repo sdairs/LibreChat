@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { createUserMethods } from './user';
 import { signPayload } from '~/crypto';
 import type { IUser } from '~/types';
@@ -13,12 +12,12 @@ describe('User Methods', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    userMethods = createUserMethods(mongoose);
+    userMethods = createUserMethods();
   });
 
   describe('generateToken', () => {
     const mockUser = {
-      _id: new mongoose.Types.ObjectId('aaaaaaaaaaaaaaaaaaaaaaaa'),
+      _id: '00000000-0000-0000-0000-0000000000aa',
       username: 'testuser',
       provider: 'local',
       email: 'test@example.com',

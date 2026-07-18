@@ -1,14 +1,46 @@
-import type { DeleteResult, Model } from 'mongoose';
+import { and, eq, inArray } from 'drizzle-orm';
+
 import type {
-  FindPluginAuthsByKeysParams,
+  IPluginAuth,
+  DeleteResultSummary,
+  FindPluginAuthParams,
   UpdatePluginAuthParams,
   DeletePluginAuthParams,
-  FindPluginAuthParams,
-  IPluginAuth,
+  FindPluginAuthsByKeysParams,
 } from '~/types';
 
-// Factory function that takes mongoose instance and returns the methods
-export function createPluginAuthMethods(mongoose: typeof import('mongoose')): {
+import { getDb, getInsertTenantId, inTransaction, stripNulls } from '../db';
+import { pluginAuths } from '../db/schema';
+
+type PluginAuthRow = typeof pluginAuths.$inferSelect;
+
+/**
+ * Boundary cast: a PG row mapped to the lean-doc shape is presented
+ * as the frozen `IPluginAuth` contract(a plain
+ * object with a string `_id` at runtime, which is exactly what the frozen surface consumers read).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/** Maps a `plugin_auths` row to the lean `IPluginAuth` contract (`id` → `_id`, nulls dropped). */
+function toPluginAuthDoc(row: PluginAuthRow): IPluginAuth {
+  return toLean<IPluginAuth>(
+    stripNulls({
+      _id: row.id,
+      authField: row.authField,
+      value: row.value,
+      userId: row.userId,
+      pluginKey: row.pluginKey,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
+}
+
+// Factory function that returns the Postgres-backed plugin auth methods
+export function createPluginAuthMethods(): {
   findOnePluginAuth: ({
     userId,
     authField,
@@ -29,8 +61,8 @@ export function createPluginAuthMethods(mongoose: typeof import('mongoose')): {
     authField,
     pluginKey,
     all,
-  }: DeletePluginAuthParams) => Promise<DeleteResult>;
-  deleteAllUserPluginAuths: (userId: string) => Promise<DeleteResult>;
+  }: DeletePluginAuthParams) => Promise<DeleteResultSummary>;
+  deleteAllUserPluginAuths: (userId: string) => Promise<DeleteResultSummary>;
 } {
   /**
    * Finds a single plugin auth entry by userId and authField (and optionally pluginKey)
@@ -41,12 +73,18 @@ export function createPluginAuthMethods(mongoose: typeof import('mongoose')): {
     pluginKey,
   }: FindPluginAuthParams): Promise<IPluginAuth | null> {
     try {
-      const PluginAuth: Model<IPluginAuth> = mongoose.models.PluginAuth;
-      return await PluginAuth.findOne({
-        userId,
-        authField,
-        ...(pluginKey && { pluginKey }),
-      }).lean<IPluginAuth>();
+      const conditions = [eq(pluginAuths.userId, userId), eq(pluginAuths.authField, authField)];
+      if (pluginKey) {
+        conditions.push(eq(pluginAuths.pluginKey, pluginKey));
+      }
+
+      const rows = await getDb()
+        .select()
+        .from(pluginAuths)
+        .where(and(...conditions))
+        .limit(1);
+
+      return rows[0] ? toPluginAuthDoc(rows[0]) : null;
     } catch (error) {
       throw new Error(
         `Failed to find plugin auth: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -66,11 +104,12 @@ export function createPluginAuthMethods(mongoose: typeof import('mongoose')): {
         return [];
       }
 
-      const PluginAuth: Model<IPluginAuth> = mongoose.models.PluginAuth;
-      return await PluginAuth.find({
-        userId,
-        pluginKey: { $in: pluginKeys },
-      }).lean<IPluginAuth[]>();
+      const rows = await getDb()
+        .select()
+        .from(pluginAuths)
+        .where(and(eq(pluginAuths.userId, userId), inArray(pluginAuths.pluginKey, pluginKeys)));
+
+      return rows.map(toPluginAuthDoc);
     } catch (error) {
       throw new Error(
         `Failed to find plugin auths: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -79,7 +118,13 @@ export function createPluginAuthMethods(mongoose: typeof import('mongoose')): {
   }
 
   /**
-   * Updates or creates a plugin auth entry
+   * Updates or creates a plugin auth entry.
+   *
+   * Ported as an atomic two-step upsert (UPDATE-else-INSERT) rather than `ON CONFLICT`: the
+   * `plugin_auths` table intentionally carries no unique constraint on `(user_id, plugin_key,
+   * auth_field)` (p2-schema §6 Q2), so there is no conflict target. This preserves the exact
+   * Mongo semantics — find-then-update keyed on `(userId, pluginKey, authField)`, insert when
+   * absent — while `inTransaction` gives the read/write pair a single consistent snapshot.
    */
   async function updatePluginAuth({
     userId,
@@ -88,29 +133,30 @@ export function createPluginAuthMethods(mongoose: typeof import('mongoose')): {
     value,
   }: UpdatePluginAuthParams): Promise<IPluginAuth> {
     try {
-      const PluginAuth: Model<IPluginAuth> = mongoose.models.PluginAuth;
-      const existingAuth = await PluginAuth.findOne({
-        userId,
-        pluginKey,
-        authField,
-      }).lean<IPluginAuth>();
+      return await inTransaction(getDb(), async (tx) => {
+        const updated = await tx
+          .update(pluginAuths)
+          .set({ value })
+          .where(
+            and(
+              eq(pluginAuths.userId, userId),
+              eq(pluginAuths.pluginKey, pluginKey),
+              eq(pluginAuths.authField, authField),
+            ),
+          )
+          .returning();
 
-      if (existingAuth) {
-        return await PluginAuth.findOneAndUpdate(
-          { userId, pluginKey, authField },
-          { $set: { value } },
-          { new: true, upsert: true },
-        ).lean<IPluginAuth>();
-      } else {
-        const newPluginAuth = await new PluginAuth({
-          userId,
-          authField,
-          value,
-          pluginKey,
-        });
-        await newPluginAuth.save();
-        return newPluginAuth.toObject();
-      }
+        if (updated.length > 0) {
+          return toPluginAuthDoc(updated[0]);
+        }
+
+        const inserted = await tx
+          .insert(pluginAuths)
+          .values({ userId, authField, value, pluginKey, tenantId: getInsertTenantId() })
+          .returning();
+
+        return toPluginAuthDoc(inserted[0]);
+      });
     } catch (error) {
       throw new Error(
         `Failed to update plugin auth: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -126,22 +172,35 @@ export function createPluginAuthMethods(mongoose: typeof import('mongoose')): {
     authField,
     pluginKey,
     all = false,
-  }: DeletePluginAuthParams): Promise<DeleteResult> {
+  }: DeletePluginAuthParams): Promise<DeleteResultSummary> {
     try {
-      const PluginAuth: Model<IPluginAuth> = mongoose.models.PluginAuth;
+      const db = getDb();
       if (all) {
-        const filter: DeletePluginAuthParams = { userId };
+        const conditions = [eq(pluginAuths.userId, userId)];
         if (pluginKey) {
-          filter.pluginKey = pluginKey;
+          conditions.push(eq(pluginAuths.pluginKey, pluginKey));
         }
-        return await PluginAuth.deleteMany(filter);
+        const deleted = await db
+          .delete(pluginAuths)
+          .where(and(...conditions))
+          .returning({ id: pluginAuths.id });
+        return { acknowledged: true, deletedCount: deleted.length };
       }
 
       if (!authField) {
         throw new Error('authField is required when all is false');
       }
 
-      return await PluginAuth.deleteOne({ userId, authField });
+      const target = db
+        .select({ id: pluginAuths.id })
+        .from(pluginAuths)
+        .where(and(eq(pluginAuths.userId, userId), eq(pluginAuths.authField, authField)))
+        .limit(1);
+      const deleted = await db
+        .delete(pluginAuths)
+        .where(inArray(pluginAuths.id, target))
+        .returning({ id: pluginAuths.id });
+      return { acknowledged: true, deletedCount: deleted.length };
     } catch (error) {
       throw new Error(
         `Failed to delete plugin auth: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -152,10 +211,13 @@ export function createPluginAuthMethods(mongoose: typeof import('mongoose')): {
   /**
    * Deletes all plugin auth entries for a user
    */
-  async function deleteAllUserPluginAuths(userId: string): Promise<DeleteResult> {
+  async function deleteAllUserPluginAuths(userId: string): Promise<DeleteResultSummary> {
     try {
-      const PluginAuth: Model<IPluginAuth> = mongoose.models.PluginAuth;
-      return await PluginAuth.deleteMany({ userId });
+      const deleted = await getDb()
+        .delete(pluginAuths)
+        .where(eq(pluginAuths.userId, userId))
+        .returning({ id: pluginAuths.id });
+      return { acknowledged: true, deletedCount: deleted.length };
     } catch (error) {
       throw new Error(
         `Failed to delete all user plugin auths: ${error instanceof Error ? error.message : 'Unknown error'}`,

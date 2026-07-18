@@ -1,8 +1,7 @@
 import { createHash } from 'crypto';
 import { logger } from '@librechat/data-schemas';
-import { AUTH_USER_DOC_BY_ID_PREFIX, CacheKeys } from 'librechat-data-provider';
+import { AUTH_USER_DOC_BY_ID_PREFIX } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
-import { cacheConfig } from '~/cache/cacheConfig';
 
 const AUTH_USER_DOC_CACHE_VERSION = 1;
 export const AUTH_USER_DOC_CACHE_TTL_MS = 5000;
@@ -38,33 +37,12 @@ type UserIdInput = {
   id?: string;
 };
 
-let warnedAuthUserDocCacheRequiresRedis = false;
-
 export function getAuthUserDocCacheTtlMs(): number {
   return AUTH_USER_DOC_CACHE_TTL_MS;
 }
 
-function isAuthUserDocCacheRedisBacked(): boolean {
-  return (
-    cacheConfig.USE_REDIS &&
-    !cacheConfig.FORCED_IN_MEMORY_CACHE_NAMESPACES?.includes(CacheKeys.AUTH_USER_DOC)
-  );
-}
-
 export function getAuthUserDocCacheMode(): AuthUserDocCacheMode {
-  if (process.env.AUTH_USER_CACHE_MODE !== 'on') {
-    return 'off';
-  }
-  if (!isAuthUserDocCacheRedisBacked()) {
-    if (!warnedAuthUserDocCacheRequiresRedis) {
-      warnedAuthUserDocCacheRequiresRedis = true;
-      logger.warn(
-        '[authUserDocCache] User request burst caching requires Redis; disabling auth user cache',
-      );
-    }
-    return 'off';
-  }
-  return 'on';
+  return process.env.AUTH_USER_CACHE_MODE === 'on' ? 'on' : 'off';
 }
 
 function normalizeKeyPart(value: string | undefined): string {

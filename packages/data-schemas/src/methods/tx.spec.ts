@@ -10,10 +10,10 @@ import {
 } from './tx';
 import { matchModelName, findMatchingPattern } from './test-helpers';
 
-const { getValueKey, getMultiplier, getPremiumRate, getCacheMultiplier } = createTxMethods(
-  {} as typeof import('mongoose'),
-  { matchModelName, findMatchingPattern },
-);
+const { getValueKey, getMultiplier, getPremiumRate, getCacheMultiplier } = createTxMethods({
+  matchModelName,
+  findMatchingPattern,
+});
 
 describe('getValueKey', () => {
   it('should return "16k" for model name containing "gpt-3.5-turbo-16k"', () => {

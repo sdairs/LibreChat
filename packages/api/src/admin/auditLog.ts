@@ -43,7 +43,9 @@ const VALID_ACTOR_TYPES = new Set<string>(AUDIT_ACTOR_TYPES);
  */
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2}))?$/;
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
-const OBJECT_ID_RE = /^[a-fA-F0-9]{24}$/;
+/** An audit entry id is its 1-based per-chain `seq` (the ClickHouse audit log has
+ * no ObjectId); the detail route addresses entries by that value. */
+const AUDIT_ID_RE = /^[1-9]\d*$/;
 
 export interface AdminAuditLogDeps {
   listAuditLogPage: (
@@ -314,7 +316,7 @@ export function createAdminAuditLogHandlers(deps: AdminAuditLogDeps): {
       if (!caller) return res.status(401).json({ error: 'Authentication required' });
 
       const { id } = req.params as { id?: string };
-      if (!id || !OBJECT_ID_RE.test(id)) {
+      if (!id || !AUDIT_ID_RE.test(id)) {
         return res.status(400).json({ error: 'Invalid id' });
       }
 

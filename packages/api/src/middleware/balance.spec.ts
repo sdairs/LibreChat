@@ -1,6 +1,5 @@
-import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import { logger, balanceSchema } from '@librechat/data-schemas';
+import { createMethods, setDbForTests, logger } from '@librechat/data-schemas';
+import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
 import type { NextFunction, Request as ServerRequest, Response as ServerResponse } from 'express';
 import type { IBalance, IBalanceUpdate } from '@librechat/data-schemas';
 import { createSetBalanceConfig } from './balance';
@@ -9,44 +8,47 @@ jest.mock('@librechat/data-schemas', () => ({
   ...jest.requireActual('@librechat/data-schemas'),
   logger: {
     error: jest.fn(),
+    warn: jest.fn(),
+    info: jest.fn(),
+    debug: jest.fn(),
   },
 }));
 
-let mongoServer: MongoMemoryServer;
-let Balance: mongoose.Model<IBalance>;
+// The published `./testing` subpath ships no `.d.ts`, so the handle loses the opaque brand that
+// setDbForTests expects — bridge the two views with one widening assertion (dist-types gap).
+const injectTestDb = setDbForTests as (handle: unknown) => void;
 
-const findBalanceByUser = (userId: string) => Balance.findOne({ user: userId }).lean<IBalance>();
+let t: Awaited<ReturnType<typeof createTestDb>>;
+let findBalanceByUser: (userId: string) => Promise<IBalance | null>;
+let upsertBalanceFields: (userId: string, fields: IBalanceUpdate) => Promise<IBalance | null>;
 
-const upsertBalanceFields = (userId: string, fields: IBalanceUpdate) =>
-  Balance.findOneAndUpdate(
-    { user: userId },
-    { $set: fields },
-    { upsert: true, new: true },
-  ).lean<IBalance>();
+/** The FK-real user every test's balance rows belong to (`balances.user_id` REFERENCES users). */
+let userId: string;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-  Balance = mongoose.models.Balance || mongoose.model('Balance', balanceSchema);
-  await mongoose.connect(mongoUri);
+  t = await createTestDb();
+  injectTestDb(t.app);
+  const methods = createMethods();
+  findBalanceByUser = methods.findBalanceByUser;
+  upsertBalanceFields = methods.upsertBalanceFields;
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  injectTestDb(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(t);
   jest.clearAllMocks();
-  jest.restoreAllMocks();
+  userId = await seedUser(t.db);
 });
 
 describe('createSetBalanceConfig', () => {
-  const createMockRequest = (userId: string | mongoose.Types.ObjectId): Partial<ServerRequest> => ({
+  const createMockRequest = (id: string): Partial<ServerRequest> => ({
     user: {
-      _id: userId,
-      id: userId.toString(),
+      _id: id,
+      id,
       email: 'test@example.com',
     },
   });
@@ -60,7 +62,6 @@ describe('createSetBalanceConfig', () => {
   const mockNext: NextFunction = jest.fn();
   describe('Basic Functionality', () => {
     test('should create balance record for new user with start balance', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
@@ -86,7 +87,7 @@ describe('createSetBalanceConfig', () => {
       expect(getAppConfig).toHaveBeenCalled();
       expect(mockNext).toHaveBeenCalled();
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord).toBeTruthy();
       expect(balanceRecord?.tokenCredits).toBe(1000);
       expect(balanceRecord?.autoRefillEnabled).toBe(true);
@@ -99,7 +100,6 @@ describe('createSetBalanceConfig', () => {
     });
 
     test('should skip if balance config is not enabled', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: false,
@@ -120,12 +120,11 @@ describe('createSetBalanceConfig', () => {
       expect(mockNext).toHaveBeenCalled();
       expect((res.locals as { balanceConfigEnabled?: boolean }).balanceConfigEnabled).toBe(false);
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord).toBeNull();
     });
 
     test('should skip if startBalance is null', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
@@ -146,12 +145,11 @@ describe('createSetBalanceConfig', () => {
 
       expect(mockNext).toHaveBeenCalled();
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord).toBeNull();
     });
 
     test('should handle user._id as string', async () => {
-      const userId = new mongoose.Types.ObjectId().toString();
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
@@ -176,7 +174,7 @@ describe('createSetBalanceConfig', () => {
 
       expect(mockNext).toHaveBeenCalled();
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord).toBeTruthy();
       expect(balanceRecord?.tokenCredits).toBe(1000);
     });
@@ -209,21 +207,12 @@ describe('createSetBalanceConfig', () => {
     });
   });
 
-  describe('Edge Case: Auto-refill without lastRefill', () => {
-    test('should initialize lastRefill when enabling auto-refill for existing user without lastRefill', async () => {
-      const userId = new mongoose.Types.ObjectId();
-
-      // Create existing balance record without lastRefill
-      // Note: We need to unset lastRefill after creation since the schema has a default
-      const doc = await Balance.create({
-        user: userId,
-        tokenCredits: 500,
-        autoRefillEnabled: false,
-      });
-
-      // Remove lastRefill to simulate existing user without it
-      await Balance.updateOne({ _id: doc._id }, { $unset: { lastRefill: 1 } });
-
+  describe('Auto-refill lastRefill initialization', () => {
+    // `balances.last_refill` is NOT NULL DEFAULT now() in Postgres, so an existing record can never
+    // lack a lastRefill (the Mongo `$unset` scenario is unrepresentable). The middleware's "init
+    // lastRefill when missing" branch is therefore only reachable on the new-user path, exercised
+    // here.
+    test('should initialize lastRefill to now for a new auto-refill user', async () => {
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
@@ -250,25 +239,21 @@ describe('createSetBalanceConfig', () => {
 
       expect(mockNext).toHaveBeenCalled();
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord).toBeTruthy();
-      expect(balanceRecord?.tokenCredits).toBe(500); // Should not change existing credits
+      expect(balanceRecord?.tokenCredits).toBe(1000);
       expect(balanceRecord?.autoRefillEnabled).toBe(true);
       expect(balanceRecord?.lastRefill).toBeInstanceOf(Date);
 
-      // Verify lastRefill was set to current time
       const lastRefillTime = balanceRecord?.lastRefill?.getTime() || 0;
       expect(lastRefillTime).toBeGreaterThanOrEqual(beforeTime.getTime());
       expect(lastRefillTime).toBeLessThanOrEqual(afterTime.getTime());
     });
 
     test('should not update lastRefill if it already exists', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const existingLastRefill = new Date('2024-01-01');
 
-      // Create existing balance record with lastRefill
-      await Balance.create({
-        user: userId,
+      await upsertBalanceFields(userId, {
         tokenCredits: 500,
         autoRefillEnabled: true,
         refillIntervalValue: 30,
@@ -301,27 +286,11 @@ describe('createSetBalanceConfig', () => {
 
       expect(mockNext).toHaveBeenCalled();
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord?.lastRefill?.getTime()).toBe(existingLastRefill.getTime());
     });
 
-    test('should handle existing user with auto-refill enabled but missing lastRefill', async () => {
-      const userId = new mongoose.Types.ObjectId();
-
-      // Create a balance record with auto-refill enabled but missing lastRefill
-      // This simulates the exact edge case reported by the user
-      const doc = await Balance.create({
-        user: userId,
-        tokenCredits: 500,
-        autoRefillEnabled: true,
-        refillIntervalValue: 30,
-        refillIntervalUnit: 'days',
-        refillAmount: 500,
-      });
-
-      // Remove lastRefill to simulate the edge case
-      await Balance.updateOne({ _id: doc._id }, { $unset: { lastRefill: 1 } });
-
+    test('should initialize lastRefill for a new user with auto-refill enabled', async () => {
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
@@ -346,20 +315,16 @@ describe('createSetBalanceConfig', () => {
 
       expect(mockNext).toHaveBeenCalled();
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord).toBeTruthy();
       expect(balanceRecord?.autoRefillEnabled).toBe(true);
       expect(balanceRecord?.lastRefill).toBeInstanceOf(Date);
-      // This should have fixed the issue - user should no longer get the error
     });
 
     test('should not set lastRefill when auto-refill is disabled', async () => {
-      const userId = new mongoose.Types.ObjectId();
-
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
-
           startBalance: 1000,
           autoRefillEnabled: false,
         },
@@ -378,16 +343,15 @@ describe('createSetBalanceConfig', () => {
 
       expect(mockNext).toHaveBeenCalled();
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord).toBeTruthy();
       expect(balanceRecord?.tokenCredits).toBe(1000);
       expect(balanceRecord?.autoRefillEnabled).toBe(false);
-      // lastRefill should have default value from schema
+      // lastRefill carries the column default (now()) even when the middleware does not manage it.
       expect(balanceRecord?.lastRefill).toBeInstanceOf(Date);
     });
 
     test('should pass user identity when resolving balance config', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: { enabled: false },
       });
@@ -409,7 +373,7 @@ describe('createSetBalanceConfig', () => {
 
       expect(getAppConfig).toHaveBeenCalledWith({
         role: 'USER',
-        userId: userId.toString(),
+        userId,
         tenantId: 'tenant-a',
       });
     });
@@ -417,11 +381,7 @@ describe('createSetBalanceConfig', () => {
 
   describe('Update Scenarios', () => {
     test('should update auto-refill settings for existing user', async () => {
-      const userId = new mongoose.Types.ObjectId();
-
-      // Create existing balance record
-      await Balance.create({
-        user: userId,
+      await upsertBalanceFields(userId, {
         tokenCredits: 500,
         autoRefillEnabled: false,
         refillIntervalValue: 7,
@@ -451,7 +411,7 @@ describe('createSetBalanceConfig', () => {
 
       await middleware(req as ServerRequest, res as ServerResponse, mockNext);
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord?.tokenCredits).toBe(500); // Should not change
       expect(balanceRecord?.autoRefillEnabled).toBe(true);
       expect(balanceRecord?.refillIntervalValue).toBe(30);
@@ -460,12 +420,9 @@ describe('createSetBalanceConfig', () => {
     });
 
     test('should not update if values are already the same', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const lastRefillTime = new Date();
 
-      // Create existing balance record with same values
-      await Balance.create({
-        user: userId,
+      await upsertBalanceFields(userId, {
         tokenCredits: 1000,
         autoRefillEnabled: true,
         refillIntervalValue: 30,
@@ -502,19 +459,12 @@ describe('createSetBalanceConfig', () => {
       expect((res.locals as { balanceData?: IBalance }).balanceData?.tokenCredits).toBe(1000);
     });
 
-    test('should set tokenCredits for user with null tokenCredits', async () => {
-      const userId = new mongoose.Types.ObjectId();
-
-      // Create balance record with null tokenCredits
-      await Balance.create({
-        user: userId,
-        tokenCredits: null,
-      });
-
+    test('should set tokenCredits for a new user from startBalance', async () => {
+      // `balances.token_credits` is NOT NULL in Postgres, so a persisted record can never carry a
+      // null credit total; the startBalance-fills-credits path is exercised on the new-user branch.
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
-
           startBalance: 2000,
         },
       });
@@ -530,14 +480,13 @@ describe('createSetBalanceConfig', () => {
 
       await middleware(req as ServerRequest, res as ServerResponse, mockNext);
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord?.tokenCredits).toBe(2000);
     });
   });
 
   describe('Error Handling', () => {
     test('should handle database errors gracefully', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
@@ -568,7 +517,6 @@ describe('createSetBalanceConfig', () => {
     });
 
     test('should handle getAppConfig errors', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const configError = new Error('Config error');
       const getAppConfig = jest.fn().mockRejectedValue(configError);
 
@@ -588,13 +536,10 @@ describe('createSetBalanceConfig', () => {
     });
 
     test('should handle invalid auto-refill configuration', async () => {
-      const userId = new mongoose.Types.ObjectId();
-
       // Missing required auto-refill fields
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
-
           startBalance: 1000,
           autoRefillEnabled: true,
           refillIntervalValue: null, // Invalid
@@ -616,7 +561,7 @@ describe('createSetBalanceConfig', () => {
 
       expect(mockNext).toHaveBeenCalled();
 
-      const balanceRecord = await Balance.findOne({ user: userId });
+      const balanceRecord = await findBalanceByUser(userId);
       expect(balanceRecord).toBeTruthy();
       expect(balanceRecord?.tokenCredits).toBe(1000);
       // Auto-refill fields should not be updated due to invalid config
@@ -626,7 +571,6 @@ describe('createSetBalanceConfig', () => {
 
   describe('Concurrent Updates', () => {
     test('should handle concurrent middleware calls for same user', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const getAppConfig = jest.fn().mockResolvedValue({
         balance: {
           enabled: true,
@@ -659,10 +603,10 @@ describe('createSetBalanceConfig', () => {
       expect(mockNext1).toHaveBeenCalled();
       expect(mockNext2).toHaveBeenCalled();
 
-      // Should only have one balance record
-      const balanceRecords = await Balance.find({ user: userId });
-      expect(balanceRecords).toHaveLength(1);
-      expect(balanceRecords[0].tokenCredits).toBe(1000);
+      // The unique (user_id, tenant_id) index guarantees a single balance row.
+      const balanceRecord = await findBalanceByUser(userId);
+      expect(balanceRecord).toBeTruthy();
+      expect(balanceRecord?.tokenCredits).toBe(1000);
     });
   });
 
@@ -670,12 +614,9 @@ describe('createSetBalanceConfig', () => {
     test.each(['seconds', 'minutes', 'hours', 'days', 'weeks', 'months'])(
       'should handle refillIntervalUnit: %s',
       async (unit) => {
-        const userId = new mongoose.Types.ObjectId();
-
         const getAppConfig = jest.fn().mockResolvedValue({
           balance: {
             enabled: true,
-
             startBalance: 1000,
             autoRefillEnabled: true,
             refillIntervalValue: 10,
@@ -695,7 +636,7 @@ describe('createSetBalanceConfig', () => {
 
         await middleware(req as ServerRequest, res as ServerResponse, mockNext);
 
-        const balanceRecord = await Balance.findOne({ user: userId });
+        const balanceRecord = await findBalanceByUser(userId);
         expect(balanceRecord?.refillIntervalUnit).toBe(unit);
         expect(balanceRecord?.refillIntervalValue).toBe(10);
         expect(balanceRecord?.lastRefill).toBeInstanceOf(Date);

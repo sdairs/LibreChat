@@ -1,4 +1,5 @@
-import { Types } from 'mongoose';
+import { randomUUID } from 'node:crypto';
+import { ObjectId } from '~/testing/objectid';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 import type { IRole, IUser } from '@librechat/data-schemas';
 import type { Response } from 'express';
@@ -13,7 +14,7 @@ jest.mock('@librechat/data-schemas', () => ({
   logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() },
 }));
 
-const validUserId = new Types.ObjectId().toString();
+const validUserId = randomUUID();
 
 function mockRole(overrides: Partial<IRole> = {}): IRole {
   return {
@@ -24,9 +25,11 @@ function mockRole(overrides: Partial<IRole> = {}): IRole {
   } as IRole;
 }
 
-function mockUser(overrides: Partial<IUser> = {}): IUser {
+function mockUser(
+  overrides: Partial<Omit<IUser, '_id'>> & { _id?: ObjectId | string } = {},
+): IUser {
   return {
-    _id: new Types.ObjectId(validUserId),
+    _id: validUserId,
     name: 'Test User',
     email: 'test@example.com',
     avatar: 'https://example.com/avatar.png',
@@ -40,7 +43,7 @@ function createReqRes(
     params?: Record<string, string>;
     query?: Record<string, string>;
     body?: Record<string, unknown>;
-    user?: { _id: Types.ObjectId; role: string; tenantId?: string };
+    user?: { _id: ObjectId; role: string; tenantId?: string };
   } = {},
 ) {
   const req = {
@@ -953,7 +956,7 @@ describe('createAdminRolesHandlers', () => {
       const handlers = createAdminRolesHandlers(deps);
       const { req, res, status } = createReqRes({
         params: { name: 'editor' },
-        user: { _id: new Types.ObjectId(), role: 'admin', tenantId: 'tenant-1' },
+        user: { _id: new ObjectId(), role: 'admin', tenantId: 'tenant-1' },
       });
 
       await handlers.deleteRole(req, res);
@@ -1000,7 +1003,7 @@ describe('createAdminRolesHandlers', () => {
         recordAuditEntry,
       });
       const handlers = createAdminRolesHandlers(deps);
-      const userId = new Types.ObjectId();
+      const userId = new ObjectId();
       const { req, res, status } = createReqRes({
         params: { name: 'editor' },
         user: { _id: userId, role: 'admin', tenantId: 'tenant-1' },
@@ -1037,7 +1040,7 @@ describe('createAdminRolesHandlers', () => {
       const handlers = createAdminRolesHandlers(deps);
       const { req, res, status } = createReqRes({
         params: { name: 'editor' },
-        user: { _id: new Types.ObjectId(), role: 'admin' },
+        user: { _id: new ObjectId(), role: 'admin' },
       });
 
       await handlers.deleteRole(req, res);
@@ -1059,7 +1062,7 @@ describe('createAdminRolesHandlers', () => {
       const handlers = createAdminRolesHandlers(deps);
       const { req, res, status } = createReqRes({
         params: { name: 'editor' },
-        user: { _id: new Types.ObjectId(), role: 'admin' },
+        user: { _id: new ObjectId(), role: 'admin' },
       });
 
       await handlers.deleteRole(req, res);

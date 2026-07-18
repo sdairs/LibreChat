@@ -8,8 +8,20 @@ const express = require('express');
 const passport = require('passport');
 const compression = require('compression');
 const cookieParser = require('cookie-parser');
-const mongoSanitize = require('express-mongo-sanitize');
-const { logger, runAsSystem, tenantStorage } = require('@librechat/data-schemas');
+const {
+  logger,
+  pingDb,
+  closeDb,
+  runAsSystem,
+  tenantStorage,
+  searchEnabled,
+  closeClickHouse,
+  migrateDatabase,
+  ensureSearchSchema,
+  reconcileSearchIndexes,
+  startExpiredSweeper,
+  onSearchExpired,
+} = require('@librechat/data-schemas');
 const {
   isEnabled,
   apiNotFound,
@@ -28,9 +40,9 @@ const {
   maybeInjectQueryDevtoolsBootstrap,
   preAuthTenantMiddleware,
   setupGracefulShutdown,
+  registerShutdownTask,
   updateInterfacePermissions,
 } = require('@librechat/api');
-const { connectDb, indexSync } = require('~/db');
 const {
   updateAccessPermissions,
   sweepOrphanedPreviews,
@@ -43,7 +55,6 @@ const createValidateImageRequest = require('./middleware/validateImageRequest');
 const { startExpiredFileSweep } = require('./services/Files/process');
 const { initializeGitHubSkillSync } = require('./services/Skills/sync');
 const { jwtLogin, ldapLogin, passportLogin } = require('~/strategies');
-const { checkMigrations } = require('./services/start/migration');
 const optionalJwtAuth = require('./middleware/optionalJwtAuth');
 const initializeMCPs = require('./services/initializeMCPs');
 const configureSocialLogins = require('./socialLogins');
@@ -109,12 +120,27 @@ const startServer = async () => {
   if (typeof Bun !== 'undefined') {
     axios.defaults.headers.common['Accept-Encoding'] = 'gzip';
   }
-  await connectDb();
-
-  logger.info('Connected to MongoDB');
-  indexSync().catch((err) => {
-    logger.error('[indexSync] Background sync failed:', err);
-  });
+  // Fresh deployments boot against empty Postgres: apply pending drizzle migrations with the
+  // owner role, then fail fast on an unset/unreachable DATABASE_URL before the first request
+  // (getDb() is lazy). Both throw on failure → startServer().catch → process.exit(1).
+  await migrateDatabase();
+  await pingDb();
+  // ClickHouse search index (P5): ensure the derived search schema exists, run a startup
+  // reconciliation pass (empty CH ⇒ full backfill), then reconcile on an interval to self-heal
+  // any dual-write gaps that accrue over a long-lived process. Single instance, so a plain
+  // unref'd timer needs no distributed lock. No-ops when search is disabled.
+  if (searchEnabled()) {
+    await ensureSearchSchema();
+    reconcileSearchIndexes().catch((err) => {
+      logger.error('[reconcile] startup search reconciliation failed:', err);
+    });
+    const reconcileMs = Number(process.env.SEARCH_RECONCILE_INTERVAL_MS) || 600000;
+    setInterval(() => {
+      reconcileSearchIndexes().catch((err) => {
+        logger.error('[reconcile] search reconciliation failed:', err);
+      });
+    }, reconcileMs).unref();
+  }
 
   app.disable('x-powered-by');
   app.set('trust proxy', trusted_proxy);
@@ -139,6 +165,11 @@ const startServer = async () => {
   await initializeDeploymentSkills({ projectRoot: path.resolve(__dirname, '../..') });
   initializeGitHubSkillSync(appConfig);
   startExpiredFileSweep({ appConfig, loadAppConfig: getAppConfig });
+  // App-level TTL sweeper (P4): one batched deleteExpired() pass across the Postgres tables that
+  // used to carry Mongo TTL indexes, on a jittered ~60s interval. Single instance, so an in-proc
+  // timer needs no distributed lock. The onSearchExpired seam (P5) purges the ClickHouse search
+  // index for expired conversations/messages; it no-ops when search is disabled.
+  startExpiredSweeper({ onSearchExpired });
   // Register any programmatic tool-approval policy hooks declared in
   // `endpoints.agents.toolApproval.hooks`. Honor the `enabled` kill switch: when tool
   // approval is off we pass no hooks, so a disabled endpoint imports/runs nothing (and any
@@ -203,20 +234,6 @@ const startServer = async () => {
   app.use(express.urlencoded({ extended: true, limit: '3mb' }));
   app.use(handleJsonParseError);
 
-  /**
-   * Express 5 Compatibility: Make req.query writable for mongoSanitize
-   * In Express 5, req.query is read-only by default, but express-mongo-sanitize needs to modify it
-   */
-  app.use((req, _res, next) => {
-    Object.defineProperty(req, 'query', {
-      ...Object.getOwnPropertyDescriptor(req, 'query'),
-      value: req.query,
-      writable: true,
-    });
-    next();
-  });
-
-  app.use(mongoSanitize());
   app.use(cors());
   app.use(cookieParser());
 
@@ -344,7 +361,6 @@ const startServer = async () => {
         await initializeMCPs();
         await initializeOAuthReconnectManager();
       });
-      await checkMigrations();
 
       const inspectFlags = process.execArgv.some((arg) => arg.startsWith('--inspect'));
       if (inspectFlags || isEnabled(process.env.MEM_DIAG)) {
@@ -359,27 +375,25 @@ const startServer = async () => {
     }
   });
 
+  registerShutdownTask('closeDb', closeDb);
+  registerShutdownTask('closeClickHouse', closeClickHouse);
   setupGracefulShutdown(server);
 };
 
 /**
- * Boot rejections (e.g. `connectDb`, `getAppConfig`, `performStartupChecks`)
- * must remain fail-fast: a half-initialized process with no listening HTTP
- * server should die immediately so the orchestrator restarts it, instead of
- * being kept alive by the `unhandledRejection` handler below until the
- * liveness probe eventually times out. Mirrors the pattern in
- * `experimental.js`.
+ * Boot rejections (e.g. `migrateDatabase`, `pingDb`, `getAppConfig`,
+ * `performStartupChecks`) must remain fail-fast: a half-initialized process
+ * with no listening HTTP server should die immediately so the orchestrator
+ * restarts it, instead of being kept alive by the `unhandledRejection` handler
+ * below until the liveness probe eventually times out.
  */
 startServer().catch((err) => {
   logger.error('Failed to start server:', err);
   process.exit(1);
 });
 
-let messageCount = 0;
 process.on('uncaughtException', (err) => {
-  if (!err.message.includes('fetch failed')) {
-    logger.error('There was an uncaught error:', err);
-  }
+  logger.error('There was an uncaught error:', err);
 
   if (err.message && err.message?.toLowerCase()?.includes('abort')) {
     logger.warn('There was an uncatchable abort error.');
@@ -390,15 +404,6 @@ process.on('uncaughtException', (err) => {
     logger.warn(
       '\n\n`GoogleGenerativeAI` errors cannot be caught due to an upstream issue, see: https://github.com/google-gemini/generative-ai-js/issues/303',
     );
-    return;
-  }
-
-  if (err.message.includes('fetch failed')) {
-    if (messageCount === 0) {
-      logger.warn('Meilisearch error, search will be disabled');
-      messageCount++;
-    }
-
     return;
   }
 

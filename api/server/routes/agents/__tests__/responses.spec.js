@@ -25,19 +25,6 @@ if (SKIP_INTEGRATION_TESTS) {
   console.warn('ANTHROPIC_API_KEY not found - skipping integration tests');
 }
 
-jest.mock('meilisearch', () => ({
-  MeiliSearch: jest.fn().mockImplementation(() => ({
-    getIndex: jest.fn().mockRejectedValue(new Error('mocked')),
-    index: jest.fn().mockReturnValue({
-      getRawInfo: jest.fn().mockResolvedValue({ primaryKey: 'id' }),
-      updateSettings: jest.fn().mockResolvedValue({}),
-      addDocuments: jest.fn().mockResolvedValue({}),
-      updateDocuments: jest.fn().mockResolvedValue({}),
-      deleteDocument: jest.fn().mockResolvedValue({}),
-    }),
-  })),
-}));
-
 jest.mock('~/server/services/Config', () => ({
   loadCustomConfig: jest.fn(() => Promise.resolve({})),
   getAppConfig: jest.fn().mockResolvedValue({
@@ -76,30 +63,26 @@ jest.mock('~/config', () => ({
 
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
 const { v4: uuidv4 } = require('uuid');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const { hashToken, getRandomValues, createModels } = require('@librechat/data-schemas');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb } = require('@librechat/data-schemas/testing');
 const {
   SystemRoles,
   ResourceType,
   AccessRoleIds,
   PrincipalType,
-  PrincipalModel,
   PermissionBits,
   EModelEndpoint,
 } = require('librechat-data-provider');
 
-/** @type {import('mongoose').Model} */
-let Agent;
-/** @type {import('mongoose').Model} */
-let AgentApiKey;
-/** @type {import('mongoose').Model} */
-let User;
-/** @type {import('mongoose').Model} */
-let AclEntry;
-/** @type {import('mongoose').Model} */
-let AccessRole;
+const {
+  createUser,
+  createAgent,
+  createAgentApiKey,
+  createRole,
+  grantPermission,
+  findRoleByIdentifier,
+} = require('~/models');
 
 /**
  * Parse SSE stream into events
@@ -318,7 +301,6 @@ function validateAllStreamingEvents(events) {
  * @returns {Promise<Object>}
  */
 async function createTestAgent(overrides = {}) {
-  const timestamp = new Date();
   const agentData = {
     id: `agent_${uuidv4().replace(/-/g, '').substring(0, 21)}`,
     name: 'Test Anthropic Agent',
@@ -326,28 +308,14 @@ async function createTestAgent(overrides = {}) {
     instructions: 'You are a helpful assistant. Be concise.',
     provider: EModelEndpoint.anthropic,
     model: 'claude-sonnet-4-5-20250929',
-    author: new mongoose.Types.ObjectId(),
     tools: [],
     model_parameters: {},
+    category: 'general',
     ...overrides,
   };
 
-  const versionData = { ...agentData };
-  delete versionData.author;
-
-  const initialAgentData = {
-    ...agentData,
-    versions: [
-      {
-        ...versionData,
-        createdAt: timestamp,
-        updatedAt: timestamp,
-      },
-    ],
-    category: 'general',
-  };
-
-  return (await Agent.create(initialAgentData)).toObject();
+  // The DAL derives the initial version entry from the payload; `author` must be a real user uuid.
+  return createAgent(agentData);
 }
 
 /**
@@ -375,7 +343,7 @@ describeWithApiKey('Open Responses API Integration Tests', () => {
   // Increase timeout for real API calls
   jest.setTimeout(120000);
 
-  let mongoServer;
+  let t;
   let app;
   let testAgent;
   let thinkingAgent;
@@ -388,22 +356,8 @@ describeWithApiKey('Open Responses API Integration Tests', () => {
   });
 
   beforeAll(async () => {
-    // Start MongoDB Memory Server
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-
-    // Connect to MongoDB
-    await mongoose.connect(mongoUri);
-
-    // Register all models
-    const models = createModels(mongoose);
-
-    // Get models
-    Agent = models.Agent;
-    AgentApiKey = models.AgentApiKey;
-    User = models.User;
-    AclEntry = models.AclEntry;
-    AccessRole = models.AccessRole;
+    t = await createTestDb();
+    setDbForTests(t.app);
 
     // Create minimal Express app with just the responses routes
     app = express();
@@ -413,103 +367,81 @@ describeWithApiKey('Open Responses API Integration Tests', () => {
     const responsesRoutes = require('~/server/routes/agents/responses');
     app.use('/api/agents/v1/responses', responsesRoutes);
 
-    // Create test user
-    testUser = await User.create({
-      name: 'Test API User',
-      username: 'testapiuser',
-      email: 'testapiuser@test.com',
-      emailVerified: true,
-      provider: 'local',
-      role: SystemRoles.ADMIN,
-    });
+    // Create test user (FK-real; authors the agents and owns the API key)
+    testUser = await createUser(
+      {
+        name: 'Test API User',
+        username: 'testapiuser',
+        email: 'testapiuser@test.com',
+        emailVerified: true,
+        provider: 'local',
+        role: SystemRoles.ADMIN,
+      },
+      undefined,
+      true,
+      true,
+    );
 
     // Create REMOTE_AGENT access roles (if they don't exist)
-    const existingRoles = await AccessRole.find({
-      accessRoleId: {
-        $in: [
-          AccessRoleIds.REMOTE_AGENT_VIEWER,
-          AccessRoleIds.REMOTE_AGENT_EDITOR,
-          AccessRoleIds.REMOTE_AGENT_OWNER,
-        ],
+    const remoteAgentRoles = [
+      {
+        accessRoleId: AccessRoleIds.REMOTE_AGENT_VIEWER,
+        name: 'API Viewer',
+        description: 'Can query the agent via API',
+        resourceType: ResourceType.REMOTE_AGENT,
+        permBits: PermissionBits.VIEW,
       },
-    });
-
-    if (existingRoles.length === 0) {
-      await AccessRole.create([
-        {
-          accessRoleId: AccessRoleIds.REMOTE_AGENT_VIEWER,
-          name: 'API Viewer',
-          description: 'Can query the agent via API',
-          resourceType: ResourceType.REMOTE_AGENT,
-          permBits: PermissionBits.VIEW,
-        },
-        {
-          accessRoleId: AccessRoleIds.REMOTE_AGENT_EDITOR,
-          name: 'API Editor',
-          description: 'Can view and modify the agent via API',
-          resourceType: ResourceType.REMOTE_AGENT,
-          permBits: PermissionBits.VIEW | PermissionBits.EDIT,
-        },
-        {
-          accessRoleId: AccessRoleIds.REMOTE_AGENT_OWNER,
-          name: 'API Owner',
-          description: 'Full API access + can grant remote access to others',
-          resourceType: ResourceType.REMOTE_AGENT,
-          permBits:
-            PermissionBits.VIEW |
-            PermissionBits.EDIT |
-            PermissionBits.DELETE |
-            PermissionBits.SHARE,
-        },
-      ]);
+      {
+        accessRoleId: AccessRoleIds.REMOTE_AGENT_EDITOR,
+        name: 'API Editor',
+        description: 'Can view and modify the agent via API',
+        resourceType: ResourceType.REMOTE_AGENT,
+        permBits: PermissionBits.VIEW | PermissionBits.EDIT,
+      },
+      {
+        accessRoleId: AccessRoleIds.REMOTE_AGENT_OWNER,
+        name: 'API Owner',
+        description: 'Full API access + can grant remote access to others',
+        resourceType: ResourceType.REMOTE_AGENT,
+        permBits:
+          PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
+      },
+    ];
+    for (const role of remoteAgentRoles) {
+      if (!(await findRoleByIdentifier(role.accessRoleId))) {
+        await createRole(role);
+      }
     }
+    const ownerRole = await findRoleByIdentifier(AccessRoleIds.REMOTE_AGENT_OWNER);
 
-    // Generate and create an API key for the test user
-    const rawKey = `sk-${await getRandomValues(32)}`;
-    const keyHash = await hashToken(rawKey);
-    const keyPrefix = rawKey.substring(0, 8);
-
-    await AgentApiKey.create({
-      userId: testUser._id,
-      name: 'Test API Key',
-      keyHash,
-      keyPrefix,
-    });
-
-    testApiKey = rawKey;
+    // Create an API key for the test user; the DAL returns the raw key for the Authorization header.
+    const createdKey = await createAgentApiKey({ userId: testUser._id, name: 'Test API Key' });
+    testApiKey = createdKey.key;
 
     // Create test agents with the test user as author
     testAgent = await createTestAgent({ author: testUser._id });
     thinkingAgent = await createThinkingAgent({ author: testUser._id });
 
-    // Grant REMOTE_AGENT permissions for the test agents
-    await AclEntry.create([
-      {
-        principalType: PrincipalType.USER,
-        principalModel: PrincipalModel.USER,
-        principalId: testUser._id,
-        resourceType: ResourceType.REMOTE_AGENT,
-        resourceId: testAgent._id,
-        accessRoleId: AccessRoleIds.REMOTE_AGENT_OWNER,
-        permBits:
-          PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
-      },
-      {
-        principalType: PrincipalType.USER,
-        principalModel: PrincipalModel.USER,
-        principalId: testUser._id,
-        resourceType: ResourceType.REMOTE_AGENT,
-        resourceId: thinkingAgent._id,
-        accessRoleId: AccessRoleIds.REMOTE_AGENT_OWNER,
-        permBits:
-          PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
-      },
-    ]);
+    // Grant REMOTE_AGENT_OWNER permissions for the test agents
+    const ownerBits =
+      PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE;
+    for (const agent of [testAgent, thinkingAgent]) {
+      await grantPermission(
+        PrincipalType.USER,
+        testUser._id,
+        ResourceType.REMOTE_AGENT,
+        agent._id,
+        ownerBits,
+        testUser._id,
+        undefined,
+        ownerRole?._id,
+      );
+    }
   }, 60000);
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {

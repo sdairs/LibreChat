@@ -1,7 +1,34 @@
-import type { FilterQuery, Model, Types } from 'mongoose';
-import type { IBalance, IBalanceUpdate, TransactionData } from '~/types';
-import type { ITransaction } from '~/schema/transaction';
+import { and, eq, sql } from 'drizzle-orm';
+
+import type {
+  ITransaction,
+  IBalance,
+  IBalanceUpdate,
+  TransactionData,
+  DeleteResultSummary,
+} from '~/types';
+import type { DbClient } from '~/db';
+
+import { getDb, getInsertTenantId, inTransaction, stripNulls } from '~/db';
+import { balances, transactions } from '~/db/schema';
 import logger from '~/config/winston';
+
+/** Filter for querying a user's transactions. */
+export interface TransactionQueryFilter {
+  user?: string;
+  context?: string;
+  conversationId?: string;
+}
+
+/** Filter for deleting transaction ledger rows. */
+export interface TransactionDeleteFilter {
+  user?: string;
+}
+
+/** Filter for deleting balance rows. */
+export interface BalanceDeleteFilter {
+  user?: string;
+}
 
 const cancelRate = 1.15;
 
@@ -39,7 +66,7 @@ interface InternalTxDoc {
 
 /** Input data for creating a transaction */
 export interface TxData {
-  user: string | Types.ObjectId;
+  user: string;
   conversationId?: string;
   model?: string;
   context?: string;
@@ -65,13 +92,91 @@ export interface TransactionResult {
   credits?: number;
 }
 
-export function createTransactionMethods(
-  mongoose: typeof import('mongoose'),
-  txMethods: {
-    getMultiplier: (params: MultiplierParams) => number;
-    getCacheMultiplier: (params: CacheMultiplierParams) => number | null;
-  },
-): {
+type TransactionRow = typeof transactions.$inferSelect;
+type BalanceRow = typeof balances.$inferSelect;
+
+/**
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
+ * presented as the P0 client-contract type (a
+ * plain object with string ids at runtime, which is exactly what the frozen surface consumers read).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/** Maps a `transactions` row to the lean `ITransaction` read contract (`_id` string, `user` ref). */
+function toTransactionDoc(row: TransactionRow): ITransaction {
+  return toLean<ITransaction>(
+    stripNulls({
+      _id: row.id,
+      user: row.userId,
+      conversationId: row.conversationId,
+      tokenType: row.tokenType,
+      model: row.model,
+      context: row.context,
+      valueKey: row.valueKey,
+      rate: row.rate,
+      rawAmount: row.rawAmount,
+      tokenValue: row.tokenValue,
+      inputTokens: row.inputTokens,
+      writeTokens: row.writeTokens,
+      readTokens: row.readTokens,
+      messageId: row.messageId,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
+}
+
+/** Maps a `balances` row to the lean `IBalance` read contract. */
+function toBalanceDoc(row: BalanceRow): IBalance {
+  return toLean<IBalance>({
+    _id: row.id,
+    user: row.userId,
+    tokenCredits: row.tokenCredits,
+    autoRefillEnabled: row.autoRefillEnabled,
+    refillIntervalValue: row.refillIntervalValue,
+    refillIntervalUnit: row.refillIntervalUnit,
+    lastRefill: row.lastRefill,
+    refillAmount: row.refillAmount,
+    tenantId: row.tenantId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  });
+}
+
+/** Partitions an {@link IBalanceUpdate} into the balance columns it sets (skips absent fields). */
+function mapBalanceUpdateColumns(fields?: IBalanceUpdate): Partial<typeof balances.$inferInsert> {
+  const cols: Partial<typeof balances.$inferInsert> = {};
+  if (!fields) {
+    return cols;
+  }
+  if (fields.tokenCredits !== undefined) {
+    cols.tokenCredits = fields.tokenCredits;
+  }
+  if (fields.autoRefillEnabled !== undefined) {
+    cols.autoRefillEnabled = fields.autoRefillEnabled;
+  }
+  if (fields.refillIntervalValue !== undefined) {
+    cols.refillIntervalValue = fields.refillIntervalValue;
+  }
+  if (fields.refillIntervalUnit !== undefined) {
+    cols.refillIntervalUnit = fields.refillIntervalUnit;
+  }
+  if (fields.refillAmount !== undefined) {
+    cols.refillAmount = fields.refillAmount;
+  }
+  if (fields.lastRefill !== undefined) {
+    cols.lastRefill = fields.lastRefill;
+  }
+  return cols;
+}
+
+export function createTransactionMethods(txMethods: {
+  getMultiplier: (params: MultiplierParams) => number;
+  getCacheMultiplier: (params: CacheMultiplierParams) => number | null;
+}): {
   updateBalance: ({
     user,
     incrementValue,
@@ -84,11 +189,9 @@ export function createTransactionMethods(
   bulkInsertTransactions: (docs: TransactionData[]) => Promise<void>;
   findBalanceByUser: (user: string) => Promise<IBalance | null>;
   upsertBalanceFields: (user: string, fields: IBalanceUpdate) => Promise<IBalance | null>;
-  getTransactions: (filter: FilterQuery<ITransaction>) => Promise<ITransaction[]>;
-  deleteTransactions: (
-    filter: FilterQuery<ITransaction>,
-  ) => Promise<import('mongodb').DeleteResult>;
-  deleteBalances: (filter: FilterQuery<IBalance>) => Promise<import('mongodb').DeleteResult>;
+  getTransactions: (filter: TransactionQueryFilter) => Promise<ITransaction[]>;
+  deleteTransactions: (filter: TransactionDeleteFilter) => Promise<DeleteResultSummary>;
+  deleteBalances: (filter: BalanceDeleteFilter) => Promise<DeleteResultSummary>;
   createTransaction: (_txData: TxData) => Promise<TransactionResult | undefined>;
   createAutoRefillTransaction: (txData: TxData) => Promise<
     | {
@@ -204,9 +307,88 @@ export function createTransactionMethods(
     }
   }
 
+  /** Builds the calculator's mutable working doc from caller-supplied transaction data. */
+  function buildTxn(txData: TxData): InternalTxDoc {
+    return {
+      valueKey: txData.valueKey,
+      tokenType: txData.tokenType,
+      model: txData.model,
+      context: txData.context,
+      rawAmount: txData.rawAmount,
+      inputTokens: txData.inputTokens,
+      writeTokens: txData.writeTokens,
+      readTokens: txData.readTokens,
+      endpointTokenConfig: txData.endpointTokenConfig,
+      inputTokenCount: txData.inputTokenCount,
+    };
+  }
+
+  /** Inserts one ledger row (the computed `txn` merged with the caller's refs) and returns it. */
+  async function insertTransaction(
+    db: DbClient,
+    source: TxData,
+    txn: InternalTxDoc,
+  ): Promise<TransactionRow> {
+    const [row] = await db
+      .insert(transactions)
+      .values({
+        userId: String(source.user),
+        conversationId: source.conversationId ?? null,
+        tokenType: txn.tokenType as 'prompt' | 'completion' | 'credits',
+        model: txn.model ?? null,
+        context: txn.context ?? null,
+        valueKey: txn.valueKey ?? null,
+        rate: txn.rate ?? null,
+        rawAmount: txn.rawAmount ?? null,
+        tokenValue: txn.tokenValue ?? null,
+        rateDetail: txn.rateDetail ?? null,
+        inputTokens: txn.inputTokens ?? null,
+        writeTokens: txn.writeTokens ?? null,
+        readTokens: txn.readTokens ?? null,
+        tenantId: getInsertTenantId(),
+      })
+      .returning();
+    return row;
+  }
+
   /**
-   * Updates a user's token balance using optimistic concurrency control.
-   * Always returns an IBalance or throws after exhausting retries.
+   * Atomically upserts a user's balance by `delta`, clamped at zero (`GREATEST(0, credits + delta)`).
+   * Replaces the Mongo optimistic-concurrency retry loop with a single `ON CONFLICT` statement, so it
+   * is race-free and composes inside the caller's transaction (the ledger insert + this upsert commit
+   * together, p2-schema §2e). `setValues` are applied on both insert and update.
+   */
+  async function applyBalanceDelta(
+    db: DbClient,
+    userId: string,
+    delta: number,
+    setValues?: IBalanceUpdate,
+  ): Promise<IBalance> {
+    const setCols = mapBalanceUpdateColumns(setValues);
+    const [row] = await db
+      .insert(balances)
+      .values({
+        userId,
+        tokenCredits: sql`GREATEST(0, ${delta}::double precision)`,
+        tenantId: getInsertTenantId(),
+        ...setCols,
+      })
+      .onConflictDoUpdate({
+        target: [balances.userId, balances.tenantId],
+        set: {
+          tokenCredits: sql`GREATEST(0, ${balances.tokenCredits} + ${delta}::double precision)`,
+          ...setCols,
+        },
+      })
+      .returning();
+    if (!row) {
+      throw new Error(`Failed to update balance for user ${userId}`);
+    }
+    return toBalanceDoc(row);
+  }
+
+  /**
+   * Updates a user's token balance by `incrementValue`, clamped at zero. The atomic `ON CONFLICT`
+   * upsert makes the former retry/backoff machinery unnecessary; always resolves to the new balance.
    */
   async function updateBalance({
     user,
@@ -217,88 +399,11 @@ export function createTransactionMethods(
     incrementValue: number;
     setValues?: IBalanceUpdate;
   }): Promise<IBalance> {
-    const Balance = mongoose.models.Balance as Model<IBalance>;
-    const maxRetries = 10;
-    let delay = 50;
-    let lastError: Error | null = null;
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      let currentBalanceDoc: IBalance | null;
-      try {
-        currentBalanceDoc = await Balance.findOne({ user }).lean<IBalance>();
-        const currentCredits = currentBalanceDoc ? currentBalanceDoc.tokenCredits : 0;
-        const potentialNewCredits = currentCredits + incrementValue;
-        const newCredits = Math.max(0, potentialNewCredits);
-
-        const updatePayload = {
-          $set: {
-            tokenCredits: newCredits,
-            ...(setValues ?? {}),
-          },
-        };
-
-        let updatedBalance: IBalance | null = null;
-        if (currentBalanceDoc) {
-          updatedBalance = await Balance.findOneAndUpdate(
-            { user, tokenCredits: currentCredits },
-            updatePayload,
-            { new: true },
-          ).lean<IBalance>();
-
-          if (updatedBalance) {
-            return updatedBalance;
-          }
-          lastError = new Error(`Concurrency conflict for user ${user} on attempt ${attempt}.`);
-        } else {
-          try {
-            updatedBalance = await Balance.findOneAndUpdate({ user }, updatePayload, {
-              upsert: true,
-              new: true,
-            }).lean<IBalance>();
-
-            if (updatedBalance) {
-              return updatedBalance;
-            }
-            lastError = new Error(
-              `Upsert race condition suspected for user ${user} on attempt ${attempt}.`,
-            );
-          } catch (error: unknown) {
-            if (
-              error instanceof Error &&
-              'code' in error &&
-              (error as { code: number }).code === 11000
-            ) {
-              lastError = error;
-            } else {
-              throw error;
-            }
-          }
-        }
-      } catch (error) {
-        logger.error(`[updateBalance] Error during attempt ${attempt} for user ${user}:`, error);
-        lastError = error instanceof Error ? error : new Error(String(error));
-      }
-
-      if (attempt < maxRetries) {
-        const jitter = Math.random() * delay * 0.5;
-        await new Promise((resolve) => setTimeout(resolve, delay + jitter));
-        delay = Math.min(delay * 2, 2000);
-      }
-    }
-
-    logger.error(
-      `[updateBalance] Failed to update balance for user ${user} after ${maxRetries} attempts.`,
-    );
-    throw (
-      lastError ??
-      new Error(
-        `Failed to update balance for user ${user} after maximum retries due to persistent conflicts.`,
-      )
-    );
+    return applyBalanceDelta(getDb(), user, incrementValue, setValues);
   }
 
   /**
-   * Creates an auto-refill transaction that also updates balance.
+   * Creates an auto-refill transaction that also updates balance, atomically.
    */
   async function createAutoRefillTransaction(txData: TxData): Promise<
     | {
@@ -312,112 +417,113 @@ export function createTransactionMethods(
     if (txData.rawAmount != null && isNaN(txData.rawAmount)) {
       return;
     }
-    const Transaction = mongoose.models.Transaction;
-    const transaction = new Transaction(txData);
-    transaction.endpointTokenConfig = txData.endpointTokenConfig;
-    transaction.inputTokenCount = txData.inputTokenCount;
-    calculateTokenValue(transaction);
-    await transaction.save();
+    const txn = buildTxn(txData);
+    calculateTokenValue(txn);
 
-    const balanceResponse = await updateBalance({
-      user: transaction.user as string,
-      incrementValue: txData.rawAmount ?? 0,
-      setValues: { lastRefill: new Date() },
+    const { inserted, balance } = await inTransaction(getDb(), async (tx) => {
+      const insertedRow = await insertTransaction(tx, txData, txn);
+      const balanceDoc = await applyBalanceDelta(tx, String(txData.user), txData.rawAmount ?? 0, {
+        lastRefill: new Date(),
+      });
+      return { inserted: insertedRow, balance: balanceDoc };
     });
+
     const result = {
-      rate: transaction.rate as number,
-      user: transaction.user.toString() as string,
-      balance: balanceResponse.tokenCredits,
-      transaction,
+      rate: txn.rate as number,
+      user: String(txData.user),
+      balance: balance.tokenCredits,
+      transaction: toTransactionDoc(inserted),
     };
     logger.debug('[Balance.check] Auto-refill performed', result);
     return result;
   }
 
   /**
-   * Creates a transaction and updates the balance.
+   * Creates a transaction and updates the balance. When balance tracking is enabled the ledger
+   * insert and the balance upsert commit in one transaction.
    */
-  async function createTransaction(_txData: TxData): Promise<TransactionResult | undefined> {
-    const { balance, transactions, ...txData } = _txData;
+  async function createTransaction(txData: TxData): Promise<TransactionResult | undefined> {
     if (txData.rawAmount != null && isNaN(txData.rawAmount)) {
       return;
     }
-
-    if (transactions?.enabled === false) {
+    if (txData.transactions?.enabled === false) {
       return;
     }
 
-    const Transaction = mongoose.models.Transaction;
-    const transaction = new Transaction(txData);
-    transaction.endpointTokenConfig = txData.endpointTokenConfig;
-    transaction.inputTokenCount = txData.inputTokenCount;
-    calculateTokenValue(transaction);
+    const txn = buildTxn(txData);
+    calculateTokenValue(txn);
 
-    await transaction.save();
-    if (!balance?.enabled) {
+    if (!txData.balance?.enabled) {
+      await insertTransaction(getDb(), txData, txn);
       return;
     }
 
-    const incrementValue = transaction.tokenValue as number;
-    const balanceResponse = await updateBalance({
-      user: transaction.user as string,
-      incrementValue,
+    const incrementValue = txn.tokenValue as number;
+    const balance = await inTransaction(getDb(), async (tx) => {
+      await insertTransaction(tx, txData, txn);
+      return applyBalanceDelta(tx, String(txData.user), incrementValue);
     });
 
     return {
-      rate: transaction.rate as number,
-      user: transaction.user.toString() as string,
-      balance: balanceResponse.tokenCredits,
-      [transaction.tokenType as string]: incrementValue,
+      rate: txn.rate as number,
+      user: String(txData.user),
+      balance: balance.tokenCredits,
+      [txn.tokenType as string]: incrementValue,
     } as TransactionResult;
   }
 
   /**
-   * Creates a structured transaction and updates the balance.
+   * Creates a structured transaction and updates the balance, atomically when balance is enabled.
    */
   async function createStructuredTransaction(
-    _txData: TxData,
+    txData: TxData,
   ): Promise<TransactionResult | undefined> {
-    const { balance, transactions, ...txData } = _txData;
-    if (transactions?.enabled === false) {
+    if (txData.transactions?.enabled === false) {
       return;
     }
 
-    const Transaction = mongoose.models.Transaction;
-    const transaction = new Transaction(txData);
-    transaction.endpointTokenConfig = txData.endpointTokenConfig;
-    transaction.inputTokenCount = txData.inputTokenCount;
+    const txn = buildTxn(txData);
+    calculateStructuredTokenValue(txn);
 
-    calculateStructuredTokenValue(transaction);
-
-    await transaction.save();
-
-    if (!balance?.enabled) {
+    if (!txData.balance?.enabled) {
+      await insertTransaction(getDb(), txData, txn);
       return;
     }
 
-    const incrementValue = transaction.tokenValue as number;
-
-    const balanceResponse = await updateBalance({
-      user: transaction.user as string,
-      incrementValue,
+    const incrementValue = txn.tokenValue as number;
+    const balance = await inTransaction(getDb(), async (tx) => {
+      await insertTransaction(tx, txData, txn);
+      return applyBalanceDelta(tx, String(txData.user), incrementValue);
     });
 
     return {
-      rate: transaction.rate as number,
-      user: transaction.user.toString() as string,
-      balance: balanceResponse.tokenCredits,
-      [transaction.tokenType as string]: incrementValue,
+      rate: txn.rate as number,
+      user: String(txData.user),
+      balance: balance.tokenCredits,
+      [txn.tokenType as string]: incrementValue,
     } as TransactionResult;
   }
 
   /**
    * Queries and retrieves transactions based on a given filter.
    */
-  async function getTransactions(filter: FilterQuery<ITransaction>): Promise<ITransaction[]> {
+  async function getTransactions(filter: TransactionQueryFilter): Promise<ITransaction[]> {
     try {
-      const Transaction = mongoose.models.Transaction;
-      return await Transaction.find(filter).lean<ITransaction[]>();
+      const conditions = [];
+      if (filter.user !== undefined) {
+        conditions.push(eq(transactions.userId, filter.user));
+      }
+      if (filter.context !== undefined) {
+        conditions.push(eq(transactions.context, filter.context));
+      }
+      if (filter.conversationId !== undefined) {
+        conditions.push(eq(transactions.conversationId, filter.conversationId));
+      }
+      const rows = await getDb()
+        .select()
+        .from(transactions)
+        .where(conditions.length ? and(...conditions) : undefined);
+      return rows.map(toTransactionDoc);
     } catch (error) {
       logger.error('Error querying transactions:', error);
       throw error;
@@ -426,37 +532,45 @@ export function createTransactionMethods(
 
   /** Retrieves a user's balance record. */
   async function findBalanceByUser(user: string): Promise<IBalance | null> {
-    const Balance = mongoose.models.Balance as Model<IBalance>;
-    return Balance.findOne({ user }).lean<IBalance>();
+    const [row] = await getDb().select().from(balances).where(eq(balances.userId, user)).limit(1);
+    return row ? toBalanceDoc(row) : null;
   }
 
-  /** Upserts balance fields for a user. */
+  /** Upserts balance fields for a user (no clamp — raw column set), returning the new record. */
   async function upsertBalanceFields(
     user: string,
     fields: IBalanceUpdate,
   ): Promise<IBalance | null> {
-    const Balance = mongoose.models.Balance as Model<IBalance>;
-    return Balance.findOneAndUpdate(
-      { user },
-      { $set: fields },
-      { upsert: true, new: true },
-    ).lean<IBalance>();
+    const setCols = mapBalanceUpdateColumns(fields);
+    const [row] = await getDb()
+      .insert(balances)
+      .values({
+        userId: user,
+        tenantId: getInsertTenantId(),
+        ...setCols,
+      })
+      .onConflictDoUpdate({
+        target: [balances.userId, balances.tenantId],
+        set: Object.keys(setCols).length ? setCols : { userId: user },
+      })
+      .returning();
+    return row ? toBalanceDoc(row) : null;
   }
 
   /** Deletes transactions matching a filter. */
-  async function deleteTransactions(
-    filter: FilterQuery<ITransaction>,
-  ): Promise<import('mongodb').DeleteResult> {
-    const Transaction = mongoose.models.Transaction;
-    return Transaction.deleteMany(filter);
+  async function deleteTransactions(filter: TransactionDeleteFilter): Promise<DeleteResultSummary> {
+    const result = await getDb()
+      .delete(transactions)
+      .where(filter.user !== undefined ? eq(transactions.userId, filter.user) : undefined);
+    return { acknowledged: true, deletedCount: result.rowCount ?? 0 };
   }
 
   /** Deletes balance records matching a filter. */
-  async function deleteBalances(
-    filter: FilterQuery<IBalance>,
-  ): Promise<import('mongodb').DeleteResult> {
-    const Balance = mongoose.models.Balance as Model<IBalance>;
-    return Balance.deleteMany(filter);
+  async function deleteBalances(filter: BalanceDeleteFilter): Promise<DeleteResultSummary> {
+    const result = await getDb()
+      .delete(balances)
+      .where(filter.user !== undefined ? eq(balances.userId, String(filter.user)) : undefined);
+    return { acknowledged: true, deletedCount: result.rowCount ?? 0 };
   }
 
   async function bulkInsertTransactions(docs: TransactionData[]): Promise<void> {
@@ -464,8 +578,28 @@ export function createTransactionMethods(
       return;
     }
     try {
-      const Transaction = mongoose.models.Transaction;
-      await Transaction.insertMany(docs);
+      const tenantId = getInsertTenantId();
+      await getDb()
+        .insert(transactions)
+        .values(
+          docs.map((doc) => ({
+            userId: doc.user,
+            conversationId: doc.conversationId || null,
+            tokenType: doc.tokenType,
+            model: doc.model ?? null,
+            context: doc.context ?? null,
+            valueKey: doc.valueKey ?? null,
+            rate: doc.rate ?? null,
+            rawAmount: doc.rawAmount ?? null,
+            tokenValue: doc.tokenValue ?? null,
+            rateDetail: doc.rateDetail ?? null,
+            inputTokens: doc.inputTokens ?? null,
+            writeTokens: doc.writeTokens ?? null,
+            readTokens: doc.readTokens ?? null,
+            messageId: doc.messageId ?? null,
+            tenantId,
+          })),
+        );
     } catch (error) {
       logger.error('[bulkInsertTransactions] Error inserting transaction docs:', error);
       throw error;

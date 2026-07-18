@@ -1,10 +1,31 @@
 import { ErrorTypes } from 'librechat-data-provider';
-// Note: checkUserKeyExpiry moved to @librechat/api (utils/key.ts) as it's a pure validation utility
+import { and, eq } from 'drizzle-orm';
+
+import type { SQL } from 'drizzle-orm';
+
+import { getDb, getInsertTenantId, stripNulls } from '~/db';
 import { encrypt, decrypt } from '~/crypto';
+import { keys } from '~/db/schema';
 import logger from '~/config/winston';
 
-/** Factory function that takes mongoose instance and returns the key methods */
-export function createKeyMethods(mongoose: typeof import('mongoose')): {
+type KeyRow = typeof keys.$inferSelect;
+
+/** Maps a `keys` row to its lean-doc read shape (`_id` string, `user_id` → `userId`). */
+function toKeyDoc(row: KeyRow): Record<string, unknown> {
+  return stripNulls({
+    _id: row.id,
+    userId: row.userId,
+    name: row.name,
+    value: row.value,
+    expiresAt: row.expiresAt,
+    tenantId: row.tenantId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  });
+}
+
+/** Factory function that returns the Postgres-backed key methods. */
+export function createKeyMethods(): {
   getUserKey: (params: { userId: string; name: string }) => Promise<string>;
   updateUserKey: (params: {
     userId: string;
@@ -21,41 +42,28 @@ export function createKeyMethods(mongoose: typeof import('mongoose')): {
 } {
   /**
    * Retrieves and decrypts the key value for a given user identified by userId and identifier name.
-   * @param params - The parameters object
-   * @param params.userId - The unique identifier for the user
-   * @param params.name - The name associated with the key
-   * @returns The decrypted key value
-   * @throws Error if the key is not found or if there is a problem during key retrieval
-   * @description This function searches for a user's key in the database using their userId and name.
-   *              If found, it decrypts the value of the key and returns it. If no key is found, it throws
-   *              an error indicating that there is no user key available.
+   * @throws Error (JSON `NO_USER_KEY`) if the key is not found.
    */
   async function getUserKey(params: { userId: string; name: string }): Promise<string> {
     const { userId, name } = params;
-    const Key = mongoose.models.Key;
-    const keyValue = (await Key.findOne({ userId, name }).lean()) as {
-      value: string;
-    } | null;
-    if (!keyValue) {
+    const [row] = await getDb()
+      .select({ value: keys.value })
+      .from(keys)
+      .where(and(eq(keys.userId, userId), eq(keys.name, name)))
+      .limit(1);
+    if (!row) {
       throw new Error(
         JSON.stringify({
           type: ErrorTypes.NO_USER_KEY,
         }),
       );
     }
-    return await decrypt(keyValue.value);
+    return await decrypt(row.value);
   }
 
   /**
-   * Retrieves, decrypts, and parses the key values for a given user identified by userId and name.
-   * @param params - The parameters object
-   * @param params.userId - The unique identifier for the user
-   * @param params.name - The name associated with the key
-   * @returns The decrypted and parsed key values
-   * @throws Error if the key is invalid or if there is a problem during key value parsing
-   * @description This function retrieves a user's encrypted key using their userId and name, decrypts it,
-   *              and then attempts to parse the decrypted string into a JSON object. If the parsing fails,
-   *              it throws an error indicating that the user key is invalid.
+   * Retrieves, decrypts, and parses the JSON key values for a given user.
+   * @throws Error (JSON `INVALID_USER_KEY`) if the decrypted value is not valid JSON.
    */
   async function getUserKeyValues(params: {
     userId: string;
@@ -76,39 +84,28 @@ export function createKeyMethods(mongoose: typeof import('mongoose')): {
   }
 
   /**
-   * Retrieves the expiry information of a user's key identified by userId and name.
-   * @param params - The parameters object
-   * @param params.userId - The unique identifier for the user
-   * @param params.name - The name associated with the key
-   * @returns The expiry date of the key or null if the key doesn't exist
-   * @description This function fetches a user's key from the database using their userId and name and
-   *              returns its expiry date. If the key is not found, it returns null for the expiry date.
+   * Retrieves the expiry information of a user's key. Returns `{ expiresAt: null }` when the key
+   * does not exist, `'never'` when it exists without an expiry.
    */
   async function getUserKeyExpiry(params: {
     userId: string;
     name: string;
   }): Promise<{ expiresAt: Date | 'never' | null }> {
     const { userId, name } = params;
-    const Key = mongoose.models.Key;
-    const keyValue = (await Key.findOne({ userId, name }).lean()) as {
-      expiresAt?: Date;
-    } | null;
-    if (!keyValue) {
+    const [row] = await getDb()
+      .select({ expiresAt: keys.expiresAt })
+      .from(keys)
+      .where(and(eq(keys.userId, userId), eq(keys.name, name)))
+      .limit(1);
+    if (!row) {
       return { expiresAt: null };
     }
-    return { expiresAt: keyValue.expiresAt || 'never' };
+    return { expiresAt: row.expiresAt || 'never' };
   }
 
   /**
-   * Updates or inserts a new key for a given user identified by userId and name, with a specified value and expiry date.
-   * @param params - The parameters object
-   * @param params.userId - The unique identifier for the user
-   * @param params.name - The name associated with the key
-   * @param params.value - The value to be encrypted and stored as the key's value
-   * @param params.expiresAt - The expiry date for the key [optional]
-   * @returns The updated or newly inserted key document
-   * @description This function either updates an existing user key or inserts a new one into the database,
-   *              after encrypting the provided value. It sets the provided expiry date for the key (or unsets for no expiry).
+   * Upserts a user's key (unique on `(user_id, name, tenant_id)`), encrypting the value. A falsy
+   * `expiresAt` clears the expiry (SET NULL), mirroring the Mongo `$unset`.
    */
   async function updateUserKey(params: {
     userId: string;
@@ -117,37 +114,32 @@ export function createKeyMethods(mongoose: typeof import('mongoose')): {
     expiresAt?: Date | null;
   }): Promise<unknown> {
     const { userId, name, value, expiresAt = null } = params;
-    const Key = mongoose.models.Key;
     const encryptedValue = await encrypt(value);
-    const updateObject: { userId: string; name: string; value: string; expiresAt?: Date } = {
-      userId,
-      name,
-      value: encryptedValue,
-    };
-    const updateQuery: { $set: typeof updateObject; $unset?: { expiresAt: string } } = {
-      $set: updateObject,
-    };
-    if (expiresAt) {
-      updateObject.expiresAt = new Date(expiresAt);
-    } else {
-      updateQuery.$unset = { expiresAt: '' };
-    }
-    return await Key.findOneAndUpdate({ userId, name }, updateQuery, {
-      upsert: true,
-      new: true,
-    }).lean();
+    const expiration = expiresAt ? new Date(expiresAt) : null;
+
+    const [row] = await getDb()
+      .insert(keys)
+      .values({
+        userId,
+        name,
+        value: encryptedValue,
+        expiresAt: expiration,
+        tenantId: getInsertTenantId(),
+      })
+      .onConflictDoUpdate({
+        target: [keys.userId, keys.name, keys.tenantId],
+        set: {
+          value: encryptedValue,
+          expiresAt: expiration,
+        },
+      })
+      .returning();
+
+    return toKeyDoc(row);
   }
 
   /**
-   * Deletes a key or all keys for a given user identified by userId, optionally based on a specified name.
-   * @param params - The parameters object
-   * @param params.userId - The unique identifier for the user
-   * @param params.name - The name associated with the key to delete. If not provided and all is true, deletes all keys
-   * @param params.all - Whether to delete all keys for the user
-   * @returns The result of the deletion operation
-   * @description This function deletes a specific key or all keys for a user from the database.
-   *              If a name is provided and all is false, it deletes only the key with that name.
-   *              If all is true, it ignores the name and deletes all keys for the user.
+   * Deletes a single named key for a user, or all of a user's keys when `all` is set.
    */
   async function deleteUserKey(params: {
     userId: string;
@@ -155,11 +147,25 @@ export function createKeyMethods(mongoose: typeof import('mongoose')): {
     all?: boolean;
   }): Promise<unknown> {
     const { userId, name, all = false } = params;
-    const Key = mongoose.models.Key;
     if (all) {
-      return await Key.deleteMany({ userId });
+      const deleted = await getDb()
+        .delete(keys)
+        .where(eq(keys.userId, userId))
+        .returning({ id: keys.id });
+      return { deletedCount: deleted.length };
     }
-    return await Key.findOneAndDelete({ userId, name }).lean();
+
+    const conditions: SQL[] = [eq(keys.userId, userId)];
+    if (name !== undefined) {
+      conditions.push(eq(keys.name, name));
+    }
+
+    const [row] = await getDb()
+      .delete(keys)
+      .where(and(...conditions))
+      .returning();
+
+    return row ? toKeyDoc(row) : null;
   }
 
   return {

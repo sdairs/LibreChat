@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 import { TokenExchangeMethodEnum } from 'librechat-data-provider';
 import type { MCPOptions } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
@@ -23,8 +23,8 @@ function isStreamableHTTPOptions(
 /** Helper function to create test user objects */
 function createTestUser(overrides: Partial<IUser> = {}): IUser {
   return {
-    _id: new Types.ObjectId(),
-    id: new Types.ObjectId().toString(),
+    _id: new ObjectId(),
+    id: new ObjectId().toString(),
     username: 'testuser',
     email: 'test@example.com',
     name: 'Test User',
@@ -1772,7 +1772,7 @@ describe('processMCPEnv', () => {
   describe('dbSourced flag', () => {
     beforeEach(() => {
       process.env.TEST_API_KEY = 'test-api-key-value';
-      process.env.DATABASE_URL = 'mongodb://secret-host:27017/db';
+      process.env.DATABASE_URL = 'postgresql://secret-host:5432/db';
     });
 
     afterEach(() => {
@@ -2138,7 +2138,7 @@ describe('createSafeUser', () => {
   });
 
   it('falls back to _id (ObjectId) when the virtual id is absent', () => {
-    const objectId = new Types.ObjectId();
+    const objectId = new ObjectId();
     const user = { _id: objectId, email: 'lean@example.com' } as unknown as IUser;
 
     const safeUser = createSafeUser(user);
@@ -2156,7 +2156,7 @@ describe('createSafeUser', () => {
   });
 
   it('leaves a truthy id untouched and does not use _id', () => {
-    const objectId = new Types.ObjectId();
+    const objectId = new ObjectId();
     const user = { _id: objectId, id: 'real-id', email: 'user@example.com' } as unknown as IUser;
 
     const safeUser = createSafeUser(user);
@@ -2166,7 +2166,7 @@ describe('createSafeUser', () => {
   });
 
   it('replaces a falsy (empty-string) id with _id', () => {
-    const objectId = new Types.ObjectId();
+    const objectId = new ObjectId();
     const user = { _id: objectId, id: '', email: 'user@example.com' } as unknown as IUser;
 
     const safeUser = createSafeUser(user);

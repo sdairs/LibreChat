@@ -1,14 +1,13 @@
-import { Types } from 'mongoose';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
-import { logger, isValidObjectIdString } from '@librechat/data-schemas';
+import { logger, isUuidString } from '@librechat/data-schemas';
 import type {
   IUser,
   IConfig,
+  QueryFilter,
   AdminUserListItem,
   AdminUserSearchResult,
   UserDeleteResult,
 } from '@librechat/data-schemas';
-import type { FilterQuery } from 'mongoose';
 import type { Response } from 'express';
 import type { ServerRequest } from '~/types/http';
 import { parsePagination } from './pagination';
@@ -19,11 +18,11 @@ const USER_LIST_FIELDS = '_id name username email avatar role provider createdAt
 
 export interface AdminUsersDeps {
   findUsers: (
-    searchCriteria: FilterQuery<IUser>,
+    searchCriteria: QueryFilter<IUser>,
     fieldsToSelect?: string | string[] | null,
     options?: { limit?: number; offset?: number; sort?: Record<string, 1 | -1> },
   ) => Promise<IUser[]>;
-  countUsers: (filter?: FilterQuery<IUser>) => Promise<number>;
+  countUsers: (filter?: QueryFilter<IUser>) => Promise<number>;
   /**
    * Thin data-layer delete — removes the User document only.
    * Full cascade of user-owned resources (conversations, messages, files, tokens, etc.)
@@ -32,13 +31,10 @@ export interface AdminUsersDeps {
    * A future iteration should consolidate the full cascade into a shared service function.
    */
   deleteUserById: (userId: string) => Promise<UserDeleteResult>;
-  deleteConfig: (
-    principalType: PrincipalType,
-    principalId: string | Types.ObjectId,
-  ) => Promise<IConfig | null>;
+  deleteConfig: (principalType: PrincipalType, principalId: string) => Promise<IConfig | null>;
   deleteAclEntries: (filter: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
+    principalId: string;
   }) => Promise<void>;
 }
 
@@ -129,7 +125,7 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
     try {
       const { id } = req.params as { id: string };
 
-      if (!isValidObjectIdString(id)) {
+      if (!isUuidString(id)) {
         return res.status(400).json({ error: 'Invalid user ID format' });
       }
 
@@ -162,10 +158,9 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
         }
       }
 
-      const objectId = new Types.ObjectId(id);
       const cleanupResults = await Promise.allSettled([
         deleteConfig(PrincipalType.USER, id),
-        deleteAclEntries({ principalType: PrincipalType.USER, principalId: objectId }),
+        deleteAclEntries({ principalType: PrincipalType.USER, principalId: id }),
       ]);
       for (const r of cleanupResults) {
         if (r.status === 'rejected') {

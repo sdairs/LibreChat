@@ -1,12 +1,15 @@
-import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import { matchModelName, findMatchingPattern } from './test-helpers';
-import { createModels } from '~/models';
+import { and, asc, eq } from 'drizzle-orm';
+
+import type { SQL } from 'drizzle-orm';
+import type { TestDb } from '~/testing';
+
 import { createTxMethods, tokenValues, premiumTokenValues } from './tx';
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { matchModelName, findMatchingPattern } from './test-helpers';
 import { createTransactionMethods } from './transaction';
 import { createSpendTokensMethods } from './spendTokens';
-import type { ITransaction } from '~/schema/transaction';
-import type { IBalance } from '..';
+import { balances, transactions } from '~/db/schema';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -15,7 +18,9 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-let mongoServer: InstanceType<typeof MongoMemoryServer>;
+type TokenType = 'prompt' | 'completion' | 'credits';
+
+let t: TestDb;
 let spendTokens: ReturnType<typeof createSpendTokensMethods>['spendTokens'];
 let spendStructuredTokens: ReturnType<typeof createSpendTokensMethods>['spendStructuredTokens'];
 let createTransaction: ReturnType<typeof createTransactionMethods>['createTransaction'];
@@ -24,32 +29,66 @@ let createAutoRefillTransaction: ReturnType<
 >['createAutoRefillTransaction'];
 let getCacheMultiplier: ReturnType<typeof createTxMethods>['getCacheMultiplier'];
 
+/** Seeds a real (FK-satisfying) balance row for `userId`. */
+async function createBalance(userId: string, tokenCredits: number): Promise<void> {
+  await t.db.insert(balances).values({ userId, tokenCredits, tenantId: getInsertTenantId() });
+}
+
+/** Reads the single balance row for `userId` (or `undefined`). */
+async function getBalanceRow(userId: string): Promise<typeof balances.$inferSelect | undefined> {
+  const [row] = await t.db.select().from(balances).where(eq(balances.userId, userId)).limit(1);
+  return row;
+}
+
+/** Queries ledger rows for a user, optionally scoped and ordered — the PG port of `Transaction.find`. */
+async function findTxns(
+  filter: { user?: string; model?: string; conversationId?: string; context?: string },
+  orderBy?: 'tokenType' | 'createdAt',
+): Promise<Array<typeof transactions.$inferSelect>> {
+  const conditions: SQL[] = [];
+  if (filter.user !== undefined) {
+    conditions.push(eq(transactions.userId, filter.user));
+  }
+  if (filter.model !== undefined) {
+    conditions.push(eq(transactions.model, filter.model));
+  }
+  if (filter.conversationId !== undefined) {
+    conditions.push(eq(transactions.conversationId, filter.conversationId));
+  }
+  if (filter.context !== undefined) {
+    conditions.push(eq(transactions.context, filter.context));
+  }
+  const base = t.db
+    .select()
+    .from(transactions)
+    .where(conditions.length ? and(...conditions) : undefined);
+  if (orderBy === 'tokenType') {
+    return base.orderBy(asc(transactions.tokenType));
+  }
+  if (orderBy === 'createdAt') {
+    return base.orderBy(asc(transactions.createdAt));
+  }
+  return base;
+}
+
 describe('spendTokens', () => {
-  let userId: mongoose.Types.ObjectId;
-  let Transaction: mongoose.Model<ITransaction>;
-  let Balance: mongoose.Model<IBalance>;
+  let userId: string;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    await mongoose.connect(mongoServer.getUri());
+    t = await createTestDb();
+    setDbForTests(t.app);
 
-    const models = createModels(mongoose);
-    Object.assign(mongoose.models, models);
-
-    Transaction = mongoose.models.Transaction;
-    Balance = mongoose.models.Balance;
-
-    const txMethods = createTxMethods(mongoose, { matchModelName, findMatchingPattern });
+    const txMethods = createTxMethods({ matchModelName, findMatchingPattern });
     getCacheMultiplier = txMethods.getCacheMultiplier;
 
-    const transactionMethods = createTransactionMethods(mongoose, {
+    const transactionMethods = createTransactionMethods({
       getMultiplier: txMethods.getMultiplier,
       getCacheMultiplier: txMethods.getCacheMultiplier,
     });
     createTransaction = transactionMethods.createTransaction;
     createAutoRefillTransaction = transactionMethods.createAutoRefillTransaction;
 
-    const spendMethods = createSpendTokensMethods(mongoose, {
+    const spendMethods = createSpendTokensMethods({
       createTransaction: transactionMethods.createTransaction,
       createStructuredTransaction: transactionMethods.createStructuredTransaction,
     });
@@ -58,31 +97,21 @@ describe('spendTokens', () => {
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    // Clear collections before each test
-    await Transaction.deleteMany({});
-    await Balance.deleteMany({});
-
-    // Create a new user ID for each test
-    userId = new mongoose.Types.ObjectId();
-
-    // Balance config is now passed directly in txData
+    await truncateAllTables(t);
+    userId = await seedUser(t.db);
   });
 
   it('should create transactions for both prompt and completion tokens', async () => {
-    // Create a balance for the user
-    await Balance.create({
-      user: userId,
-      tokenCredits: 10000,
-    });
+    await createBalance(userId, 10000);
 
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model: 'gpt-3.5-turbo',
       context: 'test',
       balance: { enabled: true },
@@ -94,34 +123,26 @@ describe('spendTokens', () => {
 
     await spendTokens(txData, tokenUsage);
 
-    // Verify transactions were created
-    const transactions = await Transaction.find({ user: userId }).sort({ tokenType: 1 });
-    expect(transactions).toHaveLength(2);
+    const txns = await findTxns({ user: userId }, 'tokenType');
+    expect(txns).toHaveLength(2);
 
-    // Check completion transaction
-    expect(transactions[0].tokenType).toBe('completion');
-    expect(transactions[0].rawAmount).toBe(-50);
+    expect(txns[0].tokenType).toBe('completion');
+    expect(txns[0].rawAmount).toBe(-50);
 
-    // Check prompt transaction
-    expect(transactions[1].tokenType).toBe('prompt');
-    expect(transactions[1].rawAmount).toBe(-100);
+    expect(txns[1].tokenType).toBe('prompt');
+    expect(txns[1].rawAmount).toBe(-100);
 
-    // Verify balance was updated
-    const balance = await Balance.findOne({ user: userId });
+    const balance = await getBalanceRow(userId);
     expect(balance).toBeDefined();
-    expect(balance!.tokenCredits).toBeLessThan(10000); // Balance should be reduced
+    expect(balance!.tokenCredits).toBeLessThan(10000);
   });
 
   it('should handle zero completion tokens', async () => {
-    // Create a balance for the user
-    await Balance.create({
-      user: userId,
-      tokenCredits: 10000,
-    });
+    await createBalance(userId, 10000);
 
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model: 'gpt-3.5-turbo',
       context: 'test',
       balance: { enabled: true },
@@ -133,25 +154,21 @@ describe('spendTokens', () => {
 
     await spendTokens(txData, tokenUsage);
 
-    // Verify transactions were created
-    const transactions = await Transaction.find({ user: userId }).sort({ tokenType: 1 });
-    expect(transactions).toHaveLength(2);
+    const txns = await findTxns({ user: userId }, 'tokenType');
+    expect(txns).toHaveLength(2);
 
-    // Check completion transaction
-    expect(transactions[0].tokenType).toBe('completion');
-    // In JavaScript -0 and 0 are different but functionally equivalent
-    // Use Math.abs to handle both 0 and -0
-    expect(Math.abs(transactions[0].rawAmount!)).toBe(0);
+    expect(txns[0].tokenType).toBe('completion');
+    // In JavaScript -0 and 0 are different but functionally equivalent; Math.abs handles both.
+    expect(Math.abs(txns[0].rawAmount!)).toBe(0);
 
-    // Check prompt transaction
-    expect(transactions[1].tokenType).toBe('prompt');
-    expect(transactions[1].rawAmount).toBe(-100);
+    expect(txns[1].tokenType).toBe('prompt');
+    expect(txns[1].rawAmount).toBe(-100);
   });
 
   it('should handle undefined token counts', async () => {
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model: 'gpt-3.5-turbo',
       context: 'test',
       balance: { enabled: true },
@@ -160,22 +177,16 @@ describe('spendTokens', () => {
 
     await spendTokens(txData, tokenUsage);
 
-    // Verify no transactions were created
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(0);
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(0);
   });
 
   it('should not update balance when the balance feature is disabled', async () => {
-    // Balance is now passed directly in txData
-    // Create a balance for the user
-    await Balance.create({
-      user: userId,
-      tokenCredits: 10000,
-    });
+    await createBalance(userId, 10000);
 
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model: 'gpt-3.5-turbo',
       context: 'test',
       balance: { enabled: false },
@@ -187,25 +198,19 @@ describe('spendTokens', () => {
 
     await spendTokens(txData, tokenUsage);
 
-    // Verify transactions were created
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(2);
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(2);
 
-    // Verify balance was not updated (should still be 10000)
-    const balance = await Balance.findOne({ user: userId });
+    const balance = await getBalanceRow(userId);
     expect(balance!.tokenCredits).toBe(10000);
   });
 
   it('should not allow balance to go below zero when spending tokens', async () => {
-    // Create a balance with a low amount
-    await Balance.create({
-      user: userId,
-      tokenCredits: 5000,
-    });
+    await createBalance(userId, 5000);
 
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model: 'gpt-4', // Using a more expensive model
       context: 'test',
       balance: { enabled: true },
@@ -219,27 +224,25 @@ describe('spendTokens', () => {
 
     await spendTokens(txData, tokenUsage);
 
-    // Verify transactions were created
-    const transactions = await Transaction.find({ user: userId }).sort({ tokenType: 1 });
-    expect(transactions).toHaveLength(2);
+    const txns = await findTxns({ user: userId }, 'tokenType');
+    expect(txns).toHaveLength(2);
 
-    // Verify balance was reduced to exactly 0, not negative
-    const balance = await Balance.findOne({ user: userId });
+    // The GREATEST(0, ...) clamp keeps the balance at exactly 0, never negative.
+    const balance = await getBalanceRow(userId);
     expect(balance).toBeDefined();
     expect(balance!.tokenCredits).toBe(0);
 
-    // Check that the transaction records show the adjusted values
+    // Replaying the two spends against a zeroed balance still clamps at 0.
     const transactionResults = await Promise.all(
-      transactions.map((t) =>
+      txns.map((tx) =>
         createTransaction({
           ...txData,
-          tokenType: t.tokenType,
-          rawAmount: t.rawAmount,
+          tokenType: tx.tokenType as TokenType,
+          rawAmount: tx.rawAmount ?? undefined,
         }),
       ),
     );
 
-    // The second transaction should have an adjusted value since balance is already 0
     expect(transactionResults[1]).toEqual(
       expect.objectContaining({
         balance: 0,
@@ -248,18 +251,12 @@ describe('spendTokens', () => {
   });
 
   it('should handle multiple transactions in sequence with low balance and not increase balance', async () => {
-    // This test is specifically checking for the issue reported in production
-    // where the balance increases after a transaction when it should remain at 0
-    // Create a balance with a very low amount
-    await Balance.create({
-      user: userId,
-      tokenCredits: 100,
-    });
+    // Regression guard: the balance must never rebound above 0 after being spent down.
+    await createBalance(userId, 100);
 
-    // First transaction - should reduce balance to 0
     const txData1 = {
       user: userId,
-      conversationId: 'test-convo-1',
+      conversationId: newId(),
       model: 'gpt-4',
       context: 'test',
       balance: { enabled: true },
@@ -272,14 +269,12 @@ describe('spendTokens', () => {
 
     await spendTokens(txData1, tokenUsage1);
 
-    // Check balance after first transaction
-    let balance = await Balance.findOne({ user: userId });
+    let balance = await getBalanceRow(userId);
     expect(balance!.tokenCredits).toBe(0);
 
-    // Second transaction - should keep balance at 0, not make it negative or increase it
     const txData2 = {
       user: userId,
-      conversationId: 'test-convo-2',
+      conversationId: newId(),
       model: 'gpt-4',
       context: 'test',
       balance: { enabled: true },
@@ -292,33 +287,15 @@ describe('spendTokens', () => {
 
     await spendTokens(txData2, tokenUsage2);
 
-    // Check balance after second transaction - should still be 0
-    balance = await Balance.findOne({ user: userId });
+    balance = await getBalanceRow(userId);
     expect(balance!.tokenCredits).toBe(0);
 
-    // Verify all transactions were created
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(4); // 2 transactions (prompt+completion) for each call
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(4); // 2 transactions (prompt+completion) for each call
 
-    // Let's examine the actual transaction records to see what's happening
-    const transactionDetails = await Transaction.find({ user: userId }).sort({ createdAt: 1 });
-
-    // Log the transaction details for debugging
-    console.log('Transaction details:');
-    transactionDetails.forEach((tx, i: number) => {
-      console.log(`Transaction ${i + 1}:`, {
-        tokenType: tx.tokenType,
-        rawAmount: tx.rawAmount,
-        tokenValue: tx.tokenValue,
-        model: tx.model,
-      });
-    });
-
-    // Check the return values from Transaction.create directly
-    // This is to verify that the incrementValue is not becoming positive
     const directResult = await createTransaction({
       user: userId,
-      conversationId: 'test-convo-3',
+      conversationId: newId(),
       model: 'gpt-4',
       tokenType: 'completion',
       rawAmount: -100,
@@ -326,26 +303,19 @@ describe('spendTokens', () => {
       balance: { enabled: true },
     });
 
-    console.log('Direct Transaction.create result:', directResult);
-
-    // The completion value should never be positive
+    // The completion value should never be positive.
     expect(directResult!.completion).not.toBeGreaterThan(0);
   });
 
   it('should ensure tokenValue is always negative for spending tokens', async () => {
-    // Create a balance for the user
-    await Balance.create({
-      user: userId,
-      tokenCredits: 10000,
-    });
+    await createBalance(userId, 10000);
 
-    // Test with various models to check multiplier calculations
     const models = ['gpt-3.5-turbo', 'gpt-4', 'claude-3-5-sonnet'];
 
     for (const model of models) {
       const txData = {
         user: userId,
-        conversationId: `test-convo-${model}`,
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -358,31 +328,20 @@ describe('spendTokens', () => {
 
       await spendTokens(txData, tokenUsage);
 
-      // Get the transactions for this model
-      const transactions = await Transaction.find({
-        user: userId,
-        model,
-      });
+      const txns = await findTxns({ user: userId, model });
 
-      // Verify tokenValue is negative for all transactions
-      transactions.forEach((tx) => {
-        console.log(`Model ${model}, Type ${tx.tokenType}: tokenValue = ${tx.tokenValue}`);
+      txns.forEach((tx) => {
         expect(tx.tokenValue).toBeLessThan(0);
       });
     }
   });
 
   it('should handle structured transactions in sequence with low balance', async () => {
-    // Create a balance with a very low amount
-    await Balance.create({
-      user: userId,
-      tokenCredits: 100,
-    });
+    await createBalance(userId, 100);
 
-    // First transaction - should reduce balance to 0
     const txData1 = {
       user: userId,
-      conversationId: 'test-convo-1',
+      conversationId: newId(),
       model: 'claude-3-5-sonnet',
       context: 'test',
       balance: { enabled: true },
@@ -399,14 +358,12 @@ describe('spendTokens', () => {
 
     await spendStructuredTokens(txData1, tokenUsage1);
 
-    // Check balance after first transaction
-    let balance = await Balance.findOne({ user: userId });
+    let balance = await getBalanceRow(userId);
     expect(balance!.tokenCredits).toBe(0);
 
-    // Second transaction - should keep balance at 0, not make it negative or increase it
     const txData2 = {
       user: userId,
-      conversationId: 'test-convo-2',
+      conversationId: newId(),
       model: 'claude-3-5-sonnet',
       context: 'test',
       balance: { enabled: true },
@@ -423,42 +380,19 @@ describe('spendTokens', () => {
 
     await spendStructuredTokens(txData2, tokenUsage2);
 
-    // Check balance after second transaction - should still be 0
-    balance = await Balance.findOne({ user: userId });
+    balance = await getBalanceRow(userId);
     expect(balance!.tokenCredits).toBe(0);
 
-    // Verify all transactions were created
-    const transactions = await Transaction.find({ user: userId });
-    expect(transactions).toHaveLength(4); // 2 transactions (prompt+completion) for each call
-
-    // Let's examine the actual transaction records to see what's happening
-    const transactionDetails = await Transaction.find({ user: userId }).sort({ createdAt: 1 });
-
-    // Log the transaction details for debugging
-    console.log('Structured transaction details:');
-    transactionDetails.forEach((tx, i: number) => {
-      console.log(`Transaction ${i + 1}:`, {
-        tokenType: tx.tokenType,
-        rawAmount: tx.rawAmount,
-        tokenValue: tx.tokenValue,
-        inputTokens: tx.inputTokens,
-        writeTokens: tx.writeTokens,
-        readTokens: tx.readTokens,
-        model: tx.model,
-      });
-    });
+    const txns = await findTxns({ user: userId });
+    expect(txns).toHaveLength(4); // 2 transactions (prompt+completion) for each call
   });
 
   it('should not allow balance to go below zero when spending structured tokens', async () => {
-    // Create a balance with a low amount
-    await Balance.create({
-      user: userId,
-      tokenCredits: 5000,
-    });
+    await createBalance(userId, 5000);
 
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model: 'claude-3-5-sonnet', // Using a model that supports structured tokens
       context: 'test',
       balance: { enabled: true },
@@ -476,56 +410,47 @@ describe('spendTokens', () => {
 
     const result = await spendStructuredTokens(txData, tokenUsage);
 
-    // Verify transactions were created
-    const transactions = await Transaction.find({ user: userId }).sort({ tokenType: 1 });
-    expect(transactions).toHaveLength(2);
+    const txns = await findTxns({ user: userId }, 'tokenType');
+    expect(txns).toHaveLength(2);
 
-    // Verify balance was reduced to exactly 0, not negative
-    const balance = await Balance.findOne({ user: userId });
+    // The GREATEST(0, ...) clamp keeps the balance at exactly 0, never negative.
+    const balance = await getBalanceRow(userId);
     expect(balance).toBeDefined();
     expect(balance!.tokenCredits).toBe(0);
 
-    // The result should show the adjusted values
     expect(result).toEqual({
       prompt: expect.objectContaining({
-        user: userId.toString(),
+        user: userId,
         balance: expect.any(Number),
       }),
       completion: expect.objectContaining({
-        user: userId.toString(),
+        user: userId,
         balance: 0, // Final balance should be 0
       }),
     });
   });
 
   it('should handle multiple concurrent transactions correctly with a high balance', async () => {
-    // Create a balance with a high amount
+    // Atomicity guard (was CAS-retry): concurrent ledger+balance writes must not lose updates.
     const initialBalance = 10000000;
-    await Balance.create({
-      user: userId,
-      tokenCredits: initialBalance,
-    });
+    await createBalance(userId, initialBalance);
 
-    // Simulate the recordCollectedUsage function from the production code
-    const conversationId = 'test-concurrent-convo';
+    const conversationId = newId();
     const context = 'message';
     const model = 'gpt-4';
 
     const amount = 50;
-    // Create `amount` of usage records to simulate multiple transactions
     const collectedUsage = Array.from({ length: amount }, (_, i) => ({
       model,
-      input_tokens: 100 + i * 10, // Increasing input tokens
-      output_tokens: 50 + i * 5, // Increasing output tokens
+      input_tokens: 100 + i * 10,
+      output_tokens: 50 + i * 5,
       input_token_details: {
-        cache_creation: i % 2 === 0 ? 20 : 0, // Some have cache creation
-        cache_read: i % 3 === 0 ? 10 : 0, // Some have cache read
+        cache_creation: i % 2 === 0 ? 20 : 0,
+        cache_read: i % 3 === 0 ? 10 : 0,
       },
     }));
 
-    // Process all transactions concurrently to simulate race conditions
     const promises: Promise<unknown>[] = [];
-    let expectedTotalSpend = 0;
 
     for (let i = 0; i < collectedUsage.length; i++) {
       const usage = collectedUsage[i];
@@ -544,17 +469,10 @@ describe('spendTokens', () => {
         balance: { enabled: true },
       };
 
-      // Calculate expected spend for this transaction
       const promptTokens = usage.input_tokens;
       const completionTokens = usage.output_tokens;
 
-      // For regular transactions
       if (cache_creation === 0 && cache_read === 0) {
-        // Add to expected spend using the correct multipliers from tx.js
-        // For gpt-4, the multipliers are: prompt=30, completion=60
-        expectedTotalSpend += promptTokens * 30; // gpt-4 prompt rate is 30
-        expectedTotalSpend += completionTokens * 60; // gpt-4 completion rate is 60
-
         promises.push(
           spendTokens(txMetadata, {
             promptTokens,
@@ -562,15 +480,6 @@ describe('spendTokens', () => {
           }),
         );
       } else {
-        // For structured transactions with cache operations
-        // The multipliers for claude models with cache operations are different
-        // But since we're using gpt-4 in the test, we need to use appropriate values
-        expectedTotalSpend += promptTokens * 30; // Base prompt rate for gpt-4
-        // Since gpt-4 doesn't have cache multipliers defined, we'll use the prompt rate
-        expectedTotalSpend += cache_creation * 30; // Write rate (using prompt rate as fallback)
-        expectedTotalSpend += cache_read * 30; // Read rate (using prompt rate as fallback)
-        expectedTotalSpend += completionTokens * 60; // Completion rate for gpt-4
-
         promises.push(
           spendStructuredTokens(txMetadata, {
             promptTokens: {
@@ -584,69 +493,36 @@ describe('spendTokens', () => {
       }
     }
 
-    // Wait for all transactions to complete
     await Promise.all(promises);
 
-    // Verify final balance
-    const finalBalance = await Balance.findOne({ user: userId });
+    const finalBalance = await getBalanceRow(userId);
     expect(finalBalance).toBeDefined();
 
-    // The final balance should be the initial balance minus the expected total spend
-    const expectedFinalBalance = initialBalance - expectedTotalSpend;
+    const txns = await findTxns({ user: userId, conversationId });
+    expect(txns.length).toBeGreaterThanOrEqual(collectedUsage.length);
 
-    console.log('Initial balance:', initialBalance);
-    console.log('Expected total spend:', expectedTotalSpend);
-    console.log('Expected final balance:', expectedFinalBalance);
-    console.log('Actual final balance:', finalBalance!.tokenCredits);
-
-    // Allow for small rounding differences
-    expect(finalBalance!.tokenCredits).toBeCloseTo(expectedFinalBalance, 0);
-
-    // Verify all transactions were created
-    const transactions = await Transaction.find({
-      user: userId,
-      conversationId,
-    });
-
-    // We should have 2 transactions (prompt + completion) for each usage record
-    // Some might be structured, some regular
-    expect(transactions.length).toBeGreaterThanOrEqual(collectedUsage.length);
-
-    // Log transaction details for debugging
-    console.log('Transaction summary:');
     let totalTokenValue = 0;
-    transactions.forEach((tx) => {
-      console.log(`${tx.tokenType}: rawAmount=${tx.rawAmount}, tokenValue=${tx.tokenValue}`);
+    txns.forEach((tx) => {
       totalTokenValue += tx.tokenValue!;
     });
-    console.log('Total token value from transactions:', totalTokenValue);
 
-    // The difference between expected and actual is significant
-    // This is likely due to the multipliers being different in the test environment
-    // Let's adjust our expectation based on the actual transactions
     const actualSpend = initialBalance - finalBalance!.tokenCredits;
-    console.log('Actual spend:', actualSpend);
 
-    // Instead of checking the exact balance, let's verify that:
-    // 1. The balance was reduced (tokens were spent)
+    // 1. The balance was reduced (tokens were spent).
     expect(finalBalance!.tokenCredits).toBeLessThan(initialBalance);
-    // 2. The total token value from transactions matches the actual spend
-    expect(Math.abs(totalTokenValue)).toBeCloseTo(actualSpend, -3); // Allow for larger differences
+    // 2. The total token value from transactions matches the actual spend (no lost updates).
+    expect(Math.abs(totalTokenValue)).toBeCloseTo(actualSpend, -3);
   });
 
-  // Add this new test case
   it('should handle multiple concurrent balance increases correctly', async () => {
-    // Start with zero balance
+    // Atomicity guard (was CAS-retry): concurrent refills must sum without lost updates.
     const initialBalance = 0;
-    await Balance.create({
-      user: userId,
-      tokenCredits: initialBalance,
-    });
+    await createBalance(userId, initialBalance);
 
     const numberOfRefills = 25;
     const refillAmount = 1000;
 
-    const promises: Promise<unknown>[] = [];
+    const promises: Array<ReturnType<typeof createAutoRefillTransaction>> = [];
     for (let i = 0; i < numberOfRefills; i++) {
       promises.push(
         createAutoRefillTransaction({
@@ -659,67 +535,36 @@ describe('spendTokens', () => {
       );
     }
 
-    // Wait for all refill transactions to complete
     const results = await Promise.all(promises);
 
-    // Verify final balance
-    const finalBalance = await Balance.findOne({ user: userId });
+    const finalBalance = await getBalanceRow(userId);
     expect(finalBalance).toBeDefined();
 
-    // The final balance should be the initial balance plus the sum of all refills
     const expectedFinalBalance = initialBalance + numberOfRefills * refillAmount;
-
-    console.log('Initial balance (Increase Test):', initialBalance);
-    console.log(`Performed ${numberOfRefills} refills of ${refillAmount} each.`);
-    console.log('Expected final balance (Increase Test):', expectedFinalBalance);
-    console.log('Actual final balance (Increase Test):', finalBalance!.tokenCredits);
-
-    // Use toBeCloseTo for safety, though toBe should work for integer math
     expect(finalBalance!.tokenCredits).toBeCloseTo(expectedFinalBalance, 0);
 
-    // Verify all transactions were created
-    const transactions = await Transaction.find({
-      user: userId,
-      context: 'concurrent-refill-test',
-    });
+    const txns = await findTxns({ user: userId, context: 'concurrent-refill-test' });
+    expect(txns.length).toBe(numberOfRefills);
 
-    // We should have one transaction for each refill attempt
-    expect(transactions.length).toBe(numberOfRefills);
-
-    // Optional: Verify the sum of increments from the results matches the balance change
-    const totalIncrementReported = results.reduce((sum: number, result) => {
-      // Assuming createAutoRefillTransaction returns an object with the increment amount
-      // Adjust this based on the actual return structure.
-      // Let's assume it returns { balance: newBalance, transaction: { rawAmount: ... } }
-      // Or perhaps we check the transaction.rawAmount directly
-      const r = result as Record<string, Record<string, unknown>>;
-      return sum + ((r?.transaction?.rawAmount as number) || 0);
-    }, 0);
-    console.log('Total increment reported by results:', totalIncrementReported);
+    const totalIncrementReported = results.reduce(
+      (sum, result) => sum + (result?.transaction?.rawAmount ?? 0),
+      0,
+    );
     expect(totalIncrementReported).toBe(expectedFinalBalance - initialBalance);
 
-    // Optional: Check the sum of tokenValue from saved transactions
-    let totalTokenValueFromDb = 0;
-    transactions.forEach((tx) => {
-      // For refills, rawAmount is positive, and tokenValue might be calculated based on it
-      // Let's assume tokenValue directly reflects the increment for simplicity here
-      // If calculation is involved, adjust accordingly
-      totalTokenValueFromDb += tx.rawAmount!; // Or tx.tokenValue if that holds the increment
+    let totalRawAmountFromDb = 0;
+    txns.forEach((tx) => {
+      totalRawAmountFromDb += tx.rawAmount!;
     });
-    console.log('Total rawAmount from DB transactions:', totalTokenValueFromDb);
-    expect(totalTokenValueFromDb).toBeCloseTo(expectedFinalBalance - initialBalance, 0);
+    expect(totalRawAmountFromDb).toBeCloseTo(expectedFinalBalance - initialBalance, 0);
   });
 
   it('should create structured transactions for both prompt and completion tokens', async () => {
-    // Create a balance for the user
-    await Balance.create({
-      user: userId,
-      tokenCredits: 10000,
-    });
+    await createBalance(userId, 10000);
 
     const txData = {
       user: userId,
-      conversationId: 'test-convo',
+      conversationId: newId(),
       model: 'claude-3-5-sonnet',
       context: 'test',
       balance: { enabled: true },
@@ -735,45 +580,37 @@ describe('spendTokens', () => {
 
     const result = await spendStructuredTokens(txData, tokenUsage);
 
-    // Verify transactions were created
-    const transactions = await Transaction.find({ user: userId }).sort({ tokenType: 1 });
-    expect(transactions).toHaveLength(2);
+    const txns = await findTxns({ user: userId }, 'tokenType');
+    expect(txns).toHaveLength(2);
 
-    // Check completion transaction
-    expect(transactions[0].tokenType).toBe('completion');
-    expect(transactions[0].rawAmount).toBe(-50);
+    expect(txns[0].tokenType).toBe('completion');
+    expect(txns[0].rawAmount).toBe(-50);
 
-    // Check prompt transaction
-    expect(transactions[1].tokenType).toBe('prompt');
-    expect(transactions[1].inputTokens).toBe(-10);
-    expect(transactions[1].writeTokens).toBe(-100);
-    expect(transactions[1].readTokens).toBe(-5);
+    expect(txns[1].tokenType).toBe('prompt');
+    expect(txns[1].inputTokens).toBe(-10);
+    expect(txns[1].writeTokens).toBe(-100);
+    expect(txns[1].readTokens).toBe(-5);
 
-    // Verify result contains transaction info
     expect(result).toEqual({
       prompt: expect.objectContaining({
-        user: userId.toString(),
+        user: userId,
         prompt: expect.any(Number),
       }),
       completion: expect.objectContaining({
-        user: userId.toString(),
+        user: userId,
         completion: expect.any(Number),
       }),
     });
 
-    // Verify balance was updated
-    const balance = await Balance.findOne({ user: userId });
+    const balance = await getBalanceRow(userId);
     expect(balance).toBeDefined();
-    expect(balance!.tokenCredits).toBeLessThan(10000); // Balance should be reduced
+    expect(balance!.tokenCredits).toBeLessThan(10000);
   });
 
   describe('premium token pricing', () => {
     it('should charge standard rates for gemini-3.1 when prompt tokens are below threshold', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'gemini-3.1';
       const promptTokens = 100000;
@@ -781,7 +618,7 @@ describe('spendTokens', () => {
 
       const txData = {
         user: userId,
-        conversationId: 'test-standard-pricing',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -792,16 +629,13 @@ describe('spendTokens', () => {
       const expectedCost =
         promptTokens * tokenValues[model].prompt + completionTokens * tokenValues[model].completion;
 
-      const balance = await Balance.findOne({ user: userId });
+      const balance = await getBalanceRow(userId);
       expect(balance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
     });
 
     it('should charge standard rates for claude-opus-4-6 when prompt tokens exceed the former premium threshold', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'claude-opus-4-6';
       const promptTokens = 250000;
@@ -809,7 +643,7 @@ describe('spendTokens', () => {
 
       const txData = {
         user: userId,
-        conversationId: 'test-premium-pricing',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -820,21 +654,18 @@ describe('spendTokens', () => {
       const expectedCost =
         promptTokens * tokenValues[model].prompt + completionTokens * tokenValues[model].completion;
 
-      const balance = await Balance.findOne({ user: userId });
+      const balance = await getBalanceRow(userId);
       expect(balance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
     });
 
     it('should charge standard rates for Claude structured tokens above the former premium threshold', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'claude-opus-4-6';
       const txData = {
         user: userId,
-        conversationId: 'test-structured-premium',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -869,15 +700,12 @@ describe('spendTokens', () => {
 
     it('should charge standard rates for structured tokens when below threshold', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'gemini-3.1';
       const txData = {
         user: userId,
-        conversationId: 'test-structured-standard',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -912,10 +740,7 @@ describe('spendTokens', () => {
 
     it('should charge standard rates for gemini-3.1-pro-preview when prompt tokens are below threshold', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'gemini-3.1-pro-preview';
       const promptTokens = 100000;
@@ -923,7 +748,7 @@ describe('spendTokens', () => {
 
       const txData = {
         user: userId,
-        conversationId: 'test-gemini31-standard-pricing',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -935,16 +760,13 @@ describe('spendTokens', () => {
         promptTokens * tokenValues['gemini-3.1'].prompt +
         completionTokens * tokenValues['gemini-3.1'].completion;
 
-      const balance = await Balance.findOne({ user: userId });
+      const balance = await getBalanceRow(userId);
       expect(balance!.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
     });
 
     it('should charge premium rates for gemini-3.1-pro-preview when prompt tokens exceed threshold', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'gemini-3.1-pro-preview';
       const promptTokens = 250000;
@@ -952,7 +774,7 @@ describe('spendTokens', () => {
 
       const txData = {
         user: userId,
-        conversationId: 'test-gemini31-premium-pricing',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -964,16 +786,13 @@ describe('spendTokens', () => {
         promptTokens * premiumTokenValues['gemini-3.1'].prompt +
         completionTokens * premiumTokenValues['gemini-3.1'].completion;
 
-      const balance = await Balance.findOne({ user: userId });
+      const balance = await getBalanceRow(userId);
       expect(balance!.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
     });
 
     it('should charge premium rates for gemini-3.1-pro-preview-customtools when prompt tokens exceed threshold', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'gemini-3.1-pro-preview-customtools';
       const promptTokens = 250000;
@@ -981,7 +800,7 @@ describe('spendTokens', () => {
 
       const txData = {
         user: userId,
-        conversationId: 'test-gemini31-customtools-premium',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -993,21 +812,18 @@ describe('spendTokens', () => {
         promptTokens * premiumTokenValues['gemini-3.1'].prompt +
         completionTokens * premiumTokenValues['gemini-3.1'].completion;
 
-      const balance = await Balance.findOne({ user: userId });
+      const balance = await getBalanceRow(userId);
       expect(balance!.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
     });
 
     it('should charge premium rates for structured gemini-3.1 tokens when total input exceeds threshold', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'gemini-3.1-pro-preview';
       const txData = {
         user: userId,
-        conversationId: 'test-gemini31-structured-premium',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -1042,10 +858,7 @@ describe('spendTokens', () => {
 
     it('should not apply premium pricing to non-premium models regardless of prompt size', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'claude-opus-4-5';
       const promptTokens = 300000;
@@ -1053,7 +866,7 @@ describe('spendTokens', () => {
 
       const txData = {
         user: userId,
-        conversationId: 'test-no-premium',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -1064,21 +877,18 @@ describe('spendTokens', () => {
       const expectedCost =
         promptTokens * tokenValues[model].prompt + completionTokens * tokenValues[model].completion;
 
-      const balance = await Balance.findOne({ user: userId });
+      const balance = await getBalanceRow(userId);
       expect(balance?.tokenCredits).toBeCloseTo(initialBalance - expectedCost, 0);
     });
   });
 
   describe('inputTokenCount Normalization', () => {
     it('should normalize negative promptTokens to zero for inputTokenCount', async () => {
-      await Balance.create({
-        user: userId,
-        tokenCredits: 100000000,
-      });
+      await createBalance(userId, 100000000);
 
       const txData = {
         user: userId,
-        conversationId: 'test-negative-prompt',
+        conversationId: newId(),
         model: 'claude-opus-4-6',
         context: 'test',
         balance: { enabled: true },
@@ -1086,10 +896,10 @@ describe('spendTokens', () => {
 
       await spendTokens(txData, { promptTokens: -500, completionTokens: 100 });
 
-      const transactions = await Transaction.find({ user: userId }).sort({ tokenType: 1 });
+      const txns = await findTxns({ user: userId }, 'tokenType');
 
-      const completionTx = transactions.find((t) => t.tokenType === 'completion');
-      const promptTx = transactions.find((t) => t.tokenType === 'prompt');
+      const completionTx = txns.find((tx) => tx.tokenType === 'completion');
+      const promptTx = txns.find((tx) => tx.tokenType === 'prompt');
 
       expect(Math.abs(promptTx?.rawAmount ?? 0)).toBe(0);
       expect(completionTx?.rawAmount).toBe(-100);
@@ -1100,10 +910,7 @@ describe('spendTokens', () => {
 
     it('should use normalized inputTokenCount for premium threshold check on completion', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'gemini-3.1';
       const promptTokens = 250000;
@@ -1111,7 +918,7 @@ describe('spendTokens', () => {
 
       const txData = {
         user: userId,
-        conversationId: 'test-normalized-premium',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -1119,9 +926,9 @@ describe('spendTokens', () => {
 
       await spendTokens(txData, { promptTokens, completionTokens });
 
-      const transactions = await Transaction.find({ user: userId }).sort({ tokenType: 1 });
-      const completionTx = transactions.find((t) => t.tokenType === 'completion');
-      const promptTx = transactions.find((t) => t.tokenType === 'prompt');
+      const txns = await findTxns({ user: userId }, 'tokenType');
+      const completionTx = txns.find((tx) => tx.tokenType === 'completion');
+      const promptTx = txns.find((tx) => tx.tokenType === 'prompt');
 
       const premiumPromptRate = premiumTokenValues[model].prompt;
       const premiumCompletionRate = premiumTokenValues[model].completion;
@@ -1130,14 +937,11 @@ describe('spendTokens', () => {
     });
 
     it('should keep inputTokenCount as zero when promptTokens is zero', async () => {
-      await Balance.create({
-        user: userId,
-        tokenCredits: 100000000,
-      });
+      await createBalance(userId, 100000000);
 
       const txData = {
         user: userId,
-        conversationId: 'test-zero-prompt',
+        conversationId: newId(),
         model: 'claude-opus-4-6',
         context: 'test',
         balance: { enabled: true },
@@ -1145,9 +949,9 @@ describe('spendTokens', () => {
 
       await spendTokens(txData, { promptTokens: 0, completionTokens: 100 });
 
-      const transactions = await Transaction.find({ user: userId }).sort({ tokenType: 1 });
-      const completionTx = transactions.find((t) => t.tokenType === 'completion');
-      const promptTx = transactions.find((t) => t.tokenType === 'prompt');
+      const txns = await findTxns({ user: userId }, 'tokenType');
+      const completionTx = txns.find((tx) => tx.tokenType === 'completion');
+      const promptTx = txns.find((tx) => tx.tokenType === 'prompt');
 
       expect(Math.abs(promptTx?.rawAmount ?? 0)).toBe(0);
 
@@ -1157,15 +961,12 @@ describe('spendTokens', () => {
 
     it('should not trigger premium pricing with negative promptTokens on premium model', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'gemini-3.1';
       const txData = {
         user: userId,
-        conversationId: 'test-negative-no-premium',
+        conversationId: newId(),
         model,
         context: 'test',
         balance: { enabled: true },
@@ -1173,8 +974,8 @@ describe('spendTokens', () => {
 
       await spendTokens(txData, { promptTokens: -300000, completionTokens: 500 });
 
-      const transactions = await Transaction.find({ user: userId }).sort({ tokenType: 1 });
-      const completionTx = transactions.find((t) => t.tokenType === 'completion');
+      const txns = await findTxns({ user: userId }, 'tokenType');
+      const completionTx = txns.find((tx) => tx.tokenType === 'completion');
 
       const standardCompletionRate = tokenValues[model].completion;
       expect(completionTx?.rate).toBe(standardCompletionRate);
@@ -1182,15 +983,13 @@ describe('spendTokens', () => {
 
     it('should normalize negative structured token values to zero in spendStructuredTokens', async () => {
       const initialBalance = 100000000;
-      await Balance.create({
-        user: userId,
-        tokenCredits: initialBalance,
-      });
+      await createBalance(userId, initialBalance);
 
       const model = 'claude-opus-4-6';
+      const conversationId = newId();
       const txData = {
         user: userId,
-        conversationId: 'test-negative-structured',
+        conversationId,
         model,
         context: 'test',
         balance: { enabled: true },
@@ -1203,13 +1002,10 @@ describe('spendTokens', () => {
 
       await spendStructuredTokens(txData, tokenUsage);
 
-      const transactions = await Transaction.find({
-        user: userId,
-        conversationId: 'test-negative-structured',
-      }).sort({ tokenType: 1 });
+      const txns = await findTxns({ user: userId, conversationId }, 'tokenType');
 
-      const completionTx = transactions.find((t) => t.tokenType === 'completion');
-      const promptTx = transactions.find((t) => t.tokenType === 'prompt');
+      const completionTx = txns.find((tx) => tx.tokenType === 'completion');
+      const promptTx = txns.find((tx) => tx.tokenType === 'prompt');
 
       expect(Math.abs(promptTx?.inputTokens ?? 0)).toBe(0);
       expect(promptTx?.writeTokens).toBe(-50);

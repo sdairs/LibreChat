@@ -1,7 +1,7 @@
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import { filterAccessibleIdsBySharedLogic } from './format';
 
-const id = () => new Types.ObjectId();
+const id = () => uuidv7();
 
 describe('filterAccessibleIdsBySharedLogic', () => {
   const ownedA = id();
@@ -16,7 +16,7 @@ describe('filterAccessibleIdsBySharedLogic', () => {
   const ownedPromptGroupIds = [ownedA, ownedB];
   const publicPromptGroupIds = [publicE, publicF];
 
-  function toStrings(ids: Types.ObjectId[]) {
+  function toStrings(ids: string[]) {
     return ids.map((i) => i.toString()).sort();
   }
 

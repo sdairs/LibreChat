@@ -1,8 +1,13 @@
-import mongoose from 'mongoose';
+import { Pool } from 'pg';
 import { logger } from '@librechat/data-schemas';
 import { INTERRUPT } from '@langchain/langgraph-checkpoint';
-import { MongoDBSaver } from '@langchain/langgraph-checkpoint-mongodb';
-import type { Checkpoint, CheckpointMetadata, PendingWrite } from '@langchain/langgraph-checkpoint';
+import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres';
+import type {
+  Checkpoint,
+  ChannelVersions,
+  PendingWrite,
+  CheckpointMetadata,
+} from '@langchain/langgraph-checkpoint';
 import type { TCheckpointerConfig } from 'librechat-data-provider';
 import type { RunnableConfig } from '@langchain/core/runnables';
 
@@ -16,14 +21,39 @@ import type { RunnableConfig } from '@langchain/core/runnables';
  * replica. So HITL needs a durable saver, not the SDK's process-local `MemorySaver`.
  *
  * Two adapters sit behind the one interface ({@link getAgentCheckpointer}):
- *   - `MongoDBSaver` over the app's existing Mongo connection (the default), and
+ *   - {@link LazyPostgresSaver} over the app's Postgres (the default), and
  *   - `undefined`, which lets the SDK install its own in-process `MemorySaver`
- *     (single-process / dev, or whenever Mongo isn't ready yet).
+ *     (single-process / dev, or whenever `DATABASE_URL` isn't configured).
  *
- * Storage is bounded two ways: a Mongo TTL index reclaims runs that are never
- * resolved ({@link DEFAULT_CHECKPOINT_TTL_SECONDS}), and {@link deleteAgentCheckpoint}
- * prunes a thread's checkpoints eagerly on every terminal transition.
+ * **Storage layout (data-stack P3).** The saver's four library-managed tables
+ * (`checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, `checkpoint_migrations`)
+ * live in a dedicated Postgres schema — {@link LANGGRAPH_SCHEMA} — so they never
+ * collide with the Drizzle-managed application tables in `public`. These tables are
+ * owned by `@langchain/langgraph-checkpoint-postgres`, NOT by Drizzle: their DDL is
+ * created and migrated by {@link PostgresSaver.setup}, and they carry no RLS policy
+ * (checkpoints are keyed by `thread_id` = the globally-unique conversationId, so
+ * there is nothing tenant-scoped to isolate).
+ *
+ * **Roles.** DDL (`CREATE SCHEMA` + the migration `CREATE TABLE`s in `setup()`)
+ * needs owner privileges, so it runs once through {@link getMigrateConnectionString}
+ * (`MIGRATE_DATABASE_URL`, the migration-capable role). Immediately after, the schema
+ * and its tables are granted to the least-privileged application role parsed from
+ * {@link getAppConnectionString} (`DATABASE_URL`), and every steady-state
+ * `put`/`putWrites`/`getTuple`/`deleteThread` runs on an app-role pool. This mirrors
+ * the Drizzle split (owner migrates, app connects) — see `db/config.ts`.
+ *
+ * **Reclamation.** Unlike the former Mongo saver there is no TTL index backstop: the
+ * library tables are outside the P4 sweeper's Drizzle-table set. A paused run's
+ * checkpoint is reclaimed eagerly by {@link deleteAgentCheckpoint} /
+ * {@link deleteAgentCheckpoints} on every terminal transition (completion, abort,
+ * approval expiry — wired in `api/server/index.js`). {@link LazyPostgresSaver} keeps
+ * the durable footprint minimal by persisting only checkpoints that a resume can
+ * actually target (see its doc-comment), so the common clean-exit turn writes nothing
+ * to reclaim in the first place.
  */
+
+/** Postgres schema that houses the library-managed LangGraph checkpoint tables. */
+export const LANGGRAPH_SCHEMA = 'langgraph';
 
 /**
  * Soft size threshold that triggers a sweep of STALE write-anchor ids. The map normally
@@ -48,7 +78,7 @@ const WRITE_ANCHOR_STALE_MS = 5 * 60 * 1000;
  * `__error__` (a failed, non-paused turn), `__no_writes__` (a task that completed without state
  * updates), a lone `__resume__`, `__scheduled__` — which never justify keeping a checkpoint on
  * their own. A false verdict does NOT mean the batch is discarded: bookkeeping rows are still
- * required when the checkpoint is retained (see the buffering in `LazyMongoSaver.putWrites`);
+ * required when the checkpoint is retained (see the buffering in `LazyPostgresSaver.putWrites`);
  * this predicate only decides anchoring.
  *
  * `INTERRUPT` is the one `__`-prefixed channel that IS anchor-worthy; every other `__…__`
@@ -61,8 +91,14 @@ function hasResumableWrite(writes: PendingWrite[]): boolean {
   });
 }
 
+/** A bookkeeping-only pending-write batch held until its checkpoint's fate is decided. */
+interface BufferedWriteBatch {
+  at: number;
+  batches: Array<{ config: RunnableConfig; writes: PendingWrite[]; taskId: string }>;
+}
+
 /**
- * A `MongoDBSaver` that persists ONLY checkpoints carrying a {@link hasResumableWrite resumable}
+ * A `PostgresSaver` that persists ONLY checkpoints carrying a {@link hasResumableWrite resumable}
  * pending write — an interrupt (a HITL pause) or a real-channel/delta anchor — and discards both
  * the no-write checkpoint LangGraph writes on a CLEAN exit and the bookkeeping-only checkpoint of
  * a failed (non-paused) turn.
@@ -84,7 +120,8 @@ function hasResumableWrite(writes: PendingWrite[]): boolean {
  * only when its `checkpoint.id` was so marked — which keeps interrupt checkpoints AND any
  * real-channel/delta anchors (resume can walk the chain), while dropping the write-less clean
  * exit. Keying on the globally-unique checkpoint id (NOT thread_id) stays correct even when two
- * runs race on the same conversation (`thread_id`).
+ * runs race on the same conversation (`thread_id`). This ordering is a LangGraph-level property
+ * of the graph runner, independent of the storage backend, so it holds identically on Postgres.
  *
  * **Bookkeeping batches follow their checkpoint's fate.** Only a {@link hasResumableWrite
  * resumable} batch ANCHORS a checkpoint (justifies persisting it); a bookkeeping-only batch
@@ -97,7 +134,7 @@ function hasResumableWrite(writes: PendingWrite[]): boolean {
  * BUFFERED in memory until the fate is known: forwarded once the checkpoint is anchored (or was
  * just persisted), dropped when its `put` discards it. Net effect: an errored turn still leaves
  * NOTHING durable (0 checkpoints, 0 write rows), and a retained checkpoint keeps EVERY pending
- * write LangGraph recorded for it — byte-for-byte what a plain `MongoDBSaver` would store.
+ * write LangGraph recorded for it — byte-for-byte what a plain `PostgresSaver` would store.
  *
  * For LibreChat's agent graph (standard `Annotation`/`MessagesAnnotation` channels, no
  * `DeltaChannel` — grep-confirmed in `@librechat/agents`) a clean run makes no `putWrites` at all,
@@ -114,80 +151,14 @@ function hasResumableWrite(writes: PendingWrite[]): boolean {
  *
  * **Correctness.** Checkpoints with resumable writes (interrupt + real-channel/delta anchor) and
  * the writes themselves persist exactly as before, so resume is unchanged. The write-less clean
- * checkpoint (and the now-discarded error-only checkpoint) was only ever written-then-pruned, so
- * not writing it is observationally equivalent; the pre-run prune + Mongo TTL remain the
- * backstops. `getTuple`/`list`/`deleteThread`/`setup` are inherited.
+ * checkpoint (and the discarded error-only checkpoint) was only ever written-then-pruned, so
+ * not writing it is observationally equivalent; the eager prune remains the backstop.
+ * `getTuple`/`list`/`deleteThread`/`setup` are inherited unchanged.
+ *
+ * Postgres has no per-row size ceiling comparable to MongoDB's 16 MB BSON document limit
+ * (large state TOASTs transparently), so the former `CheckpointTooLargeError` preflight is gone.
  */
-/** A bookkeeping-only pending-write batch held until its checkpoint's fate is decided. */
-interface BufferedWriteBatch {
-  at: number;
-  batches: Array<{ config: RunnableConfig; writes: PendingWrite[]; taskId: string }>;
-}
-
-/**
- * MongoDB's hard per-document ceiling. A checkpoint whose serialized state pushes its
- * document past this cannot be stored — the driver throws `BSONObjectTooLarge` (code 10334).
- */
-const MAX_BSON_DOCUMENT_BYTES = 16 * 1024 * 1024;
-
-/**
- * Headroom reserved below {@link MAX_BSON_DOCUMENT_BYTES} for a checkpoint document's
- * non-state fields (ids, metadata, `metadata_search`, BSON framing). The serialized
- * `checkpoint` blob dominates the document; this margin covers everything else so the guard
- * rejects before Mongo does — with a legible error instead of a raw driver failure.
- */
-const CHECKPOINT_SIZE_HEADROOM_BYTES = 1024 * 1024;
-
-/**
- * Reject a checkpoint whose serialized state exceeds this. The pause is unrecoverable either
- * way (the document can't be written), so failing here as a typed {@link CheckpointTooLargeError}
- * turns an opaque `BSONObjectTooLarge` crash into an actionable one.
- */
-export const CHECKPOINT_HARD_LIMIT_BYTES: number =
-  MAX_BSON_DOCUMENT_BYTES - CHECKPOINT_SIZE_HEADROOM_BYTES;
-
-/**
- * Warn once a persisted checkpoint crosses this soft threshold (~50% of the ceiling), so a
- * conversation's checkpoint growth is visible in logs well before it reaches the hard limit.
- */
-export const CHECKPOINT_WARN_BYTES: number = 8 * 1024 * 1024;
-
-/**
- * A HITL checkpoint whose serialized state exceeds {@link CHECKPOINT_HARD_LIMIT_BYTES} — more
- * than MongoDB can hold in a single document. Thrown BEFORE the doomed write so the run fails
- * with a clear, typed message instead of a raw driver `BSONObjectTooLarge`. The pause cannot be
- * persisted regardless of how it is handled upstream; a durable resume is impossible for this turn.
- */
-export class CheckpointTooLargeError extends Error {
-  readonly code = 'CHECKPOINT_TOO_LARGE';
-  constructor(
-    readonly bytes: number,
-    readonly limit: number,
-    readonly threadId?: string,
-  ) {
-    const mb = (n: number): string => (n / 1024 / 1024).toFixed(1);
-    super(
-      `Checkpoint state is ${mb(bytes)} MB, over the ${mb(limit)} MB limit for a durable pause. ` +
-        'This conversation carries too much state to pause for input — large tool outputs or ' +
-        'inlined media are the usual cause. Start a new conversation or reduce context.',
-    );
-    this.name = 'CheckpointTooLargeError';
-  }
-}
-
-/**
- * Construction options for {@link LazyMongoSaver}: the base saver options plus optional
- * size-guard overrides. The overrides default to the module thresholds and exist so tests can
- * exercise the guard at small sizes; production always uses the defaults.
- */
-export type LazyMongoSaverOptions = ConstructorParameters<typeof MongoDBSaver>[0] & {
-  /** Soft warn threshold in bytes. Defaults to {@link CHECKPOINT_WARN_BYTES}. */
-  warnBytes?: number;
-  /** Hard reject limit in bytes. Defaults to {@link CHECKPOINT_HARD_LIMIT_BYTES}. */
-  hardLimitBytes?: number;
-};
-
-export class LazyMongoSaver extends MongoDBSaver {
+export class LazyPostgresSaver extends PostgresSaver {
   /** checkpoint id → time the resumable `putWrites` anchoring it arrived; consumed by `put`. */
   private readonly writeAnchorIds = new Map<string, number>();
   /** checkpoint id → time its anchored `put` persisted it, so a bookkeeping batch that lands
@@ -196,16 +167,8 @@ export class LazyMongoSaver extends MongoDBSaver {
   /** checkpoint id → bookkeeping batches parked until the checkpoint persists or is discarded. */
   private readonly bufferedBookkeeping = new Map<string, BufferedWriteBatch>();
 
-  /** Soft threshold (bytes) past which a persisted checkpoint is warned about. */
-  private readonly warnBytes: number;
-  /** Hard limit (bytes) past which a checkpoint is refused with {@link CheckpointTooLargeError}. */
-  private readonly hardLimitBytes: number;
-
-  constructor(options: LazyMongoSaverOptions) {
-    const { warnBytes, hardLimitBytes, ...mongoOptions } = options;
-    super(mongoOptions);
-    this.warnBytes = warnBytes ?? CHECKPOINT_WARN_BYTES;
-    this.hardLimitBytes = hardLimitBytes ?? CHECKPOINT_HARD_LIMIT_BYTES;
+  constructor(pool: Pool) {
+    super(pool, undefined, { schema: LANGGRAPH_SCHEMA });
   }
 
   override async putWrites(
@@ -257,7 +220,7 @@ export class LazyMongoSaver extends MongoDBSaver {
       // The write batch never landed — best-effort un-anchor so the concurrent `put` doesn't
       // persist a checkpoint whose pending writes are missing (an unresumable phantom pause).
       // If `put` already consumed the anchor, the thrown error still fails the run and the
-      // pre-run prune / Mongo TTL reclaim the orphan.
+      // eager prune reclaims the orphan.
       this.writeAnchorIds.delete(checkpointId);
       throw err;
     }
@@ -267,28 +230,27 @@ export class LazyMongoSaver extends MongoDBSaver {
     config: RunnableConfig,
     checkpoint: Checkpoint,
     metadata: CheckpointMetadata,
+    newVersions: ChannelVersions,
   ): Promise<RunnableConfig> {
     if (this.writeAnchorIds.delete(checkpoint.id)) {
       // Carries a resumable write (interrupt / real-channel delta anchor) — persist so resume
       // can read it, and remember the id briefly so any bookkeeping batch dispatched after
       // this `put` is forwarded rather than parked.
-      await this.assertCheckpointFitsDocument(config, checkpoint, metadata);
       sweepStale(this.persistedIds, (t) => t);
       this.persistedIds.set(checkpoint.id, Date.now());
-      const persisted = await super.put(config, checkpoint, metadata);
-      // `assertCheckpointFitsDocument` awaits a (potentially slow) serialization AFTER the
-      // anchor was consumed above but BEFORE `persistedIds` was set — a bookkeeping-only
-      // `putWrites` dispatched in that window sees neither marker and parks its batch. Flush
-      // it now that the checkpoint is persisted; without this the marker is dropped and a
-      // resume can re-execute already-completed work.
+      const persisted = await super.put(config, checkpoint, metadata, newVersions);
+      // A bookkeeping-only `putWrites` dispatched between consuming the anchor and setting
+      // `persistedIds` sees neither marker and parks its batch; the concurrent `put` I/O gives
+      // it that window. Flush it now that the checkpoint is persisted; without this the marker
+      // is dropped and a resume can re-execute already-completed work.
       await this.flushBufferedBookkeeping(checkpoint.id);
       return persisted;
     }
     // No resumable writes ⇒ a clean exit (a non-paused completion, a resumed turn's clean
     // finish, or an error-only turn): discard, and drop the parked bookkeeping batches with
-    // it — this is what keeps a failed turn from leaving orphan rows in the writes
-    // collection. Return the config LangGraph expects (pointing at the checkpoint it believes
-    // was saved) so the run finishes normally; nothing durable is written.
+    // it — this is what keeps a failed turn from leaving orphan rows in the writes table.
+    // Return the config LangGraph expects (pointing at the checkpoint it believes was saved)
+    // so the run finishes normally; nothing durable is written.
     this.bufferedBookkeeping.delete(checkpoint.id);
     return {
       ...config,
@@ -316,7 +278,7 @@ export class LazyMongoSaver extends MongoDBSaver {
    * now that the checkpoint is being persisted. Snapshot-and-delete before awaiting so a batch
    * that arrives afterwards can't be double-forwarded — by then the anchor/persisted marker is
    * set, so it forwards directly instead of parking. Shared by the anchoring `putWrites` and by
-   * `put` (for a batch parked during the size-check serialization window).
+   * `put` (for a batch parked during the persist I/O window).
    */
   private async flushBufferedBookkeeping(checkpointId: string): Promise<void> {
     const buffered = this.bufferedBookkeeping.get(checkpointId);
@@ -325,58 +287,6 @@ export class LazyMongoSaver extends MongoDBSaver {
     }
     this.bufferedBookkeeping.delete(checkpointId);
     await Promise.all(buffered.batches.map((b) => super.putWrites(b.config, b.writes, b.taskId)));
-  }
-
-  /**
-   * Measure the checkpoint's serialized size on the persist path and act on it: `debug`-log it,
-   * `warn` past {@link warnBytes}, and throw {@link CheckpointTooLargeError} past
-   * {@link hardLimitBytes} — BEFORE the write, so an oversize pause fails legibly rather than as a
-   * raw `BSONObjectTooLarge`. Serializes with the same `serde` the base `put` uses, so the measured
-   * bytes match what would be stored. The extra serialization runs only on the (rare) HITL pause
-   * path — never the clean-exit common path, which is discarded before reaching here.
-   */
-  private async assertCheckpointFitsDocument(
-    config: RunnableConfig,
-    checkpoint: Checkpoint,
-    metadata: CheckpointMetadata,
-  ): Promise<void> {
-    // `MongoDBSaver.put` writes THREE size-bearing fields into the same
-    // `agent_checkpoints` document: the serialized `checkpoint`, the serialized
-    // `metadata`, AND `metadata_search` — the WHOLE raw `metadata` object stored a
-    // second time as a queryable BSON subdocument (`metadata_search: metadata`).
-    // So a large `metadata` (e.g. `metadata.writes` holding a big tool result) is
-    // counted twice on the wire. Measuring only checkpoint + serialized metadata
-    // let such a document pass the preflight while `metadata_search` pushed the
-    // actual BSON past 16 MB — the raw `BSONObjectTooLarge` this guard exists to
-    // prevent. Add the raw metadata's BSON size; the headroom now only has to
-    // cover ids and BSON framing.
-    const [, serializedCheckpoint] = await this.serde.dumpsTyped(checkpoint);
-    const [, serializedMetadata] = await this.serde.dumpsTyped(metadata);
-    const metadataSearchBytes = mongoose.mongo.BSON.calculateObjectSize(
-      metadata as unknown as Record<string, unknown>,
-    );
-    const bytes =
-      serializedCheckpoint.byteLength + serializedMetadata.byteLength + metadataSearchBytes;
-    const threadId = config.configurable?.thread_id as string | undefined;
-    const mb = (n: number): string => (n / 1024 / 1024).toFixed(1);
-    if (bytes > this.hardLimitBytes) {
-      // The anchoring write row was already persisted by `putWrites`; the pre-run prune and Mongo
-      // TTL reclaim it. Drop any parked bookkeeping so it doesn't linger in memory.
-      this.bufferedBookkeeping.delete(checkpoint.id);
-      logger.error(
-        `[checkpointer] HITL checkpoint for thread ${threadId ?? 'unknown'} is ${mb(bytes)} MB, over the ${mb(this.hardLimitBytes)} MB durable-pause limit; refusing the write (a document past 16 MB cannot be stored in MongoDB).`,
-      );
-      throw new CheckpointTooLargeError(bytes, this.hardLimitBytes, threadId);
-    }
-    if (bytes >= this.warnBytes) {
-      logger.warn(
-        `[checkpointer] HITL checkpoint for thread ${threadId ?? 'unknown'} is ${mb(bytes)} MB, past the ${mb(this.warnBytes)} MB soft threshold (hard limit ${mb(this.hardLimitBytes)} MB) — approaching MongoDB's single-document ceiling.`,
-      );
-      return;
-    }
-    logger.debug(
-      `[checkpointer] Persisting HITL checkpoint for thread ${threadId ?? 'unknown'}: ${bytes} bytes`,
-    );
   }
 }
 
@@ -400,32 +310,27 @@ function sweepStale<T>(map: Map<string, T>, timeOf: (value: T) => number): void 
 /** Default approval window and checkpoint TTL: 24h. */
 export const DEFAULT_CHECKPOINT_TTL_SECONDS = 86400;
 
-const DEFAULT_CHECKPOINT_COLLECTION = 'agent_checkpoints';
-const DEFAULT_CHECKPOINT_WRITES_COLLECTION = 'agent_checkpoint_writes';
-
 /** Checkpointer settings with all defaults applied. */
 export interface ResolvedCheckpointerConfig {
-  type: 'mongo' | 'memory';
+  /** `'postgres'` is the durable saver; `'memory'` is process-local only. */
+  type: 'postgres' | 'memory';
   /** Approval window / TTL in seconds. */
   ttlSeconds: number;
-  checkpointCollectionName: string;
-  checkpointWritesCollectionName: string;
 }
 
 /**
  * Apply defaults to the YAML `endpoints.agents.checkpointer` block. Mirrors
- * {@link resolveRecursionLimit} — the schema stays descriptive, defaults live here.
+ * {@link resolveRecursionLimit} — the schema stays descriptive, defaults live here. The
+ * legacy `checkpoint*CollectionName` fields are no longer read (Postgres tables are
+ * library-managed in {@link LANGGRAPH_SCHEMA}); `type: 'postgres'` selects the durable saver.
  */
 export function resolveCheckpointerConfig(
   cfg: TCheckpointerConfig | undefined,
 ): ResolvedCheckpointerConfig {
   return {
-    type: cfg?.type ?? 'mongo',
+    type: cfg?.type ?? 'postgres',
     ttlSeconds:
       typeof cfg?.ttl === 'number' && cfg.ttl > 0 ? cfg.ttl : DEFAULT_CHECKPOINT_TTL_SECONDS,
-    checkpointCollectionName: cfg?.checkpointCollectionName ?? DEFAULT_CHECKPOINT_COLLECTION,
-    checkpointWritesCollectionName:
-      cfg?.checkpointWritesCollectionName ?? DEFAULT_CHECKPOINT_WRITES_COLLECTION,
   };
 }
 
@@ -434,79 +339,134 @@ export function getApprovalTtlMs(cfg: TCheckpointerConfig | undefined): number {
   return resolveCheckpointerConfig(cfg).ttlSeconds * 1000;
 }
 
-/**
- * One saver per process, built lazily on first use so `setup()` (index creation)
- * runs exactly once. Keyed by the resolved settings so a config change rebuilds.
- */
-let saverPromise: Promise<MongoDBSaver | undefined> | undefined;
-let cachedKey: string | undefined;
+/** Steady-state (app-role) connection string. Undefined in dev when Postgres isn't configured. */
+function getAppConnectionString(): string | undefined {
+  return process.env.DATABASE_URL || undefined;
+}
 
-function settingsKey(resolved: ResolvedCheckpointerConfig): string {
-  return `${resolved.checkpointCollectionName}|${resolved.checkpointWritesCollectionName}|${resolved.ttlSeconds}`;
+/** Migration-capable (owner-role) connection string for one-time `setup()` DDL + grants. */
+function getMigrateConnectionString(appConnectionString: string): string {
+  return process.env.MIGRATE_DATABASE_URL || appConnectionString;
+}
+
+/** The two connection strings the checkpointer builds its pools from. */
+interface CheckpointerConnection {
+  appConnectionString: string;
+  migrateConnectionString: string;
+}
+
+/** Test seam: injected connection overrides `DATABASE_URL`/`MIGRATE_DATABASE_URL`. */
+let injectedConnection: CheckpointerConnection | undefined;
+
+function resolveConnection(): CheckpointerConnection | undefined {
+  if (injectedConnection) {
+    return injectedConnection;
+  }
+  const appConnectionString = getAppConnectionString();
+  if (!appConnectionString) {
+    return undefined;
+  }
+  return {
+    appConnectionString,
+    migrateConnectionString: getMigrateConnectionString(appConnectionString),
+  };
+}
+
+/** The application role name carried in a Postgres connection string (for GRANTs). */
+function roleOf(connectionString: string): string {
+  const { username } = new URL(connectionString);
+  return decodeURIComponent(username);
 }
 
 /**
- * The durable saver to hand to `graphConfig.compileOptions.checkpointer`, or
- * `undefined` to let the SDK fall back to its in-process `MemorySaver`.
- *
- * Returns `undefined` (without caching) when the config selects `memory` or when
- * Mongo isn't connected yet, so a later run retries once the connection is up.
- * The SDK types the checkpointer as `unknown`, so a `MongoDBSaver` passes directly.
+ * Run the one-time DDL (`CREATE SCHEMA` + the saver's migrations) as the migration-capable
+ * role, then grant the schema and its tables to the least-privileged app role so steady-state
+ * pools can read/write them. Idempotent: `setup()` is guarded by `checkpoint_migrations`, and
+ * `CREATE SCHEMA IF NOT EXISTS` / `GRANT` are safe to re-run.
  */
-export async function getAgentCheckpointer(
+async function setupLangGraphSchema(connection: CheckpointerConnection): Promise<void> {
+  const migratePool = new Pool({ connectionString: connection.migrateConnectionString, max: 1 });
+  try {
+    await new PostgresSaver(migratePool, undefined, { schema: LANGGRAPH_SCHEMA }).setup();
+    await grantAppRole(migratePool, roleOf(connection.appConnectionString));
+  } finally {
+    await migratePool.end();
+  }
+}
+
+/**
+ * Grant the app role usage of {@link LANGGRAPH_SCHEMA} and DML on its (present and future)
+ * tables. A no-op-equivalent grant when the migration and app roles are the same (owner grants
+ * to itself). The role is an identifier from the connection string, quoted defensively.
+ */
+async function grantAppRole(pool: Pool, role: string): Promise<void> {
+  const quotedRole = `"${role.replace(/"/g, '""')}"`;
+  const schema = `"${LANGGRAPH_SCHEMA}"`;
+  await pool.query(`GRANT USAGE ON SCHEMA ${schema} TO ${quotedRole}`);
+  await pool.query(
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${schema} TO ${quotedRole}`,
+  );
+  await pool.query(
+    `ALTER DEFAULT PRIVILEGES IN SCHEMA ${schema} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${quotedRole}`,
+  );
+}
+
+/** The built saver plus the app-role pool backing it (reused for bulk deletes / teardown). */
+interface CheckpointerState {
+  key: string;
+  saver: LazyPostgresSaver;
+  appPool: Pool;
+}
+
+/**
+ * One state per process, built lazily on first use so `setup()` (schema + migrations)
+ * runs exactly once. Keyed by the app connection so a connection change rebuilds.
+ */
+let statePromise: Promise<CheckpointerState | undefined> | undefined;
+let cachedKey: string | undefined;
+let warnedNoConnection = false;
+
+async function getCheckpointerState(
   cfg: TCheckpointerConfig | undefined,
-): Promise<MongoDBSaver | undefined> {
+): Promise<CheckpointerState | undefined> {
   const resolved = resolveCheckpointerConfig(cfg);
   if (resolved.type === 'memory') {
     return undefined;
   }
-  if (mongoose.connection.readyState !== 1) {
-    logger.warn(
-      '[checkpointer] Mongoose not connected; HITL runs will use an in-process checkpointer this turn (paused runs will not survive a restart or resolve on another replica).',
-    );
-    return undefined;
-  }
-
-  const key = settingsKey(resolved);
-  if (!saverPromise || cachedKey !== key) {
-    cachedKey = key;
-    saverPromise = buildMongoSaver(resolved);
-  }
-  return saverPromise;
-}
-
-async function buildMongoSaver(
-  resolved: ResolvedCheckpointerConfig,
-): Promise<MongoDBSaver | undefined> {
-  try {
-    const saver = new LazyMongoSaver({
-      // mongoose vends the live MongoClient; reuse it instead of opening a second
-      // connection. The driver type is structurally identical but resolves to a
-      // different `mongodb` copy than checkpoint-mongodb's, hence the cast.
-      client: mongoose.connection.getClient() as unknown as ConstructorParameters<
-        typeof MongoDBSaver
-      >[0]['client'],
-      checkpointCollectionName: resolved.checkpointCollectionName,
-      checkpointWritesCollectionName: resolved.checkpointWritesCollectionName,
-      // TTL index on `upserted_at`: an unresolved paused run is reclaimed after the
-      // approval window, so a forgotten approval can never leak checkpoints forever.
-      ttl: resolved.ttlSeconds,
-    });
-    const errors = await saver.setup();
-    if (errors.length > 0) {
+  const connection = resolveConnection();
+  if (!connection) {
+    if (!warnedNoConnection) {
+      warnedNoConnection = true;
       logger.warn(
-        '[checkpointer] MongoDBSaver.setup() reported errors (checkpoint indexes may be incomplete):',
-        errors,
+        '[checkpointer] DATABASE_URL is not set; HITL runs will use an in-process checkpointer (paused runs will not survive a restart or resolve on another replica).',
       );
     }
-    logger.info('[checkpointer] Durable Mongo checkpointer ready for HITL resume');
-    return saver;
+    return undefined;
+  }
+  const key = `${connection.appConnectionString}|${LANGGRAPH_SCHEMA}`;
+  if (!statePromise || cachedKey !== key) {
+    cachedKey = key;
+    statePromise = buildCheckpointerState(connection, key);
+  }
+  return statePromise;
+}
+
+async function buildCheckpointerState(
+  connection: CheckpointerConnection,
+  key: string,
+): Promise<CheckpointerState | undefined> {
+  try {
+    await setupLangGraphSchema(connection);
+    const appPool = new Pool({ connectionString: connection.appConnectionString });
+    const saver = new LazyPostgresSaver(appPool);
+    logger.info('[checkpointer] Durable Postgres checkpointer ready for HITL resume');
+    return { key, saver, appPool };
   } catch (err) {
     // Reset so a later run can retry rather than being stuck on a failed build.
-    saverPromise = undefined;
+    statePromise = undefined;
     cachedKey = undefined;
     logger.error(
-      '[checkpointer] Failed to initialize Mongo checkpointer; falling back to in-process checkpointer:',
+      '[checkpointer] Failed to initialize Postgres checkpointer; falling back to in-process checkpointer:',
       err,
     );
     return undefined;
@@ -514,10 +474,24 @@ async function buildMongoSaver(
 }
 
 /**
+ * The durable saver to hand to `graphConfig.compileOptions.checkpointer`, or
+ * `undefined` to let the SDK fall back to its in-process `MemorySaver`.
+ *
+ * Returns `undefined` when the config selects `memory` or when Postgres isn't configured,
+ * so a later run retries once a connection is available. The SDK types the checkpointer as
+ * `unknown`, so a {@link LazyPostgresSaver} passes directly.
+ */
+export async function getAgentCheckpointer(
+  cfg: TCheckpointerConfig | undefined,
+): Promise<LazyPostgresSaver | undefined> {
+  return (await getCheckpointerState(cfg))?.saver;
+}
+
+/**
  * Prune a thread's checkpoints on a terminal transition — natural completion,
- * abort, or expiry — so the durable store stays bounded. The TTL index is the
- * safety net; this is the eager cleanup. No-op in memory mode or before any run
- * has built the saver (nothing to delete).
+ * abort, or expiry — so the durable store stays bounded. This is the eager cleanup
+ * (there is no TTL index backstop for the library-managed tables). No-op in memory
+ * mode or before any run has built the saver (nothing to delete).
  *
  * @param threadId - the LangGraph `thread_id` (LibreChat's conversationId).
  */
@@ -542,11 +516,10 @@ export async function deleteAgentCheckpoint(
 /**
  * Bulk variant of {@link deleteAgentCheckpoint} for terminal transitions that cover MANY
  * threads at once — deleting conversations, "delete all", account deletion. One indexed
- * `deleteMany` per collection instead of two round-trips per thread. Deletes through the
- * same live mongoose connection the saver is built on, using the same resolved collection
- * names; like the single-thread variant it no-ops in memory mode or before Mongo is
- * connected, and never throws (the conversations are already gone — the Mongo TTL remains
- * the backstop for anything this misses).
+ * `DELETE … = ANY($1)` per table instead of a `deleteThread` round-trip per thread. Runs on
+ * the same app-role pool the saver is built on, against {@link LANGGRAPH_SCHEMA}; like the
+ * single-thread variant it no-ops in memory mode or before Postgres is connected, and never
+ * throws (the conversations are already gone).
  *
  * @param threadIds - LangGraph `thread_id`s (LibreChat conversationIds); falsy entries skipped.
  */
@@ -558,22 +531,20 @@ export async function deleteAgentCheckpoints(
   if (ids.length === 0) {
     return;
   }
-  // Reuse the saver gate: memory mode / no connection ⇒ nothing durable to delete.
-  const saver = await getAgentCheckpointer(cfg);
-  if (!saver) {
+  // Reuse the state gate: memory mode / no connection ⇒ nothing durable to delete.
+  const state = await getCheckpointerState(cfg);
+  if (!state) {
     return;
   }
-  const resolved = resolveCheckpointerConfig(cfg);
+  const schema = `"${LANGGRAPH_SCHEMA}"`;
   try {
-    const db = mongoose.connection.db;
-    if (!db) {
-      return;
-    }
-    await Promise.all([
-      db.collection(resolved.checkpointCollectionName).deleteMany({ thread_id: { $in: ids } }),
-      db
-        .collection(resolved.checkpointWritesCollectionName)
-        .deleteMany({ thread_id: { $in: ids } }),
+    // `deleteThread` order (blobs, checkpoints, writes); each is a single indexed statement.
+    await state.appPool.query(`DELETE FROM ${schema}.checkpoint_blobs WHERE thread_id = ANY($1)`, [
+      ids,
+    ]);
+    await state.appPool.query(`DELETE FROM ${schema}.checkpoints WHERE thread_id = ANY($1)`, [ids]);
+    await state.appPool.query(`DELETE FROM ${schema}.checkpoint_writes WHERE thread_id = ANY($1)`, [
+      ids,
     ]);
   } catch (err) {
     logger.warn(
@@ -583,8 +554,19 @@ export async function deleteAgentCheckpoints(
   }
 }
 
-/** Test-only: drop the memoized saver so a fresh build is forced. */
-export function __resetCheckpointerForTests(): void {
-  saverPromise = undefined;
+/** Test-only: inject the checkpointer's connection strings (bypasses env resolution). */
+export function __setCheckpointerConnectionForTests(
+  connection: CheckpointerConnection | undefined,
+): void {
+  injectedConnection = connection;
+}
+
+/** Test-only: drop the memoized saver (ending its pool) so a fresh build is forced. */
+export async function __resetCheckpointerForTests(): Promise<void> {
+  const current = statePromise;
+  statePromise = undefined;
   cachedKey = undefined;
+  warnedNoConnection = false;
+  const state = await current?.catch(() => undefined);
+  await state?.appPool.end().catch(() => undefined);
 }

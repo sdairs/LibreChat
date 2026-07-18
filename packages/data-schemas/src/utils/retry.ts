@@ -78,7 +78,7 @@ export async function retryWithBackoff<T>(
 }
 
 /**
- * Creates all indexes for a Mongoose model with deadlock retry.
+ * Creates all indexes for a model with deadlock retry.
  * Use this instead of raw `model.createIndexes()` on FerretDB.
  */
 export async function createIndexesWithRetry(

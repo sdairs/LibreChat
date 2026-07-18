@@ -14,7 +14,10 @@ global:
    # - CREDS_IV
    # - JWT_SECRET
    # - JWT_REFRESH_SECRET
-   # - MEILI_MASTER_KEY
+   # - DATABASE_URL           (app-role Postgres connection; RLS-scoped)
+   # - MIGRATE_DATABASE_URL   (owner-role Postgres connection for boot migrations)
+   # - CLICKHOUSE_URL         (ClickHouse HTTP endpoint)
+   # - CLICKHOUSE_PASSWORD    (ClickHouse password, if the user requires one)
   librechat:
     existingSecretName: "librechat-credentials-env"
     # Used for Setting the Right Key, can be something like AZURE_API_KEY, if Azure OpenAI is used
@@ -50,8 +53,6 @@ librechat:
 
     # existing Secret for all envs/ only Passwords. Can be locally generated with: kubectl create secret generic librechat-secret-envs --from-env-file=.env.example --dry-run=client -o yaml > secret-envs.yaml
     # For better maintainabillity, you can put all vars directly in the config Section and only overwrite Secrets with this if nessesary.
-    # Required Values:
-    # - MEILI_MASTER_KEY
   existingSecretName: "librechat-credentials-env"
   
   # For adding a custom config yaml-file you can set the contents in this var. See https://www.librechat.ai/docs/configuration/librechat_yaml/example
@@ -314,9 +315,10 @@ langfuseFanout:
       name: ""
       key: METRICS_SECRET
   redis:
-    # Redis stores short-lived Langfuse media upload plans so multiple gateway
-    # replicas can handle create/upload requests. If empty and redis.enabled is
-    # true, the chart derives the bundled Redis service URI.
+    # The Langfuse fanout sidecar uses its own external Redis to store short-lived
+    # media upload plans so multiple gateway replicas can handle create/upload
+    # requests. This is self-contained to the sidecar and unrelated to the
+    # application data stack. Required when langfuseFanout.enabled=true.
     uri: ""
     username: ""
     passwordSecret:
@@ -365,35 +367,18 @@ additionalConfigMaps: {}
 #     immutable: false
 #   # ... add more ConfigMaps as needed
 
-# MongoDB Parameters
-mongodb:
-  enabled: true
-  # Bitnami moved versioned image tags to docker.io/bitnamilegacy on 2025-08-28.
-  # See https://github.com/bitnami/charts/issues/35164
-  image:
-    repository: bitnamilegacy/mongodb
-  auth:
-    enabled: false
-  databases:
-   - LibreChat
-#  persistence: 
-#    size: 8Gi
-
-
-meilisearch:
-  enabled: true
-  persistence:
-    enabled: true
-    storageClass: ""
-  image:
-    tag: "v1.7.3"
-  auth:
-    # Use an existing Kubernetes secret for the MEILI_MASTER_KEY
-    existingMasterKeySecret: "librechat-credentials-env"
-
-# Redis Parameters
-redis:
-  enabled: false
-  architecture: standalone
-  auth:
-    enabled: false
+# Database endpoints (Postgres + ClickHouse).
+# This chart bundles NO database subcharts: the deployment model is external managed
+# endpoints (Managed Postgres + ClickHouse Cloud). Supply the connection strings and
+# credentials via the existing Secret referenced by `global.librechat.existingSecretName`:
+#   DATABASE_URL          - app-role Postgres connection (required, RLS-scoped)
+#   MIGRATE_DATABASE_URL  - owner-role Postgres connection used for boot migrations
+#   CLICKHOUSE_URL        - ClickHouse HTTP endpoint (required)
+#   CLICKHOUSE_USER       - ClickHouse user
+#   CLICKHOUSE_PASSWORD   - ClickHouse password
+#   CLICKHOUSE_DATABASE   - ClickHouse database name
+# Non-secret values (e.g. CLICKHOUSE_DATABASE) may instead be set under `librechat.configEnv`.
+database:
+  # Set to true and run `npm run db:migrate` out of band when the runtime role
+  # cannot create roles/policies (managed Postgres).
+  skipMigrations: false

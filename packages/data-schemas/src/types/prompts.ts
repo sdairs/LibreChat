@@ -1,8 +1,7 @@
-import type { Document, Types } from 'mongoose';
-
-export interface IPrompt extends Document {
-  groupId: Types.ObjectId;
-  author: Types.ObjectId;
+export interface IPrompt {
+  _id: string;
+  groupId: string;
+  author: string;
   prompt: string;
   type: 'text' | 'chat';
   createdAt?: Date;
@@ -15,8 +14,8 @@ export interface IPromptGroup {
   numberOfGenerations: number;
   oneliner: string;
   category: string;
-  productionId: Types.ObjectId;
-  author: Types.ObjectId;
+  productionId: string;
+  author: string;
   authorName: string;
   command?: string;
   createdAt?: Date;
@@ -25,4 +24,6 @@ export interface IPromptGroup {
   tenantId?: string;
 }
 
-export interface IPromptGroupDocument extends IPromptGroup, Document {}
+export interface IPromptGroupDocument extends IPromptGroup {
+  _id: string;
+}

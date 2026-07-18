@@ -105,13 +105,11 @@ function getBaseEnv() {
     NODE_ENV: 'CI',
     HOST: process.env.E2E_HOST || host,
     PORT: process.env.E2E_PORT || port,
-    MONGO_URI: process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/LibreChat-e2e',
     DOMAIN_CLIENT: process.env.E2E_DOMAIN_CLIENT || baseURL,
     DOMAIN_SERVER: process.env.E2E_DOMAIN_SERVER || baseURL,
     E2E_RUNTIME_ENV_PATH:
       process.env.E2E_RUNTIME_ENV_PATH ||
       path.resolve(rootPath, 'e2e/specs/.test-results/runtime-env.json'),
-    E2E_USE_MEMORY_MONGO: process.env.E2E_USE_MEMORY_MONGO || 'auto',
     NO_INDEX: process.env.NO_INDEX || 'true',
     OPENAI_API_KEY: process.env.OPENAI_API_KEY || 'user_provided',
     CREDS_KEY: process.env.CREDS_KEY || randomHex(32),

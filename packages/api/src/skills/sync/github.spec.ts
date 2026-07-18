@@ -1,5 +1,4 @@
-import crypto from 'crypto';
-import { Types } from 'mongoose';
+import { v5 as uuidv5, v7 as uuidv7 } from 'uuid';
 import { getTenantId } from '@librechat/data-schemas';
 import type {
   ISkill,
@@ -95,9 +94,9 @@ function githubFetch(
   }) as unknown as typeof fetch;
 }
 
-function makeSkill(input: CreateSkillInput): ISkill & { _id: Types.ObjectId } {
+function makeSkill(input: CreateSkillInput): ISkill & { _id: string } {
   return {
-    _id: new Types.ObjectId(),
+    _id: uuidv7(),
     name: input.name,
     description: input.description,
     body: input.body ?? '',
@@ -114,11 +113,11 @@ function makeSkill(input: CreateSkillInput): ISkill & { _id: Types.ObjectId } {
 }
 
 function makeSkillFile(
-  skill: ISkill & { _id: Types.ObjectId },
+  skill: ISkill & { _id: string },
   overrides: Partial<ISkillFile> = {},
-): ISkillFile & { _id: Types.ObjectId } {
+): ISkillFile & { _id: string } {
   return {
-    _id: new Types.ObjectId(),
+    _id: uuidv7(),
     skillId: skill._id,
     relativePath: 'scripts/run.sh',
     file_id: 'old-file-id',
@@ -142,9 +141,10 @@ function makeSkillFile(
   };
 }
 
-function makeSourceAuthorId(sourceId = 'librechat-skills', tenantId?: string): Types.ObjectId {
+const SKILL_SYNC_AUTHOR_NAMESPACE = 'b7d4f8e2-9c3a-5f61-8b2d-1a4e6c9f0d3b';
+function makeSourceAuthorId(sourceId = 'librechat-skills', tenantId?: string): string {
   const seed = tenantId ? `github:${sourceId}:${tenantId}` : `github:${sourceId}`;
-  return new Types.ObjectId(crypto.createHash('sha256').update(seed).digest('hex').slice(0, 24));
+  return uuidv5(seed, SKILL_SYNC_AUTHOR_NAMESPACE);
 }
 
 function createDeps(
@@ -218,8 +218,8 @@ function createDeps(
     getSkillFileByPath: jest.fn(async () => null),
     upsertSkillFile: jest.fn(async () => {
       return {
-        _id: new Types.ObjectId(),
-        skillId: new Types.ObjectId(),
+        _id: uuidv7(),
+        skillId: uuidv7(),
         relativePath: 'scripts/run.sh',
         file_id: 'file-id',
         filename: 'run.sh',
@@ -229,8 +229,8 @@ function createDeps(
         bytes: 7,
         category: 'script',
         isExecutable: false,
-        author: new Types.ObjectId(),
-      } as ISkillFile & { _id: Types.ObjectId };
+        author: uuidv7(),
+      } as ISkillFile & { _id: string };
     }),
     deleteSkillFile: jest.fn(async () => ({ deleted: true })),
     deleteSkill: jest.fn(async () => ({ deleted: true })),
@@ -834,13 +834,13 @@ describe('createGitHubSkillSyncRunner', () => {
   });
 
   it('scopes mirror cleanup to the current source and deletes only its absent upstream skills', async () => {
-    const keptId = new Types.ObjectId();
-    const staleId = new Types.ObjectId();
-    const existingSkill = (upstreamId: string, _id: Types.ObjectId) => {
+    const keptId = uuidv7();
+    const staleId = uuidv7();
+    const existingSkill = (upstreamId: string, _id: string) => {
       const skill = makeSkill({
         name: 'research',
         description: 'Research things',
-        author: new Types.ObjectId(),
+        author: uuidv7(),
         authorName: 'GitHub Sync',
         source: 'github',
         sourceMetadata: { provider: 'github', sourceId: 'librechat-skills', upstreamId },
@@ -866,14 +866,14 @@ describe('createGitHubSkillSyncRunner', () => {
   });
 
   it('deletes stale name-conflicting mirrors after file sync and before same-commit renames', async () => {
-    const staleId = new Types.ObjectId();
-    const existingId = new Types.ObjectId();
+    const staleId = uuidv7();
+    const existingId = uuidv7();
     const author = makeSourceAuthorId();
     const existingSkill = (
       upstreamId: string,
-      _id: Types.ObjectId,
+      _id: string,
       name: string,
-    ): ISkill & { _id: Types.ObjectId } => {
+    ): ISkill & { _id: string } => {
       const skill = makeSkill({
         name,
         description: `${name} skill`,
@@ -1024,14 +1024,14 @@ describe('createGitHubSkillSyncRunner', () => {
       }
       return response({ message: 'not found' }, 404);
     }) as unknown as typeof fetch;
-    const staleId = new Types.ObjectId();
-    const existingId = new Types.ObjectId();
+    const staleId = uuidv7();
+    const existingId = uuidv7();
     const author = makeSourceAuthorId();
     const makeExisting = (
       upstreamId: string,
-      _id: Types.ObjectId,
+      _id: string,
       name: string,
-    ): ISkill & { _id: Types.ObjectId } => {
+    ): ISkill & { _id: string } => {
       const skill = makeSkill({
         name,
         description: `${name} skill`,
@@ -1083,14 +1083,14 @@ describe('createGitHubSkillSyncRunner', () => {
   });
 
   it('restores a stale name-conflicting mirror when the rename update fails after deletion', async () => {
-    const staleId = new Types.ObjectId();
-    const existingId = new Types.ObjectId();
+    const staleId = uuidv7();
+    const existingId = uuidv7();
     const author = makeSourceAuthorId();
     const makeExisting = (
       upstreamId: string,
-      _id: Types.ObjectId,
+      _id: string,
       name: string,
-    ): ISkill & { _id: Types.ObjectId } => {
+    ): ISkill & { _id: string } => {
       const skill = makeSkill({
         name,
         description: `${name} skill`,
@@ -1106,7 +1106,7 @@ describe('createGitHubSkillSyncRunner', () => {
     const staleSkill = makeExisting('librechat-skills:skills/removed', staleId, 'renamed');
     const syncedSkill = makeExisting('librechat-skills:skills/research', existingId, 'research');
     const deletedIds = new Set<string>();
-    let restoredSkill: (ISkill & { _id: Types.ObjectId }) | undefined;
+    let restoredSkill: (ISkill & { _id: string }) | undefined;
     const createSkill = jest.fn(async (input: CreateSkillInput): Promise<CreateSkillResult> => {
       restoredSkill = makeSkill(input);
       return { skill: restoredSkill, warnings: [] };
@@ -1149,17 +1149,17 @@ describe('createGitHubSkillSyncRunner', () => {
   });
 
   it("does not mirror-delete another tenant's skills from an ambient source run", async () => {
-    const ambientStaleId = new Types.ObjectId();
-    const otherTenantId = new Types.ObjectId();
+    const ambientStaleId = uuidv7();
+    const otherTenantId = uuidv7();
     const makeExisting = (
       upstreamId: string,
-      _id: Types.ObjectId,
+      _id: string,
       tenantId?: string,
-    ): ISkill & { _id: Types.ObjectId } => {
+    ): ISkill & { _id: string } => {
       const skill = makeSkill({
         name: 'research',
         description: 'Research things',
-        author: new Types.ObjectId(),
+        author: uuidv7(),
         authorName: 'GitHub Sync',
         source: 'github',
         sourceMetadata: { provider: 'github', sourceId: 'librechat-skills', upstreamId },
@@ -1356,7 +1356,7 @@ describe('createGitHubSkillSyncRunner', () => {
     const existing = makeSkill({
       name: 'research',
       description: 'Old description',
-      author: new Types.ObjectId(),
+      author: uuidv7(),
       authorName: 'GitHub Sync',
       frontmatter: { 'allowed-tools': ['old-tool'] },
       source: 'github',
@@ -1369,7 +1369,7 @@ describe('createGitHubSkillSyncRunner', () => {
         ref: 'main',
         skillPath: 'skills/research',
       },
-    }) as ISkill & { _id: Types.ObjectId };
+    }) as ISkill & { _id: string };
     const deps = createDeps({
       getConfig: () => ({
         github: {
@@ -1442,7 +1442,7 @@ describe('createGitHubSkillSyncRunner', () => {
         ref: 'main',
         skillPath: 'skills/research',
       },
-    }) as ISkill & { _id: Types.ObjectId };
+    }) as ISkill & { _id: string };
     const deps = createDeps({
       findSkillBySourceIdentity: jest.fn(async () => otherTenantSkill),
       listSkillsBySource: jest.fn(async () => [otherTenantSkill]),
@@ -1532,7 +1532,7 @@ describe('createGitHubSkillSyncRunner', () => {
         ref: 'main',
         skillPath: 'skills/research',
       },
-    }) as ISkill & { _id: Types.ObjectId };
+    }) as ISkill & { _id: string };
     const deps = createDeps({
       fetchFn,
       findSkillBySourceIdentity: jest.fn(async ({ upstreamId }) =>
@@ -1590,7 +1590,7 @@ describe('createGitHubSkillSyncRunner', () => {
         ref: 'main',
         skillPath: 'skills/old-research',
       },
-    }) as ISkill & { _id: Types.ObjectId };
+    }) as ISkill & { _id: string };
     const unchangedFile = makeSkillFile(existing, {
       sourceMetadata: {
         provider: 'github',
@@ -1635,7 +1635,7 @@ describe('createGitHubSkillSyncRunner', () => {
     const existing = makeSkill({
       name: 'research',
       description: 'Old description',
-      author: new Types.ObjectId(),
+      author: uuidv7(),
       authorName: 'GitHub Sync',
       source: 'github',
       sourceMetadata: {
@@ -1647,7 +1647,7 @@ describe('createGitHubSkillSyncRunner', () => {
         ref: 'main',
         skillPath: 'skills/research',
       },
-    }) as ISkill & { _id: Types.ObjectId };
+    }) as ISkill & { _id: string };
     const afterFileSync = { ...existing, version: existing.version + 2 };
     const deps = createDeps({
       findSkillBySourceIdentity: jest.fn(async () => existing),
@@ -1682,7 +1682,7 @@ describe('createGitHubSkillSyncRunner', () => {
       description: 'Old description',
       body: 'Old body',
       frontmatter: { 'allowed-tools': ['old-tool'] },
-      author: new Types.ObjectId(),
+      author: uuidv7(),
       authorName: 'GitHub Sync',
       source: 'github',
       sourceMetadata: {
@@ -1694,7 +1694,7 @@ describe('createGitHubSkillSyncRunner', () => {
         ref: 'main',
         skillPath: 'skills/research',
       },
-    }) as ISkill & { _id: Types.ObjectId };
+    }) as ISkill & { _id: string };
     const edited = {
       ...existing,
       version: existing.version + 1,
@@ -1725,7 +1725,7 @@ describe('createGitHubSkillSyncRunner', () => {
       description: 'Research things',
       body: skillMarkdown,
       frontmatter: {},
-      author: new Types.ObjectId(),
+      author: uuidv7(),
       authorName: 'GitHub Sync',
       source: 'github',
       sourceMetadata: {
@@ -1741,7 +1741,7 @@ describe('createGitHubSkillSyncRunner', () => {
         syncedAt: '2026-05-30T00:00:00.000Z',
         syncStatus: 'synced',
       },
-    }) as ISkill & { _id: Types.ObjectId };
+    }) as ISkill & { _id: string };
     const unchangedFile = makeSkillFile(existing, {
       sourceMetadata: {
         provider: 'github',
@@ -1775,7 +1775,7 @@ describe('createGitHubSkillSyncRunner', () => {
       name: 'research',
       description: 'Old description',
       body: 'Old body',
-      author: new Types.ObjectId(),
+      author: uuidv7(),
       authorName: 'GitHub Sync',
       source: 'github',
       sourceMetadata: {
@@ -1787,7 +1787,7 @@ describe('createGitHubSkillSyncRunner', () => {
         ref: 'main',
         skillPath: 'skills/research',
       },
-    }) as ISkill & { _id: Types.ObjectId };
+    }) as ISkill & { _id: string };
     const deps = createDeps({
       findSkillBySourceIdentity: jest.fn(async () => existing),
       getSkillById: jest.fn(async () => existing),
@@ -1813,7 +1813,7 @@ describe('createGitHubSkillSyncRunner', () => {
       name: 'research',
       description: 'Old description',
       body: 'Old body',
-      author: new Types.ObjectId(),
+      author: uuidv7(),
       authorName: 'GitHub Sync',
       source: 'github',
       sourceMetadata: {
@@ -1825,19 +1825,17 @@ describe('createGitHubSkillSyncRunner', () => {
         ref: 'main',
         skillPath: 'skills/research',
       },
-    }) as ISkill & { _id: Types.ObjectId };
+    }) as ISkill & { _id: string };
     const oldFile = makeSkillFile(existing);
-    const files = new Map<string, ISkillFile & { _id: Types.ObjectId }>([
-      [oldFile.relativePath, oldFile],
-    ]);
+    const files = new Map<string, ISkillFile & { _id: string }>([[oldFile.relativePath, oldFile]]);
     const upsertSkillFile = jest.fn(
       async (
         row: Parameters<GitHubSkillSyncDeps['upsertSkillFile']>[0],
-      ): Promise<ISkillFile & { _id: Types.ObjectId }> => {
+      ): Promise<ISkillFile & { _id: string }> => {
         const current = files.get(row.relativePath);
         const next = {
-          _id: current?._id ?? new Types.ObjectId(),
-          skillId: row.skillId as Types.ObjectId,
+          _id: current?._id ?? uuidv7(),
+          skillId: row.skillId as string,
           relativePath: row.relativePath,
           file_id: row.file_id,
           filename: row.filename,

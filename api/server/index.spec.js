@@ -1,8 +1,15 @@
 const fs = require('fs');
+const net = require('net');
 const path = require('path');
 const request = require('supertest');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const mongoose = require('mongoose');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb } = require('@librechat/data-schemas/testing');
+
+// Boot seeds/reads PG-backed domains; `findUser` is the one seam the 500-error test drives to throw.
+jest.mock('~/models', () => ({
+  ...jest.requireActual('~/models'),
+  findUser: jest.fn(),
+}));
 
 jest.mock('~/server/services/Config', () => ({
   loadCustomConfig: jest.fn(() => Promise.resolve({})),
@@ -111,11 +118,10 @@ describe('Startup readiness wiring', () => {
 });
 
 describe('Server Configuration', () => {
-  // Increase the default timeout to allow for Mongo cleanup
   jest.setTimeout(30_000);
 
-  let mongoServer;
   let app;
+  let t;
 
   /** Mocked fs.readFileSync for index.html */
   const originalReadFileSync = fs.readFileSync;
@@ -150,9 +156,16 @@ describe('Server Configuration', () => {
       '<!DOCTYPE html><html><head><title>LibreChat</title></head><body><div id="root"></div></body></html>',
     );
 
-    mongoServer = await MongoMemoryServer.create();
-    process.env.MONGO_URI = mongoServer.getUri();
     process.env.PORT = '0'; // Use a random available port
+
+    // The server boot path seeds and reads PG-backed domains (seedDatabase, interface
+    // permissions), so the DAL singleton must point at an isolated test DB BEFORE the server
+    // module loads and `startServer()` runs. The test DB is already migrated from the template,
+    // so skip the in-process migrator (which would open its own owner-role pool).
+    process.env.SKIP_DB_MIGRATIONS = 'true';
+    t = await createTestDb();
+    setDbForTests(t.app);
+
     app = require('~/server');
 
     // Wait for the app to be healthy
@@ -160,8 +173,13 @@ describe('Server Configuration', () => {
   });
 
   afterAll(async () => {
-    await mongoServer.stop();
-    await mongoose.disconnect();
+    // `require('~/server')` auto-boots and calls `app.listen`, leaving an HTTP server the module
+    // never exposes for shutdown. Close it here so the jest worker exits cleanly instead of being
+    // force-exited by the lingering listener.
+    await closeBootServer();
+    setDbForTests(undefined);
+    await t.drop();
+    delete process.env.SKIP_DB_MIGRATIONS;
   });
 
   it('should return OK for /health', async () => {
@@ -241,10 +259,10 @@ describe('Server Configuration', () => {
   it('should return 500 for unknown errors via ErrorController', async () => {
     // Testing the error handling here on top of unit tests to ensure the middleware is correctly integrated
 
-    // Mock MongoDB operations to fail
-    const originalFindOne = mongoose.models.User.findOne;
-    const mockError = new Error('MongoDB operation failed');
-    mongoose.models.User.findOne = jest.fn().mockImplementation(() => {
+    // Force the DAL user lookup to fail so the error propagates through to ErrorController.
+    const { findUser } = require('~/models');
+    const mockError = new Error('Database operation failed');
+    findUser.mockImplementationOnce(() => {
       throw mockError;
     });
 
@@ -257,11 +275,17 @@ describe('Server Configuration', () => {
       expect(response.status).toBe(500);
       expect(response.text).toBe('An unknown error occurred.');
     } finally {
-      // Restore original function
-      mongoose.models.User.findOne = originalFindOne;
+      findUser.mockReset();
     }
   });
 });
+
+// Closes any HTTP server left listening by the auto-booted server module (supertest's per-request
+// servers have already closed by teardown, so only the `app.listen` listener remains).
+async function closeBootServer() {
+  const servers = process._getActiveHandles().filter((handle) => handle instanceof net.Server);
+  await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+}
 
 // Polls the /health endpoint every 30ms for up to 10 seconds to wait for the server to start completely
 async function healthCheckPoll(app, retries = 0) {

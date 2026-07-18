@@ -3,7 +3,6 @@ import { Constants } from '@librechat/agents';
 import { logger } from '@librechat/data-schemas';
 import type { ToolSessionMap, CodeSessionContext } from '@librechat/agents';
 import type { CodeEnvRef } from 'librechat-data-provider';
-import type { Types } from 'mongoose';
 import type { ServerRequest } from '~/types';
 import { extractInvokedSkillsFromPayload } from './run';
 import { SKILL_FILE_PREFIX } from './skills';
@@ -22,7 +21,7 @@ export interface PrimeSkillFilesParams {
   skill: {
     body: string;
     name: string;
-    _id: Types.ObjectId | string;
+    _id: string;
     /** Monotonic counter on the skill record. Bumped on every edit
      *  (frontmatter / body / file upsert). Threaded into `codeEnvRef.version`
      *  so codeapi's sessionKey scopes the cache per-revision. */
@@ -61,7 +60,7 @@ export interface PrimeSkillFilesParams {
    *  internally — caller can fire-and-forget without losing visibility. */
   updateSkillFileCodeEnvIds?: (
     updates: Array<{
-      skillId: Types.ObjectId | string;
+      skillId: string;
       relativePath: string;
       codeEnvRef: CodeEnvRef;
     }>,
@@ -323,22 +322,22 @@ export interface PrimeInvokedSkillsDeps {
   req: ServerRequest;
   /** Raw message payload (before formatAgentMessages). Used to extract invoked skill names. */
   payload: Array<Partial<{ role: string; content: unknown }>>;
-  accessibleSkillIds: Types.ObjectId[];
+  accessibleSkillIds: string[];
   /** `execute_code` capability flag for the run. When false, the batch-upload
    *  path is skipped entirely — skill bodies still reconstruct for history
    *  rebuilds, but no sandbox traffic is generated. */
   codeEnvAvailable: boolean;
   getSkillByName: (
     name: string,
-    accessibleIds: Types.ObjectId[],
+    accessibleIds: string[],
   ) => Promise<{
     body: string;
     name: string;
-    _id: Types.ObjectId;
+    _id: string;
     version: number;
     fileCount: number;
   } | null>;
-  listSkillFiles: (skillId: Types.ObjectId | string) => Promise<SkillFileRecord[]>;
+  listSkillFiles: (skillId: string) => Promise<SkillFileRecord[]>;
   getStrategyFunctions: PrimeSkillFilesParams['getStrategyFunctions'];
   batchUploadCodeEnvFiles: PrimeSkillFilesParams['batchUploadCodeEnvFiles'];
   getSessionInfo?: PrimeSkillFilesParams['getSessionInfo'];
@@ -386,7 +385,7 @@ export async function primeInvokedSkills(
   const resolvedSkills: Array<{
     body: string;
     name: string;
-    _id: Types.ObjectId;
+    _id: string;
     version: number;
     fileCount: number;
   }> = [];

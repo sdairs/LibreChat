@@ -133,10 +133,10 @@ describe('Environment Variable Extraction', () => {
       expect(isSensitiveEnvVar('JWT_REFRESH_SECRET')).toBe(true);
       expect(isSensitiveEnvVar('CREDS_KEY')).toBe(true);
       expect(isSensitiveEnvVar('CREDS_IV')).toBe(true);
-      expect(isSensitiveEnvVar('MEILI_MASTER_KEY')).toBe(true);
-      expect(isSensitiveEnvVar('MONGO_URI')).toBe(true);
-      expect(isSensitiveEnvVar('REDIS_URI')).toBe(true);
-      expect(isSensitiveEnvVar('REDIS_PASSWORD')).toBe(true);
+      expect(isSensitiveEnvVar('DATABASE_URL')).toBe(true);
+      expect(isSensitiveEnvVar('MIGRATE_DATABASE_URL')).toBe(true);
+      expect(isSensitiveEnvVar('CLICKHOUSE_URL')).toBe(true);
+      expect(isSensitiveEnvVar('CLICKHOUSE_PASSWORD')).toBe(true);
     });
 
     it('should allow non-infrastructure vars through (including operator-configured secrets)', () => {
@@ -159,10 +159,10 @@ describe('Environment Variable Extraction', () => {
       process.env.JWT_REFRESH_SECRET = 'super-secret-refresh';
       process.env.CREDS_KEY = 'encryption-key';
       process.env.CREDS_IV = 'encryption-iv';
-      process.env.MEILI_MASTER_KEY = 'meili-key';
-      process.env.MONGO_URI = 'mongodb://user:pass@host/db';
-      process.env.REDIS_URI = 'redis://:pass@host:6379';
-      process.env.REDIS_PASSWORD = 'redis-pass';
+      process.env.DATABASE_URL = 'postgresql://user:pass@host/db';
+      process.env.MIGRATE_DATABASE_URL = 'postgresql://owner:pass@host/db';
+      process.env.CLICKHOUSE_URL = 'http://user:pass@host:8123';
+      process.env.CLICKHOUSE_PASSWORD = 'ch-pass';
       process.env.OPENAI_API_KEY = 'sk-legit-key';
     });
 
@@ -171,15 +171,15 @@ describe('Environment Variable Extraction', () => {
       expect(extractEnvVariable('${JWT_REFRESH_SECRET}')).toBe('${JWT_REFRESH_SECRET}');
       expect(extractEnvVariable('${CREDS_KEY}')).toBe('${CREDS_KEY}');
       expect(extractEnvVariable('${CREDS_IV}')).toBe('${CREDS_IV}');
-      expect(extractEnvVariable('${MEILI_MASTER_KEY}')).toBe('${MEILI_MASTER_KEY}');
-      expect(extractEnvVariable('${MONGO_URI}')).toBe('${MONGO_URI}');
-      expect(extractEnvVariable('${REDIS_URI}')).toBe('${REDIS_URI}');
-      expect(extractEnvVariable('${REDIS_PASSWORD}')).toBe('${REDIS_PASSWORD}');
+      expect(extractEnvVariable('${DATABASE_URL}')).toBe('${DATABASE_URL}');
+      expect(extractEnvVariable('${MIGRATE_DATABASE_URL}')).toBe('${MIGRATE_DATABASE_URL}');
+      expect(extractEnvVariable('${CLICKHOUSE_URL}')).toBe('${CLICKHOUSE_URL}');
+      expect(extractEnvVariable('${CLICKHOUSE_PASSWORD}')).toBe('${CLICKHOUSE_PASSWORD}');
     });
 
     it('should refuse to resolve sensitive vars in composite strings (multi-match path)', () => {
       expect(extractEnvVariable('key=${JWT_SECRET}&more')).toBe('key=${JWT_SECRET}&more');
-      expect(extractEnvVariable('db=${MONGO_URI}/extra')).toBe('db=${MONGO_URI}/extra');
+      expect(extractEnvVariable('db=${DATABASE_URL}/extra')).toBe('db=${DATABASE_URL}/extra');
     });
 
     it('should still resolve non-sensitive vars normally', () => {

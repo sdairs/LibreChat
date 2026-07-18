@@ -404,10 +404,7 @@ export const premiumCacheTokenValues: Record<
   'gpt-5.6-luna': { threshold: 272000, write: 2.5, read: 0.2 },
 };
 
-export function createTxMethods(
-  _mongoose: typeof import('mongoose'),
-  txDeps: TxDeps,
-): {
+export function createTxMethods(txDeps: TxDeps): {
   tokenValues: Record<
     string,
     {

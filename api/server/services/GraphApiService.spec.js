@@ -24,30 +24,16 @@ jest.mock('~/server/services/Files/strategies', () => ({
   getStrategyFunctions: jest.fn(),
 }));
 
-const mongoose = require('mongoose');
 const client = require('openid-client');
-const { MongoMemoryServer } = require('mongodb-memory-server');
 const { Client } = require('@microsoft/microsoft-graph-client');
 const { getOpenIdConfig } = require('~/strategies/openidStrategy');
 const getLogStores = require('~/cache/getLogStores');
 const GraphApiService = require('./GraphApiService');
 
 describe('GraphApiService', () => {
-  let mongoServer;
   let mockGraphClient;
   let mockTokensCache;
   let mockOpenIdConfig;
-
-  beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
-  });
-
-  afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
-  });
 
   afterEach(() => {
     // Clean up environment variables
@@ -56,7 +42,6 @@ describe('GraphApiService', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
-    await mongoose.connection.dropDatabase();
 
     // Set up environment variable for People.Read scope
     process.env.OPENID_GRAPH_SCOPES = 'User.Read,People.Read,Group.Read.All';

@@ -1,12 +1,13 @@
-import mongoose, { Types } from 'mongoose';
-import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { eq, sql } from 'drizzle-orm';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
-import type * as t from '~/types';
+
+import type { TestDb } from '~/testing';
+
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
 import { tenantStorage } from '~/config/tenantContext';
 import { createUserGroupMethods } from './userGroup';
-import groupSchema from '~/schema/group';
-import userSchema from '~/schema/user';
-import roleSchema from '~/schema/role';
+import { groups, roles, users } from '~/db/schema';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -14,65 +15,113 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-let mongoServer: MongoMemoryReplSet;
-let Group: mongoose.Model<t.IGroup>;
-let User: mongoose.Model<t.IUser>;
-let Role: mongoose.Model<t.IRole>;
+let t: TestDb;
 let methods: ReturnType<typeof createUserGroupMethods>;
 
-beforeAll(async () => {
-  /** Single-node replica set so transactional invalidation deferral is tested for real */
-  mongoServer = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
-  Group = mongoose.models.Group || mongoose.model<t.IGroup>('Group', groupSchema);
-  User = mongoose.models.User || mongoose.model<t.IUser>('User', userSchema);
-  Role = mongoose.models.Role || mongoose.model<t.IRole>('Role', roleSchema);
-  methods = createUserGroupMethods(mongoose);
-  await mongoose.connect(mongoServer.getUri());
-});
+type GroupRow = typeof groups.$inferSelect;
 
-afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
-});
+interface GroupSeed {
+  name?: string;
+  source?: 'local' | 'entra';
+  description?: string;
+  email?: string;
+  avatar?: string;
+  memberIds?: string[];
+  idOnTheSource?: string;
+}
 
-beforeEach(async () => {
-  await Group.deleteMany({});
-  await User.deleteMany({});
-  await Role.deleteMany({});
-});
+/** Inserts a real `groups` row and returns it (`.id` is the uuid primary key). */
+async function seedGroup(data: GroupSeed): Promise<GroupRow> {
+  const [row] = await t.db
+    .insert(groups)
+    .values({
+      id: newId(),
+      name: data.name ?? '',
+      source: data.source ?? 'local',
+      memberIds: data.memberIds ?? [],
+      description: data.description,
+      email: data.email,
+      avatar: data.avatar,
+      idOnTheSource: data.idOnTheSource,
+      tenantId: getInsertTenantId(),
+    })
+    .returning();
+  return row;
+}
 
-async function createTestUser(overrides: Partial<t.IUser> = {}) {
-  return User.create({
+/** Seeds a user and returns a `{ _id }` handle mirroring the lean doc shape the specs used. */
+async function createTestUser(
+  overrides: { name?: string; email?: string; role?: string; idOnTheSource?: string } = {},
+): Promise<{ _id: string }> {
+  const id = await seedUser(t.db, {
     name: 'Test User',
-    email: `user-${new Types.ObjectId()}@test.com`,
-    password: 'password123',
     provider: 'local',
     role: SystemRoles.USER,
     ...overrides,
   });
+  return { _id: id };
 }
+
+/** All groups the given member key belongs to. */
+async function groupsWithMember(memberId: string): Promise<GroupRow[]> {
+  return t.db
+    .select()
+    .from(groups)
+    .where(sql`${memberId} = ANY(${groups.memberIds})`);
+}
+
+/** Single group by name (or undefined). */
+async function groupByName(name: string): Promise<GroupRow | undefined> {
+  const [row] = await t.db.select().from(groups).where(eq(groups.name, name)).limit(1);
+  return row;
+}
+
+/** Single group by external id (or undefined). */
+async function groupByExternalId(idOnTheSource: string): Promise<GroupRow | undefined> {
+  const [row] = await t.db
+    .select()
+    .from(groups)
+    .where(eq(groups.idOnTheSource, idOnTheSource))
+    .limit(1);
+  return row;
+}
+
+beforeAll(async () => {
+  t = await createTestDb();
+  setDbForTests(t.app);
+  methods = createUserGroupMethods();
+});
+
+afterAll(async () => {
+  setDbForTests(undefined);
+  await t.drop();
+});
+
+beforeEach(async () => {
+  await truncateAllTables(t);
+});
 
 describe('userGroup methods', () => {
   describe('findGroupById', () => {
     it('returns the group when it exists', async () => {
-      const group = await Group.create({ name: 'Engineering', source: 'local' });
-      const found = await methods.findGroupById(group._id);
+      const group = await seedGroup({ name: 'Engineering', source: 'local' });
+      const found = await methods.findGroupById(group.id);
       expect(found).toBeTruthy();
       expect(found!.name).toBe('Engineering');
     });
 
     it('returns null when group does not exist', async () => {
-      const found = await methods.findGroupById(new Types.ObjectId());
+      const found = await methods.findGroupById(newId());
       expect(found).toBeNull();
     });
 
     it('respects projection parameter', async () => {
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Engineering',
         description: 'The eng team',
         source: 'local',
       });
-      const found = await methods.findGroupById(group._id, { name: 1 });
+      const found = await methods.findGroupById(group.id, { name: 1 });
       expect(found!.name).toBe('Engineering');
       expect(found!.description).toBeUndefined();
     });
@@ -80,11 +129,7 @@ describe('userGroup methods', () => {
 
   describe('findGroupByExternalId', () => {
     it('finds a group by its external Entra ID', async () => {
-      await Group.create({
-        name: 'Entra Group',
-        source: 'entra',
-        idOnTheSource: 'entra-abc-123',
-      });
+      await seedGroup({ name: 'Entra Group', source: 'entra', idOnTheSource: 'entra-abc-123' });
       const found = await methods.findGroupByExternalId('entra-abc-123', 'entra');
       expect(found).toBeTruthy();
       expect(found!.name).toBe('Entra Group');
@@ -98,12 +143,10 @@ describe('userGroup methods', () => {
 
   describe('findGroupsByNamePattern', () => {
     beforeEach(async () => {
-      await Group.create([
-        { name: 'Engineering', source: 'local', description: 'Eng team' },
-        { name: 'Design', source: 'local', email: 'design@co.com' },
-        { name: 'Entra Eng', source: 'entra', idOnTheSource: 'ext-1' },
-        { name: 'Literal .* Group', source: 'local' },
-      ]);
+      await seedGroup({ name: 'Engineering', source: 'local', description: 'Eng team' });
+      await seedGroup({ name: 'Design', source: 'local', email: 'design@co.com' });
+      await seedGroup({ name: 'Entra Eng', source: 'entra', idOnTheSource: 'ext-1' });
+      await seedGroup({ name: 'Literal .* Group', source: 'local' });
     });
 
     it('finds groups by name pattern (case-insensitive)', async () => {
@@ -137,7 +180,7 @@ describe('userGroup methods', () => {
 
     it('respects limit parameter', async () => {
       for (let i = 0; i < 5; i++) {
-        await Group.create({ name: `Numbered Group ${i}`, source: 'local' });
+        await seedGroup({ name: `Numbered Group ${i}`, source: 'local' });
       }
       const results = await methods.findGroupsByNamePattern('Numbered', null, 2);
       expect(results).toHaveLength(2);
@@ -147,33 +190,27 @@ describe('userGroup methods', () => {
   describe('findGroupsByMemberId', () => {
     it('returns groups the user is a member of via idOnTheSource', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      await Group.create([
-        { name: 'Group A', source: 'local', memberIds: ['user-ext-1'] },
-        { name: 'Group B', source: 'local', memberIds: ['user-ext-1'] },
-        { name: 'Group C', source: 'local', memberIds: ['other-user'] },
-      ]);
+      await seedGroup({ name: 'Group A', source: 'local', memberIds: ['user-ext-1'] });
+      await seedGroup({ name: 'Group B', source: 'local', memberIds: ['user-ext-1'] });
+      await seedGroup({ name: 'Group C', source: 'local', memberIds: ['other-user'] });
 
-      const groups = await methods.findGroupsByMemberId(user._id);
-      expect(groups).toHaveLength(2);
-      const names = groups.map((g) => g.name).sort();
+      const found = await methods.findGroupsByMemberId(user._id);
+      expect(found).toHaveLength(2);
+      const names = found.map((g) => g.name).sort();
       expect(names).toEqual(['Group A', 'Group B']);
     });
 
     it('returns empty array when user does not exist', async () => {
-      const groups = await methods.findGroupsByMemberId(new Types.ObjectId());
-      expect(groups).toEqual([]);
+      const found = await methods.findGroupsByMemberId(newId());
+      expect(found).toEqual([]);
     });
 
     it('falls back to userId string when user has no idOnTheSource', async () => {
       const user = await createTestUser();
-      await Group.create({
-        name: 'Group X',
-        source: 'local',
-        memberIds: [user._id.toString()],
-      });
+      await seedGroup({ name: 'Group X', source: 'local', memberIds: [user._id] });
 
-      const groups = await methods.findGroupsByMemberId(user._id);
-      expect(groups).toHaveLength(1);
+      const found = await methods.findGroupsByMemberId(user._id);
+      expect(found).toHaveLength(1);
     });
   });
 
@@ -197,117 +234,103 @@ describe('userGroup methods', () => {
     });
 
     it('updates existing group when found', async () => {
-      await Group.create({ name: 'Old Name', source: 'entra', idOnTheSource: 'ext-1' });
+      await seedGroup({ name: 'Old Name', source: 'entra', idOnTheSource: 'ext-1' });
       const group = await methods.upsertGroupByExternalId('ext-1', 'entra', {
         name: 'Updated Name',
       });
       expect(group!.name).toBe('Updated Name');
-      const count = await Group.countDocuments({ idOnTheSource: 'ext-1' });
-      expect(count).toBe(1);
+      const matched = await methods.findGroupsByExternalIds(['ext-1'], 'entra');
+      expect(matched).toHaveLength(1);
     });
   });
 
   describe('addUserToGroup', () => {
     it('adds user to group using idOnTheSource', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      const group = await Group.create({ name: 'Team', source: 'local' });
+      const group = await seedGroup({ name: 'Team', source: 'local' });
 
-      const { group: updatedGroup } = await methods.addUserToGroup(user._id, group._id);
+      const { group: updatedGroup } = await methods.addUserToGroup(user._id, group.id);
       expect(updatedGroup!.memberIds).toContain('user-ext-1');
     });
 
     it('falls back to userId string when user has no idOnTheSource', async () => {
       const user = await createTestUser();
-      const group = await Group.create({ name: 'Team', source: 'local' });
+      const group = await seedGroup({ name: 'Team', source: 'local' });
 
-      const { group: updatedGroup } = await methods.addUserToGroup(user._id, group._id);
-      expect(updatedGroup!.memberIds).toContain(user._id.toString());
+      const { group: updatedGroup } = await methods.addUserToGroup(user._id, group.id);
+      expect(updatedGroup!.memberIds).toContain(user._id);
     });
 
-    it('is idempotent — $addToSet prevents duplicates', async () => {
+    it('is idempotent — append-if-absent prevents duplicates', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      const group = await Group.create({ name: 'Team', source: 'local' });
+      const group = await seedGroup({ name: 'Team', source: 'local' });
 
-      await methods.addUserToGroup(user._id, group._id);
-      const { group: updatedGroup } = await methods.addUserToGroup(user._id, group._id);
+      await methods.addUserToGroup(user._id, group.id);
+      const { group: updatedGroup } = await methods.addUserToGroup(user._id, group.id);
       expect(updatedGroup!.memberIds!.filter((id) => id === 'user-ext-1')).toHaveLength(1);
     });
 
     it('throws when user does not exist', async () => {
-      const group = await Group.create({ name: 'Team', source: 'local' });
-      await expect(methods.addUserToGroup(new Types.ObjectId(), group._id)).rejects.toThrow(
-        /User not found/,
-      );
+      const group = await seedGroup({ name: 'Team', source: 'local' });
+      await expect(methods.addUserToGroup(newId(), group.id)).rejects.toThrow(/User not found/);
     });
   });
 
   describe('removeUserFromGroup', () => {
     it('removes user from group', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      const group = await Group.create({
-        name: 'Team',
-        source: 'local',
-        memberIds: ['user-ext-1'],
-      });
+      const group = await seedGroup({ name: 'Team', source: 'local', memberIds: ['user-ext-1'] });
 
-      const { group: updatedGroup } = await methods.removeUserFromGroup(user._id, group._id);
-      expect(updatedGroup!.memberIds).not.toContain('user-ext-1');
+      const { group: updatedGroup } = await methods.removeUserFromGroup(user._id, group.id);
+      expect(updatedGroup!.memberIds ?? []).not.toContain('user-ext-1');
     });
 
     it('throws when user does not exist', async () => {
-      const group = await Group.create({ name: 'Team', source: 'local' });
-      await expect(methods.removeUserFromGroup(new Types.ObjectId(), group._id)).rejects.toThrow(
+      const group = await seedGroup({ name: 'Team', source: 'local' });
+      await expect(methods.removeUserFromGroup(newId(), group.id)).rejects.toThrow(
         /User not found/,
       );
     });
 
     it('is safe when user is not a member', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      const group = await Group.create({
-        name: 'Team',
-        source: 'local',
-        memberIds: ['other-user'],
-      });
+      const group = await seedGroup({ name: 'Team', source: 'local', memberIds: ['other-user'] });
 
-      const { group: updatedGroup } = await methods.removeUserFromGroup(user._id, group._id);
+      const { group: updatedGroup } = await methods.removeUserFromGroup(user._id, group.id);
       expect(updatedGroup!.memberIds).toEqual(['other-user']);
     });
   });
 
   describe('removeUserFromAllGroups', () => {
     it('removes user from every group they belong to', async () => {
-      const userId = new Types.ObjectId();
-      await Group.create([
-        { name: 'Group A', source: 'local', memberIds: [userId.toString(), 'other'] },
-        { name: 'Group B', source: 'local', memberIds: [userId.toString()] },
-        { name: 'Group C', source: 'local', memberIds: ['other'] },
-      ]);
+      const userId = newId();
+      await seedGroup({ name: 'Group A', source: 'local', memberIds: [userId, 'other'] });
+      await seedGroup({ name: 'Group B', source: 'local', memberIds: [userId] });
+      await seedGroup({ name: 'Group C', source: 'local', memberIds: ['other'] });
 
-      await methods.removeUserFromAllGroups(userId.toString());
+      await methods.removeUserFromAllGroups(userId);
 
-      const groups = await Group.find({ memberIds: userId.toString() });
-      expect(groups).toHaveLength(0);
+      const remaining = await groupsWithMember(userId);
+      expect(remaining).toHaveLength(0);
 
-      const groupC = await Group.findOne({ name: 'Group C' });
+      const groupC = await groupByName('Group C');
       expect(groupC!.memberIds).toContain('other');
     });
 
     it('is a no-op when user is not in any groups', async () => {
-      await Group.create({ name: 'Group A', source: 'local', memberIds: ['other'] });
-      await expect(
-        methods.removeUserFromAllGroups(new Types.ObjectId().toString()),
-      ).resolves.not.toThrow();
+      await seedGroup({ name: 'Group A', source: 'local', memberIds: ['other'] });
+      await expect(methods.removeUserFromAllGroups(newId())).resolves.not.toThrow();
     });
   });
 
   describe('getUserGroups', () => {
     it('delegates to findGroupsByMemberId', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      await Group.create({ name: 'Team', source: 'local', memberIds: ['user-ext-1'] });
+      await seedGroup({ name: 'Team', source: 'local', memberIds: ['user-ext-1'] });
 
-      const groups = await methods.getUserGroups(user._id);
-      expect(groups).toHaveLength(1);
-      expect(groups[0].name).toBe('Team');
+      const found = await methods.getUserGroups(user._id);
+      expect(found).toHaveLength(1);
+      expect(found[0].name).toBe('Team');
     });
   });
 
@@ -315,7 +338,7 @@ describe('userGroup methods', () => {
     it('returns USER, ROLE, and PUBLIC principals', async () => {
       const user = await createTestUser({ role: SystemRoles.ADMIN });
       const principals = await methods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         role: SystemRoles.ADMIN,
       });
 
@@ -327,25 +350,21 @@ describe('userGroup methods', () => {
 
     it('includes group principals when user is a member', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      const group = await Group.create({
-        name: 'Team',
-        source: 'local',
-        memberIds: ['user-ext-1'],
-      });
+      const group = await seedGroup({ name: 'Team', source: 'local', memberIds: ['user-ext-1'] });
 
       const principals = await methods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         role: SystemRoles.USER,
       });
 
       const groupPrincipal = principals.find((p) => p.principalType === PrincipalType.GROUP);
       expect(groupPrincipal).toBeTruthy();
-      expect(groupPrincipal!.principalId!.toString()).toBe(group._id.toString());
+      expect(groupPrincipal!.principalId!.toString()).toBe(group.id);
     });
 
     it('queries user role from DB when role param is undefined', async () => {
       const user = await createTestUser({ role: SystemRoles.ADMIN });
-      const principals = await methods.getUserPrincipals({ userId: user._id.toString() });
+      const principals = await methods.getUserPrincipals({ userId: user._id });
 
       const rolePrincipal = principals.find((p) => p.principalType === PrincipalType.ROLE);
       expect(rolePrincipal).toBeTruthy();
@@ -354,32 +373,27 @@ describe('userGroup methods', () => {
 
     it('omits role principal when role is empty/whitespace', async () => {
       const user = await createTestUser({ role: '  ' });
-      const principals = await methods.getUserPrincipals({
-        userId: user._id.toString(),
-        role: '  ',
-      });
+      const principals = await methods.getUserPrincipals({ userId: user._id, role: '  ' });
 
       const rolePrincipal = principals.find((p) => p.principalType === PrincipalType.ROLE);
       expect(rolePrincipal).toBeUndefined();
     });
 
-    it('converts string userId to ObjectId for USER principal', async () => {
+    it('exposes the user id string as the USER principal id', async () => {
       const user = await createTestUser();
       const principals = await methods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         role: SystemRoles.USER,
       });
 
       const userPrincipal = principals.find((p) => p.principalType === PrincipalType.USER);
-      expect(userPrincipal!.principalId).toBeInstanceOf(Types.ObjectId);
+      expect(typeof userPrincipal!.principalId).toBe('string');
+      expect(userPrincipal!.principalId).toBe(user._id);
     });
 
-    it('includes null role when role param is null', async () => {
+    it('omits role principal when role param is null', async () => {
       const user = await createTestUser({ role: SystemRoles.USER });
-      const principals = await methods.getUserPrincipals({
-        userId: user._id.toString(),
-        role: null,
-      });
+      const principals = await methods.getUserPrincipals({ userId: user._id, role: null });
 
       const rolePrincipal = principals.find((p) => p.principalType === PrincipalType.ROLE);
       expect(rolePrincipal).toBeUndefined();
@@ -387,7 +401,7 @@ describe('userGroup methods', () => {
 
     it('uses a supplied idOnTheSource authoritatively over the stored value', async () => {
       const user = await createTestUser({ idOnTheSource: 'stored-ext-id' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Team',
         source: 'entra',
         idOnTheSource: 'grp-ext',
@@ -395,18 +409,18 @@ describe('userGroup methods', () => {
       });
 
       const principals = await methods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         role: SystemRoles.USER,
         idOnTheSource: 'passed-ext-id',
       });
 
       const groupPrincipal = principals.find((p) => p.principalType === PrincipalType.GROUP);
-      expect(groupPrincipal!.principalId!.toString()).toBe(group._id.toString());
+      expect(groupPrincipal!.principalId!.toString()).toBe(group.id);
     });
 
     it('resolves groups without a user document when idOnTheSource is supplied', async () => {
-      const missingUserId = new Types.ObjectId().toString();
-      const group = await Group.create({
+      const missingUserId = newId();
+      const group = await seedGroup({
         name: 'Orphan Team',
         source: 'entra',
         idOnTheSource: 'grp-orphan',
@@ -420,47 +434,43 @@ describe('userGroup methods', () => {
       });
 
       const groupPrincipal = principals.find((p) => p.principalType === PrincipalType.GROUP);
-      expect(groupPrincipal!.principalId!.toString()).toBe(group._id.toString());
+      expect(groupPrincipal!.principalId!.toString()).toBe(group.id);
     });
 
     it('treats idOnTheSource null as a local user keyed by user id', async () => {
       const user = await createTestUser();
-      const group = await Group.create({
-        name: 'Local Team',
-        source: 'local',
-        memberIds: [user._id.toString()],
-      });
+      const group = await seedGroup({ name: 'Local Team', source: 'local', memberIds: [user._id] });
 
       const principals = await methods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         role: SystemRoles.USER,
         idOnTheSource: null,
       });
 
       const groupPrincipal = principals.find((p) => p.principalType === PrincipalType.GROUP);
-      expect(groupPrincipal!.principalId!.toString()).toBe(group._id.toString());
+      expect(groupPrincipal!.principalId!.toString()).toBe(group.id);
     });
 
     it('falls back to resolving role and idOnTheSource from the DB when both are omitted', async () => {
       const user = await createTestUser({ role: SystemRoles.ADMIN, idOnTheSource: 'ext-99' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Entra Team',
         source: 'entra',
         idOnTheSource: 'grp-99',
         memberIds: ['ext-99'],
       });
 
-      const principals = await methods.getUserPrincipals({ userId: user._id.toString() });
+      const principals = await methods.getUserPrincipals({ userId: user._id });
 
       const rolePrincipal = principals.find((p) => p.principalType === PrincipalType.ROLE);
       expect(rolePrincipal!.principalId).toBe(SystemRoles.ADMIN);
       const groupPrincipal = principals.find((p) => p.principalType === PrincipalType.GROUP);
-      expect(groupPrincipal!.principalId!.toString()).toBe(group._id.toString());
+      expect(groupPrincipal!.principalId!.toString()).toBe(group.id);
     });
 
     it('returns only the group id from the projected group query', async () => {
       const user = await createTestUser({ idOnTheSource: 'ext-proj' });
-      await Group.create({
+      await seedGroup({
         name: 'Projected Team',
         source: 'entra',
         idOnTheSource: 'grp-proj',
@@ -469,7 +479,7 @@ describe('userGroup methods', () => {
       });
 
       const principals = await methods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         role: SystemRoles.USER,
         idOnTheSource: 'ext-proj',
       });
@@ -498,11 +508,14 @@ describe('userGroup methods', () => {
     }
 
     function createCachedMethods(cache: ReturnType<typeof createFakeCache>) {
-      return createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
+      return createUserGroupMethods({ getCache: jest.fn(() => cache) });
     }
 
     const groupPrincipalIds = (
-      principals: Array<{ principalType: PrincipalType; principalId?: string | Types.ObjectId }>,
+      principals: Array<{
+        principalType: PrincipalType;
+        principalId?: string;
+      }>,
     ) =>
       principals
         .filter((p) => p.principalType === PrincipalType.GROUP)
@@ -511,7 +524,7 @@ describe('userGroup methods', () => {
 
     it('serves repeat lookups from the cache without re-querying groups', async () => {
       const user = await createTestUser({ idOnTheSource: 'cache-ext-1' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Cached Team',
         source: 'entra',
         idOnTheSource: 'cache-grp-1',
@@ -519,38 +532,30 @@ describe('userGroup methods', () => {
       });
       const cache = createFakeCache();
       const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'cache-ext-1',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'cache-ext-1' };
 
       const first = await cachedMethods.getUserPrincipals(params);
-      const findSpy = jest.spyOn(Group, 'find');
+      const selectSpy = jest.spyOn(t.db, 'select');
       const second = await cachedMethods.getUserPrincipals(params);
-      expect(findSpy).not.toHaveBeenCalled();
-      findSpy.mockRestore();
+      expect(selectSpy).not.toHaveBeenCalled();
+      selectSpy.mockRestore();
 
       expect(first).toEqual(second);
-      expect(groupPrincipalIds(second)).toEqual([group._id.toString()]);
+      expect(groupPrincipalIds(second)).toEqual([group.id]);
       expect(cache.set).toHaveBeenCalledTimes(1);
-      expect(cache.set).toHaveBeenCalledWith('cache-ext-1', [group._id.toString()]);
+      expect(cache.set).toHaveBeenCalledWith('cache-ext-1', [group.id]);
     });
 
-    it('caches empty memberships and hydrates group ids as ObjectIds', async () => {
+    it('caches empty memberships and hydrates group ids as strings', async () => {
       const user = await createTestUser({ idOnTheSource: 'cache-ext-empty' });
       const cache = createFakeCache();
       const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'cache-ext-empty',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'cache-ext-empty' };
 
       await cachedMethods.getUserPrincipals(params);
       expect(cache.store.get('cache-ext-empty')).toEqual([]);
 
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Late Team',
         source: 'entra',
         idOnTheSource: 'cache-grp-late',
@@ -560,17 +565,18 @@ describe('userGroup methods', () => {
       const cached = await cachedMethods.getUserPrincipals(params);
       expect(groupPrincipalIds(cached)).toEqual([]);
 
-      cache.store.set('cache-ext-empty', [group._id.toString()]);
+      cache.store.set('cache-ext-empty', [group.id]);
       const hydrated = await cachedMethods.getUserPrincipals(params);
       const groupPrincipal = hydrated.find((p) => p.principalType === PrincipalType.GROUP);
-      expect(groupPrincipal!.principalId).toBeInstanceOf(Types.ObjectId);
+      expect(typeof groupPrincipal!.principalId).toBe('string');
+      expect(groupPrincipal!.principalId).toBe(group.id);
     });
 
     it('never caches role resolution', async () => {
       const user = await createTestUser({ role: SystemRoles.USER });
       const cache = createFakeCache();
       const cachedMethods = createCachedMethods(cache);
-      const params = { userId: user._id.toString(), idOnTheSource: null };
+      const params = { userId: user._id, idOnTheSource: null };
 
       const before = await cachedMethods.getUserPrincipals(params);
       expect(before).toContainEqual({
@@ -578,7 +584,7 @@ describe('userGroup methods', () => {
         principalId: SystemRoles.USER,
       });
 
-      await User.updateOne({ _id: user._id }, { $set: { role: SystemRoles.ADMIN } });
+      await t.db.update(users).set({ role: SystemRoles.ADMIN }).where(eq(users.id, user._id));
       const after = await cachedMethods.getUserPrincipals(params);
       expect(after).toContainEqual({
         principalType: PrincipalType.ROLE,
@@ -587,20 +593,17 @@ describe('userGroup methods', () => {
       expect(cache.set).toHaveBeenCalledTimes(1);
     });
 
-    it('bypasses the cache for session-scoped reads', async () => {
+    it('bypasses the cache for transaction-scoped reads', async () => {
       const user = await createTestUser({ idOnTheSource: 'cache-ext-session' });
       const cache = createFakeCache();
       const cachedMethods = createCachedMethods(cache);
-      const session = await mongoose.startSession();
 
-      try {
+      await t.app.withTransaction(async (tx) => {
         await cachedMethods.getUserPrincipals(
-          { userId: user._id.toString(), role: SystemRoles.USER, idOnTheSource: null },
-          session,
+          { userId: user._id, role: SystemRoles.USER, idOnTheSource: null },
+          tx,
         );
-      } finally {
-        await session.endSession();
-      }
+      });
 
       expect(cache.get).not.toHaveBeenCalled();
       expect(cache.set).not.toHaveBeenCalled();
@@ -608,7 +611,7 @@ describe('userGroup methods', () => {
 
     it('reflects membership changes immediately via invalidation', async () => {
       const user = await createTestUser({ idOnTheSource: 'inv-ext-1' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Invalidation Team',
         source: 'entra',
         idOnTheSource: 'inv-grp-1',
@@ -616,20 +619,14 @@ describe('userGroup methods', () => {
       });
       const cache = createFakeCache();
       const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'inv-ext-1',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'inv-ext-1' };
 
       expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
 
-      await cachedMethods.addUserToGroup(user._id, group._id);
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([
-        group._id.toString(),
-      ]);
+      await cachedMethods.addUserToGroup(user._id, group.id);
+      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([group.id]);
 
-      await cachedMethods.removeUserFromGroup(user._id, group._id);
+      await cachedMethods.removeUserFromGroup(user._id, group.id);
       expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
     });
 
@@ -637,11 +634,7 @@ describe('userGroup methods', () => {
       const user = await createTestUser({ idOnTheSource: 'inv-ext-2' });
       const cache = createFakeCache();
       const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'inv-ext-2',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'inv-ext-2' };
 
       expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
 
@@ -655,13 +648,13 @@ describe('userGroup methods', () => {
         group._id.toString(),
       ]);
 
-      await cachedMethods.deleteGroup(group._id);
+      await cachedMethods.deleteGroup(group._id.toString());
       expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
     });
 
     it('invalidates member keys extracted from bulk membership updates', async () => {
       const user = await createTestUser({ idOnTheSource: 'bulk-ext-1' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Bulk Team',
         source: 'entra',
         idOnTheSource: 'bulk-grp-1',
@@ -669,18 +662,12 @@ describe('userGroup methods', () => {
       });
       const cache = createFakeCache();
       const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'bulk-ext-1',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'bulk-ext-1' };
 
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([
-        group._id.toString(),
-      ]);
+      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([group.id]);
 
       await cachedMethods.bulkUpdateGroups(
-        { _id: group._id },
+        { _id: group.id },
         { $pullAll: { memberIds: ['bulk-ext-1'] } },
       );
 
@@ -690,7 +677,7 @@ describe('userGroup methods', () => {
     });
 
     it('clears the cache when a bulk update replaces memberIds wholesale', async () => {
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Wholesale Team',
         source: 'entra',
         idOnTheSource: 'bulk-grp-2',
@@ -700,7 +687,7 @@ describe('userGroup methods', () => {
       const cachedMethods = createCachedMethods(cache);
 
       await cachedMethods.bulkUpdateGroups(
-        { _id: group._id },
+        { _id: group.id },
         { $set: { memberIds: ['bulk-ext-new'] } },
       );
 
@@ -709,7 +696,7 @@ describe('userGroup methods', () => {
 
     it('invalidates previous and new members when memberIds are replaced by id', async () => {
       const user = await createTestUser({ idOnTheSource: 'upd-ext-old' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Update Team',
         source: 'entra',
         idOnTheSource: 'upd-grp-1',
@@ -717,17 +704,11 @@ describe('userGroup methods', () => {
       });
       const cache = createFakeCache();
       const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'upd-ext-old',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'upd-ext-old' };
 
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([
-        group._id.toString(),
-      ]);
+      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([group.id]);
 
-      await cachedMethods.updateGroupById(group._id, { memberIds: ['upd-ext-new'] });
+      await cachedMethods.updateGroupById(group.id, { memberIds: ['upd-ext-new'] });
 
       expect(cache.delete).toHaveBeenCalledWith('upd-ext-old');
       expect(cache.delete).toHaveBeenCalledWith('upd-ext-new');
@@ -736,24 +717,24 @@ describe('userGroup methods', () => {
 
     it('ignores cached entries with invalid shapes and rebuilds them', async () => {
       const user = await createTestUser({ idOnTheSource: 'shape-ext-1' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Shape Team',
         source: 'entra',
         idOnTheSource: 'shape-grp-1',
         memberIds: ['shape-ext-1'],
       });
       const cache = createFakeCache();
-      cache.store.set('shape-ext-1', ['not-an-object-id']);
+      cache.store.set('shape-ext-1', ['not-a-uuid']);
       const cachedMethods = createCachedMethods(cache);
 
       const principals = await cachedMethods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         role: SystemRoles.USER,
         idOnTheSource: 'shape-ext-1',
       });
 
-      expect(groupPrincipalIds(principals)).toEqual([group._id.toString()]);
-      expect(cache.set).toHaveBeenCalledWith('shape-ext-1', [group._id.toString()]);
+      expect(groupPrincipalIds(principals)).toEqual([group.id]);
+      expect(cache.set).toHaveBeenCalledWith('shape-ext-1', [group.id]);
     });
 
     it('deduplicates concurrent cache builds for the same member key', async () => {
@@ -765,12 +746,8 @@ describe('userGroup methods', () => {
         }),
         set: jest.fn(async () => undefined),
       };
-      const cachedMethods = createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'dedup-ext-1',
-      };
+      const cachedMethods = createUserGroupMethods({ getCache: jest.fn(() => cache) });
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'dedup-ext-1' };
 
       const [first, second, third] = await Promise.all([
         cachedMethods.getUserPrincipals(params),
@@ -796,12 +773,8 @@ describe('userGroup methods', () => {
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 5000,
       };
-      const cachedMethods = createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'lock-ext-1',
-      };
+      const cachedMethods = createUserGroupMethods({ getCache: jest.fn(() => cache) });
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'lock-ext-1' };
 
       const [first, second, third] = await Promise.all([
         cachedMethods.getUserPrincipals(params),
@@ -819,23 +792,23 @@ describe('userGroup methods', () => {
 
     it('waits for a locked build from another process instead of querying', async () => {
       const user = await createTestUser({ idOnTheSource: 'wait-ext-1' });
-      const groupId = new Types.ObjectId();
+      const groupId = newId();
       const cache = {
-        get: jest.fn().mockResolvedValueOnce(undefined).mockResolvedValue([groupId.toString()]),
+        get: jest.fn().mockResolvedValueOnce(undefined).mockResolvedValue([groupId]),
         set: jest.fn(async () => undefined),
         acquireLock: jest.fn(async () => null),
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 5000,
       };
-      const cachedMethods = createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
+      const cachedMethods = createUserGroupMethods({ getCache: jest.fn(() => cache) });
 
       const principals = await cachedMethods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         role: SystemRoles.USER,
         idOnTheSource: 'wait-ext-1',
       });
 
-      expect(groupPrincipalIds(principals)).toEqual([groupId.toString()]);
+      expect(groupPrincipalIds(principals)).toEqual([groupId]);
       expect(cache.acquireLock).toHaveBeenCalledTimes(1);
       expect(cache.set).not.toHaveBeenCalled();
       expect(cache.releaseLock).not.toHaveBeenCalled();
@@ -852,10 +825,10 @@ describe('userGroup methods', () => {
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 5000,
       };
-      const cachedMethods = createUserGroupMethods(mongoose, { getCache: jest.fn(() => cache) });
+      const cachedMethods = createUserGroupMethods({ getCache: jest.fn(() => cache) });
 
       const principals = await cachedMethods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         idOnTheSource: 'fail-ext-1',
       });
 
@@ -869,7 +842,7 @@ describe('userGroup methods', () => {
 
     it('skips the cache write when the entry is invalidated mid-build', async () => {
       const user = await createTestUser({ idOnTheSource: 'stale-ext-1' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Stale Team',
         source: 'entra',
         idOnTheSource: 'stale-grp-1',
@@ -888,34 +861,30 @@ describe('userGroup methods', () => {
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 1000,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => lockedCache),
       });
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'stale-ext-1',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'stale-ext-1' };
 
       const pendingRead = cachedMethods.getUserPrincipals(params);
       await new Promise((resolve) => setTimeout(resolve, 10));
       /** Mutation lands while the pending build is parked on the lock */
-      await cachedMethods.addUserToGroup(user._id, group._id);
+      await cachedMethods.addUserToGroup(user._id, group.id);
       openLockGate!();
       const principals = await pendingRead;
 
-      expect(groupPrincipalIds(principals)).toEqual([group._id.toString()]);
+      expect(groupPrincipalIds(principals)).toEqual([group.id]);
       expect(cache.set).not.toHaveBeenCalled();
       expect(cache.store.has('stale-ext-1')).toBe(false);
 
       const fresh = await cachedMethods.getUserPrincipals(params);
-      expect(groupPrincipalIds(fresh)).toEqual([group._id.toString()]);
+      expect(groupPrincipalIds(fresh)).toEqual([group.id]);
       expect(cache.set).toHaveBeenCalledTimes(1);
     });
 
     it('starts a fresh build for reads after invalidation instead of joining a stale one', async () => {
       const user = await createTestUser({ idOnTheSource: 'rejoin-ext-1' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Rejoin Team',
         source: 'entra',
         idOnTheSource: 'rejoin-grp-1',
@@ -935,126 +904,58 @@ describe('userGroup methods', () => {
           }),
         lockWaitMs: 1000,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => lockedCache),
       });
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'rejoin-ext-1',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'rejoin-ext-1' };
 
       /** First read finishes its DB work but stays unsettled, parked on releaseLock */
       const parkedRead = cachedMethods.getUserPrincipals(params);
       await new Promise((resolve) => setTimeout(resolve, 25));
-      await cachedMethods.addUserToGroup(user._id, group._id);
+      await cachedMethods.addUserToGroup(user._id, group.id);
 
       /** A read issued after the mutation must not join the parked pre-mutation build */
       const freshRead = await cachedMethods.getUserPrincipals(params);
-      expect(groupPrincipalIds(freshRead)).toEqual([group._id.toString()]);
+      expect(groupPrincipalIds(freshRead)).toEqual([group.id]);
 
       openReleaseGate!();
       expect(groupPrincipalIds(await parkedRead)).toEqual([]);
     });
 
-    it('defers invalidation for transactional writes until the session ends', async () => {
-      const user = await createTestUser({ idOnTheSource: 'txn-ext-1' });
-      const group = await Group.create({
-        name: 'Transactional Team',
-        source: 'entra',
-        idOnTheSource: 'txn-grp-1',
-        memberIds: [],
-      });
-      const cache = createFakeCache();
-      const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'txn-ext-1',
-      };
-
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
-
-      const session = await mongoose.startSession();
-      session.startTransaction();
-      await cachedMethods.addUserToGroup(user._id, group._id, session);
-
-      /** Mid-transaction: no invalidation, reads keep the pre-commit membership */
-      expect(cache.delete).not.toHaveBeenCalled();
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
-
-      await session.commitTransaction();
-      await session.endSession();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-
-      expect(cache.delete).toHaveBeenCalledWith('txn-ext-1');
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([
-        group._id.toString(),
-      ]);
-    });
-
     it('caches and invalidates under tenant-scoped keys within a tenant context', async () => {
-      const user = await createTestUser({ idOnTheSource: 'tenant-ext-1' });
-      const group = await Group.create({
-        name: 'Tenant Team',
-        source: 'entra',
-        idOnTheSource: 'tenant-grp-1',
-        memberIds: ['tenant-ext-1'],
+      /** Seed under tenant-a so the group is RLS-visible when reads run in that tenant context. */
+      const { user, group } = await tenantStorage.run({ tenantId: 'tenant-a' }, async () => {
+        const seededUser = await createTestUser({ idOnTheSource: 'tenant-ext-1' });
+        const seededGroup = await seedGroup({
+          name: 'Tenant Team',
+          source: 'entra',
+          idOnTheSource: 'tenant-grp-1',
+          memberIds: ['tenant-ext-1'],
+        });
+        return { user: seededUser, group: seededGroup };
       });
       const cache = createFakeCache();
       const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'tenant-ext-1',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'tenant-ext-1' };
 
       await tenantStorage.run({ tenantId: 'tenant-a' }, async () => {
         expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([
-          group._id.toString(),
+          group.id,
         ]);
       });
       expect(cache.store.has('tenant-ext-1:tenant-a')).toBe(true);
 
       await tenantStorage.run({ tenantId: 'tenant-a' }, async () => {
-        await cachedMethods.removeUserFromGroup(user._id, group._id);
+        await cachedMethods.removeUserFromGroup(user._id, group.id);
       });
       expect(cache.store.has('tenant-ext-1:tenant-a')).toBe(false);
       expect(cache.delete).toHaveBeenCalledWith('tenant-ext-1:tenant-a');
       expect(cache.delete).toHaveBeenCalledWith('tenant-ext-1');
     });
 
-    it('keeps tenant scoping for invalidations deferred past the transaction', async () => {
-      const user = await createTestUser({ idOnTheSource: 'txn-tenant-ext-1' });
-      const group = await Group.create({
-        name: 'Tenant Transactional Team',
-        source: 'entra',
-        idOnTheSource: 'txn-tenant-grp-1',
-        memberIds: [],
-      });
-      const cache = createFakeCache();
-      const cachedMethods = createCachedMethods(cache);
-
-      let session!: mongoose.ClientSession;
-      await tenantStorage.run({ tenantId: 'tenant-b' }, async () => {
-        session = await mongoose.startSession();
-        session.startTransaction();
-        await cachedMethods.addUserToGroup(user._id, group._id, session);
-      });
-      expect(cache.delete).not.toHaveBeenCalled();
-
-      /** Session ends outside the tenant context; the snapshot must preserve it */
-      await session.commitTransaction();
-      await session.endSession();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-
-      expect(cache.delete).toHaveBeenCalledWith('txn-tenant-ext-1:tenant-b');
-      expect(cache.delete).toHaveBeenCalledWith('txn-tenant-ext-1');
-    });
-
     it('runs a delayed second invalidation to evict cross-process stale rewrites', async () => {
       const user = await createTestUser({ idOnTheSource: 'second-ext-1' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Second Pass Team',
         source: 'entra',
         idOnTheSource: 'second-grp-1',
@@ -1068,16 +969,12 @@ describe('userGroup methods', () => {
         lockWaitMs: 0,
         staleEvictionDelayMs: 200,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => lockedCache),
       });
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'second-ext-1',
-      };
+      const params = { userId: user._id, role: SystemRoles.USER, idOnTheSource: 'second-ext-1' };
 
-      await cachedMethods.addUserToGroup(user._id, group._id);
+      await cachedMethods.addUserToGroup(user._id, group.id);
       expect(cache.delete).toHaveBeenCalledTimes(1);
 
       /** Another container re-caches pre-mutation memberships after the first delete */
@@ -1085,14 +982,12 @@ describe('userGroup methods', () => {
       await new Promise((resolve) => setTimeout(resolve, 700));
 
       expect(cache.store.has('second-ext-1')).toBe(false);
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([
-        group._id.toString(),
-      ]);
+      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([group.id]);
     });
 
     it('runs the delayed second invalidation on cross-process stores without build locks', async () => {
       const user = await createTestUser({ idOnTheSource: 'nolock-ext-1' });
-      await Group.create({
+      await seedGroup({
         name: 'No Lock Team',
         source: 'entra',
         idOnTheSource: 'nolock-grp-1',
@@ -1104,22 +999,22 @@ describe('userGroup methods', () => {
         lockWaitMs: 0,
         staleEvictionDelayMs: 200,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => crossProcessCache),
       });
 
-      await cachedMethods.removeUserFromAllGroups(user._id.toString());
+      await cachedMethods.removeUserFromAllGroups(user._id);
       expect(cache.delete).toHaveBeenCalledTimes(1);
 
-      cache.store.set(user._id.toString(), []);
+      cache.store.set(user._id, []);
       await new Promise((resolve) => setTimeout(resolve, 700));
 
-      expect(cache.store.has(user._id.toString())).toBe(false);
+      expect(cache.store.has(user._id)).toBe(false);
     });
 
     it('takes over the build when the lock frees without a cache fill', async () => {
       const user = await createTestUser({ idOnTheSource: 'takeover-ext-1' });
-      const group = await Group.create({
+      const group = await seedGroup({
         name: 'Takeover Team',
         source: 'entra',
         idOnTheSource: 'takeover-grp-1',
@@ -1134,20 +1029,20 @@ describe('userGroup methods', () => {
         releaseLock: jest.fn(async () => undefined),
         lockWaitMs: 5000,
       });
-      const cachedMethods = createUserGroupMethods(mongoose, {
+      const cachedMethods = createUserGroupMethods({
         getCache: jest.fn(() => lockedCache),
       });
 
       const startedAt = Date.now();
       const principals = await cachedMethods.getUserPrincipals({
-        userId: user._id.toString(),
+        userId: user._id,
         role: SystemRoles.USER,
         idOnTheSource: 'takeover-ext-1',
       });
 
       /** The poller re-attempts the lock instead of sleeping out the 5s wait budget */
       expect(Date.now() - startedAt).toBeLessThan(1500);
-      expect(groupPrincipalIds(principals)).toEqual([group._id.toString()]);
+      expect(groupPrincipalIds(principals)).toEqual([group.id]);
       expect(lockedCache.acquireLock).toHaveBeenCalledTimes(2);
       expect(lockedCache.releaseLock).toHaveBeenCalledWith(
         'USER_PRINCIPALS_LOCK:takeover-ext-1',
@@ -1155,64 +1050,8 @@ describe('userGroup methods', () => {
       );
     });
 
-    it('reads cache builds from the primary, and uncached reads from the connection default', async () => {
-      const user = await createTestUser({ idOnTheSource: 'primary-ext-1' });
-      await Group.create({
-        name: 'Primary Team',
-        source: 'entra',
-        idOnTheSource: 'primary-grp-1',
-        memberIds: ['primary-ext-1'],
-      });
-      const cache = createFakeCache();
-      const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'primary-ext-1',
-      };
-
-      const readSpy = jest.spyOn(mongoose.Query.prototype, 'read');
-      await cachedMethods.getUserPrincipals(params);
-      expect(readSpy).toHaveBeenCalledWith('primary');
-
-      readSpy.mockClear();
-      await methods.getUserPrincipals(params);
-      expect(readSpy).not.toHaveBeenCalledWith('primary');
-      readSpy.mockRestore();
-    });
-
-    it('coalesces deferred invalidations into one session listener', async () => {
-      const user = await createTestUser({ idOnTheSource: 'coalesce-ext-1' });
-      const groups = await Group.create(
-        Array.from({ length: 12 }, (_, index) => ({
-          name: `Coalesce Team ${index}`,
-          source: 'entra' as const,
-          idOnTheSource: `coalesce-grp-${index}`,
-          memberIds: [],
-        })),
-      );
-      const cache = createFakeCache();
-      const cachedMethods = createCachedMethods(cache);
-
-      const session = await mongoose.startSession();
-      session.startTransaction();
-      const baseListenerCount = session.listenerCount('ended');
-      for (const group of groups) {
-        await cachedMethods.addUserToGroup(user._id, group._id, session);
-      }
-      expect(session.listenerCount('ended')).toBe(baseListenerCount + 1);
-      expect(cache.delete).not.toHaveBeenCalled();
-
-      await session.commitTransaction();
-      await session.endSession();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-
-      expect(cache.delete).toHaveBeenCalledWith('coalesce-ext-1');
-      expect(cache.delete.mock.calls.length).toBeGreaterThanOrEqual(groups.length);
-    });
-
     it('clears the cache for aggregation-pipeline bulk updates touching memberIds', async () => {
-      await Group.create({
+      await seedGroup({
         name: 'Pipeline Team',
         source: 'entra',
         idOnTheSource: 'pipe-grp-1',
@@ -1231,7 +1070,7 @@ describe('userGroup methods', () => {
     });
 
     it('skips the namespace clear for no-op bulk membership replacements', async () => {
-      await Group.create({
+      await seedGroup({
         name: 'Noop Team',
         source: 'entra',
         idOnTheSource: 'noop-grp-1',
@@ -1241,7 +1080,7 @@ describe('userGroup methods', () => {
       const cachedMethods = createCachedMethods(cache);
 
       await cachedMethods.bulkUpdateGroups(
-        { _id: new Types.ObjectId() },
+        { _id: newId() },
         { $set: { memberIds: ['noop-ext-2'] } },
       );
 
@@ -1262,14 +1101,14 @@ describe('userGroup methods', () => {
       expect(addedGroups).toHaveLength(2);
       expect(removedGroups).toHaveLength(0);
 
-      const groups = await Group.find({ source: 'entra' });
-      expect(groups).toHaveLength(2);
-      expect(groups.every((g) => g.memberIds!.includes('user-ext-1'))).toBe(true);
+      const entraGroups = await methods.listGroups({ source: 'entra' });
+      expect(entraGroups).toHaveLength(2);
+      expect(entraGroups.every((g) => g.memberIds!.includes('user-ext-1'))).toBe(true);
     });
 
     it('adds user to existing group they are not a member of', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      await Group.create({
+      await seedGroup({
         name: 'Existing Entra Group',
         source: 'entra',
         idOnTheSource: 'entra-g1',
@@ -1281,14 +1120,14 @@ describe('userGroup methods', () => {
       ]);
 
       expect(addedGroups).toHaveLength(1);
-      const group = await Group.findOne({ idOnTheSource: 'entra-g1' });
+      const group = await groupByExternalId('entra-g1');
       expect(group!.memberIds).toContain('user-ext-1');
       expect(group!.memberIds).toContain('other-user');
     });
 
     it('skips groups the user is already a member of', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      await Group.create({
+      await seedGroup({
         name: 'Already Member',
         source: 'entra',
         idOnTheSource: 'entra-g1',
@@ -1304,7 +1143,7 @@ describe('userGroup methods', () => {
 
     it('removes user from stale entra groups', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      await Group.create({
+      await seedGroup({
         name: 'Stale Group',
         source: 'entra',
         idOnTheSource: 'entra-stale',
@@ -1315,20 +1154,20 @@ describe('userGroup methods', () => {
 
       expect(removedGroups).toHaveLength(1);
       expect(removedGroups[0].name).toBe('Stale Group');
-      const group = await Group.findOne({ idOnTheSource: 'entra-stale' });
-      expect(group!.memberIds).not.toContain('user-ext-1');
+      const group = await groupByExternalId('entra-stale');
+      expect(group!.memberIds ?? []).not.toContain('user-ext-1');
     });
 
     it('handles add-and-remove in one sync call', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
 
-      await Group.create({
+      await seedGroup({
         name: 'Keep Group',
         source: 'entra',
         idOnTheSource: 'entra-keep',
         memberIds: ['user-ext-1'],
       });
-      await Group.create({
+      await seedGroup({
         name: 'Remove Group',
         source: 'entra',
         idOnTheSource: 'entra-remove',
@@ -1348,28 +1187,24 @@ describe('userGroup methods', () => {
 
     it('preserves local groups during entra sync', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
-      await Group.create({
-        name: 'Local Group',
-        source: 'local',
-        memberIds: ['user-ext-1'],
-      });
+      await seedGroup({ name: 'Local Group', source: 'local', memberIds: ['user-ext-1'] });
 
       await methods.syncUserEntraGroups(user._id, []);
 
-      const localGroup = await Group.findOne({ name: 'Local Group' });
+      const localGroup = await groupByName('Local Group');
       expect(localGroup!.memberIds).toContain('user-ext-1');
     });
 
     it('throws when user does not exist', async () => {
       await expect(
-        methods.syncUserEntraGroups(new Types.ObjectId(), [{ id: 'g1', name: 'Group' }]),
+        methods.syncUserEntraGroups(newId(), [{ id: 'g1', name: 'Group' }]),
       ).rejects.toThrow(/User not found/);
     });
 
     it('returns the updated user document', async () => {
       const user = await createTestUser({ idOnTheSource: 'user-ext-1' });
       const { user: updatedUser } = await methods.syncUserEntraGroups(user._id, []);
-      expect((updatedUser._id as Types.ObjectId).toString()).toBe(user._id.toString());
+      expect(updatedUser._id.toString()).toBe(user._id);
     });
   });
 
@@ -1422,12 +1257,7 @@ describe('userGroup methods', () => {
 
     it('checks description for GROUP type', () => {
       const score = methods.calculateRelevanceScore(
-        {
-          type: PrincipalType.GROUP,
-          name: 'other',
-          description: 'alice team',
-          source: 'local',
-        },
+        { type: PrincipalType.GROUP, name: 'other', description: 'alice team', source: 'local' },
         'alice',
       );
       expect(score).toBe(80);
@@ -1511,27 +1341,24 @@ describe('userGroup methods', () => {
 
   describe('searchPrincipals', () => {
     beforeEach(async () => {
-      await User.create([
-        {
-          name: 'Alice Smith',
-          email: 'alice@test.com',
-          username: 'alice',
-          password: 'password123',
-          provider: 'local',
-        },
-        {
-          name: 'Bob Jones',
-          email: 'bob@test.com',
-          username: 'bob',
-          password: 'password123',
-          provider: 'local',
-        },
+      await seedUser(t.db, {
+        name: 'Alice Smith',
+        email: 'alice@test.com',
+        username: 'alice',
+        provider: 'local',
+      });
+      await seedUser(t.db, {
+        name: 'Bob Jones',
+        email: 'bob@test.com',
+        username: 'bob',
+        provider: 'local',
+      });
+      await seedGroup({ name: 'Alpha Team', source: 'local' });
+      await seedGroup({ name: 'Beta Team', source: 'local' });
+      await t.db.insert(roles).values([
+        { id: newId(), name: 'admin', tenantId: getInsertTenantId() },
+        { id: newId(), name: 'moderator', tenantId: getInsertTenantId() },
       ]);
-      await Group.create([
-        { name: 'Alpha Team', source: 'local' },
-        { name: 'Beta Team', source: 'local' },
-      ]);
-      await Role.create([{ name: 'admin' }, { name: 'moderator' }]);
     });
 
     it('returns empty array for empty search pattern', async () => {
@@ -1545,11 +1372,10 @@ describe('userGroup methods', () => {
     });
 
     it('treats regex metacharacters as literal search text', async () => {
-      await User.create({
+      await seedUser(t.db, {
         name: 'Literal .* User',
         email: 'literal-star@test.com',
         username: 'literal-star',
-        password: 'password123',
         provider: 'local',
       });
 
@@ -1560,11 +1386,10 @@ describe('userGroup methods', () => {
     });
 
     it('handles invalid regex syntax as literal search text', async () => {
-      await User.create({
+      await seedUser(t.db, {
         name: 'Regex [invalid User',
         email: 'regex-invalid@test.com',
         username: 'regex-invalid',
-        password: 'password123',
         provider: 'local',
       });
 
@@ -1595,6 +1420,12 @@ describe('userGroup methods', () => {
       expect(roleResults[0].name).toBe('admin');
     });
 
+    it('filters by ROLE type only', async () => {
+      const results = await methods.searchPrincipals('mod', 10, [PrincipalType.ROLE]);
+      expect(results.every((r) => r.type === PrincipalType.ROLE)).toBe(true);
+      expect(results.length).toBeGreaterThanOrEqual(1);
+    });
+
     it('filters by USER type only', async () => {
       const results = await methods.searchPrincipals('a', 10, [PrincipalType.USER]);
       expect(results.every((r) => r.type === PrincipalType.USER)).toBe(true);
@@ -1603,12 +1434,6 @@ describe('userGroup methods', () => {
     it('filters by GROUP type only', async () => {
       const results = await methods.searchPrincipals('team', 10, [PrincipalType.GROUP]);
       expect(results.every((r) => r.type === PrincipalType.GROUP)).toBe(true);
-      expect(results.length).toBeGreaterThanOrEqual(1);
-    });
-
-    it('filters by ROLE type only', async () => {
-      const results = await methods.searchPrincipals('mod', 10, [PrincipalType.ROLE]);
-      expect(results.every((r) => r.type === PrincipalType.ROLE)).toBe(true);
       expect(results.length).toBeGreaterThanOrEqual(1);
     });
 
@@ -1657,7 +1482,7 @@ describe('userGroup methods', () => {
 
   describe('findGroupByQuery', () => {
     it('finds a group by custom filter', async () => {
-      await Group.create({ name: 'Target', source: 'local', email: 'target@co.com' });
+      await seedGroup({ name: 'Target', source: 'local', email: 'target@co.com' });
       const found = await methods.findGroupByQuery({ email: 'target@co.com' });
       expect(found).toBeTruthy();
       expect(found!.name).toBe('Target');
@@ -1671,24 +1496,22 @@ describe('userGroup methods', () => {
 
   describe('updateGroupById', () => {
     it('updates the group and returns the new document', async () => {
-      const group = await Group.create({ name: 'Old Name', source: 'local' });
-      const updated = await methods.updateGroupById(group._id, { name: 'New Name' });
+      const group = await seedGroup({ name: 'Old Name', source: 'local' });
+      const updated = await methods.updateGroupById(group.id, { name: 'New Name' });
       expect(updated!.name).toBe('New Name');
     });
 
     it('returns null when group does not exist', async () => {
-      const updated = await methods.updateGroupById(new Types.ObjectId(), { name: 'X' });
+      const updated = await methods.updateGroupById(newId(), { name: 'X' });
       expect(updated).toBeNull();
     });
   });
 
   describe('bulkUpdateGroups', () => {
     it('updates all groups matching the filter', async () => {
-      await Group.create([
-        { name: 'Group A', source: 'entra', idOnTheSource: 'ext-a' },
-        { name: 'Group B', source: 'entra', idOnTheSource: 'ext-b' },
-        { name: 'Group C', source: 'local' },
-      ]);
+      await seedGroup({ name: 'Group A', source: 'entra', idOnTheSource: 'ext-a' });
+      await seedGroup({ name: 'Group B', source: 'entra', idOnTheSource: 'ext-b' });
+      await seedGroup({ name: 'Group C', source: 'local' });
 
       const result = await methods.bulkUpdateGroups(
         { source: 'entra' },
@@ -1696,7 +1519,7 @@ describe('userGroup methods', () => {
       );
 
       expect(result.modifiedCount).toBe(2);
-      const synced = await Group.find({ description: 'synced' });
+      const synced = await methods.listGroups({ search: 'synced' });
       expect(synced).toHaveLength(2);
     });
 

@@ -1,19 +1,184 @@
+import { and, asc, desc, eq, inArray, ne, or, sql } from 'drizzle-orm';
 import { ResourceType, SystemCategories } from 'librechat-data-provider';
-import type { Model, Types } from 'mongoose';
-import type { IAclEntry, IPrompt, IPromptGroup, IPromptGroupDocument } from '~/types';
-import { getTenantId, SYSTEM_TENANT_ID } from '~/config/tenantContext';
-import { isValidObjectIdString } from '~/utils/objectId';
-import { escapeRegExp } from '~/utils/string';
+
+import type { SQL } from 'drizzle-orm';
+import type { IPrompt, IPromptGroupDocument } from '~/types';
+
+import { getDb, getInsertTenantId, newId, stripNulls, withTransaction } from '~/db';
+import { aclEntries, promptGroups, prompts } from '~/db/schema';
+import { isUuidString } from '~/utils/uuid';
 import logger from '~/config/winston';
+
+type PromptRow = typeof prompts.$inferSelect;
+type PromptInsert = typeof prompts.$inferInsert;
+type PromptGroupRow = typeof promptGroups.$inferSelect;
+type PromptGroupInsert = typeof promptGroups.$inferInsert;
+
+/**
+ * Boundary cast: a mapped PG row (plain object with string ids) is
+ * presented as the frozen client-contract type. `_id` contract fields carry uuid strings.
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/** Maps a `prompts` row to a lean, Mongo-parity document (`id`→`_id` uuid string, nulls dropped). */
+function toPromptDoc(row: PromptRow): Record<string, unknown> {
+  return stripNulls({
+    _id: row.id,
+    groupId: row.groupId,
+    author: row.author,
+    prompt: row.prompt,
+    type: row.type,
+    tenantId: row.tenantId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  });
+}
+
+/** Maps a `prompt_groups` row to a lean, Mongo-parity document (`id`→`_id`, `author` as string). */
+function toPromptGroupDoc(row: PromptGroupRow): Record<string, unknown> {
+  return stripNulls({
+    _id: row.id,
+    name: row.name,
+    numberOfGenerations: row.numberOfGenerations,
+    oneliner: row.oneliner,
+    category: row.category,
+    productionId: row.productionId,
+    author: row.author,
+    authorName: row.authorName,
+    command: row.command,
+    tenantId: row.tenantId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  });
+}
+
+/** Partition a create payload's group fields into `prompt_groups` column values. */
+function mapGroupPayload(group: Record<string, unknown>): Partial<PromptGroupInsert> {
+  const cols: Partial<PromptGroupInsert> = {};
+  if (typeof group.name === 'string') {
+    cols.name = group.name;
+  }
+  if (typeof group.oneliner === 'string') {
+    cols.oneliner = group.oneliner;
+  }
+  if (typeof group.category === 'string') {
+    cols.category = group.category;
+  }
+  if (group.command != null) {
+    cols.command = String(group.command);
+  }
+  if (typeof group.numberOfGenerations === 'number') {
+    cols.numberOfGenerations = group.numberOfGenerations;
+  }
+  return cols;
+}
+
+/** Partition a save payload's prompt fields into `prompts` column values (`labels` is dropped). */
+function mapPromptPayload(prompt: Record<string, unknown>): Partial<PromptInsert> {
+  const cols: Partial<PromptInsert> = {};
+  if (typeof prompt.prompt === 'string') {
+    cols.prompt = prompt.prompt;
+  }
+  if (typeof prompt.type === 'string') {
+    cols.type = prompt.type;
+  }
+  return cols;
+}
+
+/** Map an update payload to the mutable `prompt_groups` columns (author/_id are never updatable). */
+function mapGroupUpdate(data: Record<string, unknown>): Partial<PromptGroupInsert> {
+  const cols: Partial<PromptGroupInsert> = {};
+  if (typeof data.name === 'string') {
+    cols.name = data.name;
+  }
+  if (typeof data.oneliner === 'string') {
+    cols.oneliner = data.oneliner;
+  }
+  if (typeof data.category === 'string') {
+    cols.category = data.category;
+  }
+  if ('command' in data) {
+    cols.command = data.command == null ? null : String(data.command);
+  }
+  if (typeof data.numberOfGenerations === 'number') {
+    cols.numberOfGenerations = data.numberOfGenerations;
+  }
+  if (typeof data.productionId === 'string') {
+    cols.productionId = data.productionId;
+  }
+  if (typeof data.authorName === 'string') {
+    cols.authorName = data.authorName;
+  }
+  return cols;
+}
+
+/** Case-insensitive substring match on `prompt_groups.name` (Mongo `RegExp(escapeRegExp, 'i')`). */
+function nameContains(name: string): SQL {
+  const escaped = name.replace(/([%_\\])/g, '\\$1');
+  return sql`${promptGroups.name} ILIKE ${`%${escaped}%`}`;
+}
+
+/** Builds `prompt_groups` WHERE conditions from a Mongo-style filter (name regex → ILIKE/`~*`). */
+function promptGroupConds(filter: Record<string, unknown>): SQL[] {
+  const conds: SQL[] = [];
+  if (filter.name instanceof RegExp) {
+    conds.push(sql`${promptGroups.name} ~* ${filter.name.source}`);
+  } else if (typeof filter.name === 'string') {
+    conds.push(nameContains(filter.name));
+  }
+  if (typeof filter.category === 'string') {
+    conds.push(eq(promptGroups.category, filter.category));
+  }
+  if (typeof filter.author === 'string' && isUuidString(filter.author)) {
+    conds.push(eq(promptGroups.author, filter.author));
+  }
+  if (typeof filter.command === 'string') {
+    conds.push(eq(promptGroups.command, filter.command));
+  }
+  if (typeof filter._id === 'string') {
+    conds.push(eq(promptGroups.id, filter._id));
+  }
+  return conds;
+}
+
+/** Builds `prompts` WHERE conditions from a Mongo-style filter (ids treated as uuid strings). */
+function promptConds(filter: Record<string, unknown>): SQL[] {
+  const conds: SQL[] = [];
+  if (filter._id != null) {
+    conds.push(eq(prompts.id, String(filter._id)));
+  }
+  if (filter.groupId != null) {
+    conds.push(eq(prompts.groupId, String(filter.groupId)));
+  }
+  if (filter.author != null) {
+    conds.push(eq(prompts.author, String(filter.author)));
+  }
+  if (typeof filter.type === 'string') {
+    conds.push(eq(prompts.type, filter.type));
+  }
+  return conds;
+}
+
+/** Applies the system-category rewrites Mongo applied to `query.category` before matching. */
+function normalizeCategory(query: Record<string, unknown>): void {
+  if (!query.category) {
+    delete query.category;
+  } else if (query.category === SystemCategories.MY_PROMPTS) {
+    delete query.category;
+  } else if (query.category === SystemCategories.NO_CATEGORY) {
+    query.category = '';
+  } else if (query.category === SystemCategories.SHARED_PROMPTS) {
+    delete query.category;
+  }
+}
 
 export interface PromptDeps {
   /** Removes all ACL permissions for a resource. Injected from PermissionService. */
   removeAllPermissions: (params: { resourceType: string; resourceId: unknown }) => Promise<void>;
   /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
-  getSoleOwnedResourceIds: (
-    userObjectId: Types.ObjectId,
-    resourceTypes: string | string[],
-  ) => Promise<Types.ObjectId[]>;
+  getSoleOwnedResourceIds: (userId: string, resourceTypes: string | string[]) => Promise<string[]>;
 }
 
 export interface PromptMethods {
@@ -31,7 +196,7 @@ export interface PromptMethods {
     filter: Record<string, unknown>,
   ): Promise<Record<string, unknown>[] | { message: string }>;
   getListPromptGroupsByAccess(params: {
-    accessibleIds?: Types.ObjectId[];
+    accessibleIds?: string[];
     otherParams?: Record<string, unknown>;
     limit?: number | null;
     after?: string | null;
@@ -52,7 +217,7 @@ export interface PromptMethods {
   }): Promise<{ prompt: Record<string, unknown> | null; group: Record<string, unknown> }>;
   savePrompt(saveData: {
     prompt: Record<string, unknown>;
-    author: string | Types.ObjectId;
+    author: string;
   }): Promise<{ prompt: IPrompt } | { message: string }>;
   getPrompts(
     filter: Record<string, unknown>,
@@ -68,11 +233,11 @@ export interface PromptMethods {
     filter: Record<string, unknown>,
   ): Promise<Record<string, unknown> | null | { message: string }>;
   getPromptGroup(filter: Record<string, unknown>): Promise<Record<string, unknown> | null>;
-  getOwnedPromptGroupIds(author: string): Promise<Types.ObjectId[]>;
+  getOwnedPromptGroupIds(author: string): Promise<string[]>;
   deletePrompt(params: {
-    promptId: string | Types.ObjectId;
-    groupId: string | Types.ObjectId;
-  }): Promise<{ prompt: string; promptGroup?: { message: string; id: string | Types.ObjectId } }>;
+    promptId: string;
+    groupId: string;
+  }): Promise<{ prompt: string; promptGroup?: { message: string; id: string } }>;
   deleteUserPrompts(userId: string): Promise<void>;
   updatePromptGroup(
     filter: Record<string, unknown>,
@@ -82,105 +247,74 @@ export interface PromptMethods {
   updatePromptLabels(_id: string, labels: unknown): Promise<{ message: string }>;
 }
 
-export function createPromptMethods(
-  mongoose: typeof import('mongoose'),
-  deps: PromptDeps,
-): PromptMethods {
+export function createPromptMethods(deps: PromptDeps): PromptMethods {
   const { getSoleOwnedResourceIds } = deps;
-  const { ObjectId } = mongoose.Types;
 
   /**
-   * Batch-fetches production prompts for an array of prompt groups
-   * and attaches them as `productionPrompt` field.
+   * Batch-fetches production prompts for an array of prompt-group docs and attaches them as the
+   * `productionPrompt` field (`{ _id, prompt }`), single-pass Map lookup.
    */
   async function attachProductionPrompts(
     groups: Array<Record<string, unknown>>,
   ): Promise<Array<Record<string, unknown>>> {
-    const Prompt = mongoose.models.Prompt as Model<IPrompt>;
     const uniqueIds = [
-      ...new Set(groups.map((g) => (g.productionId as Types.ObjectId)?.toString()).filter(Boolean)),
+      ...new Set(
+        groups
+          .map((g) => (typeof g.productionId === 'string' ? g.productionId : null))
+          .filter((id): id is string => id != null),
+      ),
     ];
     if (uniqueIds.length === 0) {
       return groups.map((g) => ({ ...g, productionPrompt: null }));
     }
 
-    const prompts = await Prompt.find({ _id: { $in: uniqueIds } })
-      .select('prompt')
-      .lean();
-    const promptMap = new Map(prompts.map((p) => [p._id.toString(), p]));
+    const rows = await getDb()
+      .select({ id: prompts.id, prompt: prompts.prompt })
+      .from(prompts)
+      .where(inArray(prompts.id, uniqueIds));
+    const promptMap = new Map(rows.map((p) => [p.id, { _id: p.id, prompt: p.prompt }]));
 
     return groups.map((g) => ({
       ...g,
-      productionPrompt: g.productionId
-        ? (promptMap.get((g.productionId as Types.ObjectId).toString()) ?? null)
-        : null,
+      productionPrompt:
+        typeof g.productionId === 'string' ? (promptMap.get(g.productionId) ?? null) : null,
     }));
   }
 
-  /**
-   * Get all prompt groups with filters (no pagination).
-   */
-  async function getAllPromptGroups(filter: Record<string, unknown>): Promise<
-    | Record<string, unknown>[]
-    | {
-        message: string;
-      }
-  > {
+  async function getAllPromptGroups(
+    filter: Record<string, unknown>,
+  ): Promise<Record<string, unknown>[] | { message: string }> {
     try {
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-      const { name, ...query } = filter as {
-        name?: string;
-        category?: string;
-        [key: string]: unknown;
-      };
+      const { name, ...query } = filter as { name?: string; [key: string]: unknown };
+      normalizeCategory(query);
+      const conds = promptGroupConds({ ...query, ...(name != null ? { name } : {}) });
 
-      if (name) {
-        (query as Record<string, unknown>).name = new RegExp(escapeRegExp(name), 'i');
-      }
-      if (!query.category) {
-        delete query.category;
-      } else if (query.category === SystemCategories.MY_PROMPTS) {
-        delete query.category;
-      } else if (query.category === SystemCategories.NO_CATEGORY) {
-        query.category = '';
-      } else if (query.category === SystemCategories.SHARED_PROMPTS) {
-        delete query.category;
-      }
-
-      const groups = await PromptGroup.find(query)
-        .sort({ numberOfGenerations: -1, updatedAt: -1, _id: 1 })
-        .select(
-          'name numberOfGenerations oneliner category author authorName createdAt updatedAt command productionId',
-        )
-        .lean();
-      return await attachProductionPrompts(groups as unknown as Array<Record<string, unknown>>);
+      const rows = await getDb()
+        .select()
+        .from(promptGroups)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(
+          desc(promptGroups.numberOfGenerations),
+          desc(promptGroups.updatedAt),
+          asc(promptGroups.id),
+        );
+      return await attachProductionPrompts(rows.map(toPromptGroupDoc));
     } catch (error) {
       logger.error('Error getting all prompt groups', error);
       return { message: 'Error getting all prompt groups' };
     }
   }
 
-  /**
-   * Get prompt groups with pagination and filters.
-   */
   async function getPromptGroups(filter: Record<string, unknown>): Promise<
     | {
         promptGroups: Record<string, unknown>[];
         pageNumber: string;
         pageSize: string;
         pages: string;
-        message?: undefined;
       }
-    | {
-        message: string;
-        promptGroups?: undefined;
-        pageNumber?: undefined;
-        pageSize?: undefined;
-        pages?: undefined;
-      }
+    | { message: string }
   > {
     try {
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
       const {
         pageNumber = 1,
         pageSize = 10,
@@ -190,47 +324,40 @@ export function createPromptMethods(
         pageNumber?: number | string;
         pageSize?: number | string;
         name?: string;
-        category?: string;
         [key: string]: unknown;
       };
 
       const validatedPageNumber = Math.max(parseInt(String(pageNumber), 10), 1);
       const validatedPageSize = Math.max(parseInt(String(pageSize), 10), 1);
-
-      if (name) {
-        (query as Record<string, unknown>).name = new RegExp(escapeRegExp(name), 'i');
-      }
-      if (!query.category) {
-        delete query.category;
-      } else if (query.category === SystemCategories.MY_PROMPTS) {
-        delete query.category;
-      } else if (query.category === SystemCategories.NO_CATEGORY) {
-        query.category = '';
-      } else if (query.category === SystemCategories.SHARED_PROMPTS) {
-        delete query.category;
-      }
+      normalizeCategory(query);
+      const conds = promptGroupConds({ ...query, ...(name != null ? { name } : {}) });
+      const where = conds.length ? and(...conds) : undefined;
 
       const skip = (validatedPageNumber - 1) * validatedPageSize;
-      const limit = validatedPageSize;
 
-      const [groups, totalPromptGroups] = await Promise.all([
-        PromptGroup.find(query)
-          .sort({ numberOfGenerations: -1, updatedAt: -1, _id: 1 })
-          .skip(skip)
-          .limit(limit)
-          .select(
-            'name numberOfGenerations oneliner category productionId author authorName createdAt updatedAt',
+      const [rows, countRows] = await Promise.all([
+        getDb()
+          .select()
+          .from(promptGroups)
+          .where(where)
+          .orderBy(
+            desc(promptGroups.numberOfGenerations),
+            desc(promptGroups.updatedAt),
+            asc(promptGroups.id),
           )
-          .lean(),
-        PromptGroup.countDocuments(query),
+          .offset(skip)
+          .limit(validatedPageSize),
+        getDb()
+          .select({ count: sql<number>`count(*)::int` })
+          .from(promptGroups)
+          .where(where),
       ]);
 
-      const promptGroups = await attachProductionPrompts(
-        groups as unknown as Array<Record<string, unknown>>,
-      );
+      const totalPromptGroups = countRows[0]?.count ?? 0;
+      const promptGroupDocs = await attachProductionPrompts(rows.map(toPromptGroupDoc));
 
       return {
-        promptGroups,
+        promptGroups: promptGroupDocs,
         pageNumber: validatedPageNumber.toString(),
         pageSize: validatedPageSize.toString(),
         pages: Math.ceil(totalPromptGroups / validatedPageSize).toString(),
@@ -242,33 +369,26 @@ export function createPromptMethods(
   }
 
   /**
-   * Delete a prompt group and its prompts, cleaning up ACL permissions.
+   * Delete a prompt group and its prompts (FK CASCADE), cleaning up ACL permissions.
    *
-   * **Authorization is enforced upstream.** This method performs no ownership
-   * check — it deletes any group by ID. Callers must gate access via
-   * `canAccessPromptGroupResource` middleware before invoking this.
+   * **Authorization is enforced upstream.** This method performs no ownership check — it deletes
+   * any group by ID. Callers must gate access via `canAccessPromptGroupResource` middleware.
    */
-  async function deletePromptGroup({ _id }: { _id: string }): Promise<{
-    message: string;
-  }> {
-    const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-    const Prompt = mongoose.models.Prompt as Model<IPrompt>;
+  async function deletePromptGroup({ _id }: { _id: string }): Promise<{ message: string }> {
+    const groupId = String(_id);
+    const deleted = await getDb()
+      .delete(promptGroups)
+      .where(eq(promptGroups.id, groupId))
+      .returning({ id: promptGroups.id });
 
-    const query: Record<string, unknown> = { _id };
-    const groupQuery: Record<string, unknown> = { groupId: new ObjectId(_id) };
-
-    const response = await PromptGroup.deleteOne(query);
-
-    if (!response || response.deletedCount === 0) {
+    if (deleted.length === 0) {
       throw new Error('Prompt group not found');
     }
-
-    await Prompt.deleteMany(groupQuery);
 
     try {
       await deps.removeAllPermissions({
         resourceType: ResourceType.PROMPTGROUP,
-        resourceId: _id,
+        resourceId: groupId,
       });
     } catch (error) {
       logger.error('Error removing promptGroup permissions:', error);
@@ -277,16 +397,13 @@ export function createPromptMethods(
     return { message: 'Prompt group deleted successfully' };
   }
 
-  /**
-   * Get prompt groups by accessible IDs with optional cursor-based pagination.
-   */
   async function getListPromptGroupsByAccess({
     accessibleIds = [],
     otherParams = {},
     limit = null,
     after = null,
   }: {
-    accessibleIds?: Types.ObjectId[];
+    accessibleIds?: string[];
     otherParams?: Record<string, unknown>;
     limit?: number | null;
     after?: string | null;
@@ -298,94 +415,84 @@ export function createPromptMethods(
     has_more: boolean;
     after: string | null;
   }> {
-    const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
     const isPaginated = limit !== null && limit !== undefined;
     const normalizedLimit = isPaginated
       ? Math.min(Math.max(1, parseInt(String(limit)) || 20), 100)
       : null;
 
-    const baseQuery: Record<string, unknown> = {
-      ...otherParams,
-      _id: { $in: accessibleIds },
-    };
-
-    let matchQuery: Record<string, unknown> = baseQuery;
+    const ids = accessibleIds.map((id) => String(id));
+    const conds: SQL[] = [inArray(promptGroups.id, ids)];
+    conds.push(...promptGroupConds(otherParams));
 
     if (after && typeof after === 'string' && after !== 'undefined' && after !== 'null') {
       try {
         const cursor = JSON.parse(Buffer.from(after, 'base64').toString('utf8'));
-        const { numberOfGenerations = 0, updatedAt, _id } = cursor;
+        const { numberOfGenerations = 0, updatedAt, id } = cursor;
 
         if (
           typeof numberOfGenerations !== 'number' ||
           !Number.isFinite(numberOfGenerations) ||
           typeof updatedAt !== 'string' ||
           Number.isNaN(new Date(updatedAt).getTime()) ||
-          typeof _id !== 'string' ||
-          !isValidObjectIdString(_id)
+          typeof id !== 'string' ||
+          !isUuidString(id)
         ) {
           logger.warn(
             '[getListPromptGroupsByAccess] Invalid cursor fields, skipping cursor condition',
           );
         } else {
-          const cursorCondition = {
-            $or: [
-              { numberOfGenerations: { $lt: numberOfGenerations } },
-              {
-                numberOfGenerations,
-                updatedAt: { $lt: new Date(updatedAt) },
-              },
-              {
-                numberOfGenerations,
-                updatedAt: new Date(updatedAt),
-                _id: { $gt: new ObjectId(_id) },
-              },
-            ],
-          };
-
-          matchQuery =
-            Object.keys(baseQuery).length > 0
-              ? { $and: [baseQuery, cursorCondition] }
-              : cursorCondition;
+          const at = new Date(updatedAt);
+          conds.push(
+            or(
+              sql`${promptGroups.numberOfGenerations} < ${numberOfGenerations}`,
+              and(
+                eq(promptGroups.numberOfGenerations, numberOfGenerations),
+                sql`${promptGroups.updatedAt} < ${at}`,
+              ),
+              and(
+                eq(promptGroups.numberOfGenerations, numberOfGenerations),
+                eq(promptGroups.updatedAt, at),
+                sql`${promptGroups.id} > ${id}`,
+              ),
+            ) as SQL,
+          );
         }
       } catch (error) {
         logger.warn('Invalid cursor:', (error as Error).message);
       }
     }
 
-    const findQuery = PromptGroup.find(matchQuery)
-      .sort({ numberOfGenerations: -1, updatedAt: -1, _id: 1 })
-      .select(
-        'name numberOfGenerations oneliner category productionId author authorName createdAt updatedAt',
-      );
+    const query = getDb()
+      .select()
+      .from(promptGroups)
+      .where(and(...conds))
+      .orderBy(
+        desc(promptGroups.numberOfGenerations),
+        desc(promptGroups.updatedAt),
+        asc(promptGroups.id),
+      )
+      .$dynamic();
 
     if (isPaginated && normalizedLimit) {
-      findQuery.limit(normalizedLimit + 1);
+      query.limit(normalizedLimit + 1);
     }
 
-    const groups = await findQuery.lean();
-    const promptGroups = await attachProductionPrompts(
-      groups as unknown as Array<Record<string, unknown>>,
-    );
+    const rows = await query;
+    const promptGroupDocs = await attachProductionPrompts(rows.map(toPromptGroupDoc));
 
-    const hasMore = isPaginated && normalizedLimit ? promptGroups.length > normalizedLimit : false;
-    const data = (
-      isPaginated && normalizedLimit ? promptGroups.slice(0, normalizedLimit) : promptGroups
-    ).map((group) => {
-      if (group.author) {
-        group.author = (group.author as Types.ObjectId).toString();
-      }
-      return group;
-    });
+    const hasMore =
+      isPaginated && normalizedLimit ? promptGroupDocs.length > normalizedLimit : false;
+    const data =
+      isPaginated && normalizedLimit ? promptGroupDocs.slice(0, normalizedLimit) : promptGroupDocs;
 
     let nextCursor: string | null = null;
     if (isPaginated && hasMore && data.length > 0 && normalizedLimit) {
-      const lastGroup = promptGroups[normalizedLimit - 1] as Record<string, unknown>;
+      const lastGroup = promptGroupDocs[normalizedLimit - 1];
       nextCursor = Buffer.from(
         JSON.stringify({
           numberOfGenerations: lastGroup.numberOfGenerations,
           updatedAt: (lastGroup.updatedAt as Date).toISOString(),
-          _id: (lastGroup._id as Types.ObjectId).toString(),
+          id: lastGroup._id as string,
         }),
       ).toString('base64');
     }
@@ -393,158 +500,156 @@ export function createPromptMethods(
     return {
       object: 'list' as const,
       data,
-      first_id: data.length > 0 ? (data[0]._id as Types.ObjectId).toString() : null,
-      last_id: data.length > 0 ? (data[data.length - 1]._id as Types.ObjectId).toString() : null,
+      first_id: data.length > 0 ? (data[0]._id as string) : null,
+      last_id: data.length > 0 ? (data[data.length - 1]._id as string) : null,
       has_more: hasMore,
       after: nextCursor,
     };
   }
 
-  /**
-   * Increment the numberOfGenerations counter for a prompt group.
-   */
-  async function incrementPromptGroupUsage(groupId: string): Promise<{
-    numberOfGenerations: number;
-  }> {
-    if (!isValidObjectIdString(groupId)) {
+  async function incrementPromptGroupUsage(
+    groupId: string,
+  ): Promise<{ numberOfGenerations: number }> {
+    if (!isUuidString(groupId)) {
       throw new Error('Invalid groupId');
     }
 
-    const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-    const result = await PromptGroup.findByIdAndUpdate(
-      groupId,
-      { $inc: { numberOfGenerations: 1 } },
-      { new: true, select: 'numberOfGenerations' },
-    ).lean();
+    const rows = await getDb()
+      .update(promptGroups)
+      .set({ numberOfGenerations: sql`${promptGroups.numberOfGenerations} + 1` })
+      .where(eq(promptGroups.id, groupId))
+      .returning({ numberOfGenerations: promptGroups.numberOfGenerations });
 
-    if (!result) {
+    if (rows.length === 0) {
       throw new Error('Prompt group not found');
     }
 
-    return { numberOfGenerations: result.numberOfGenerations };
+    return { numberOfGenerations: rows[0].numberOfGenerations };
   }
 
   /**
-   * Create a prompt and its respective group.
+   * Create a prompt group and its initial prompt atomically (one transaction resolves the circular
+   * `production_id` FK: insert group with NULL, insert prompt, then set `production_id`).
    */
   async function createPromptGroup(saveData: {
     prompt: Record<string, unknown>;
     group: Record<string, unknown>;
     author: string;
     authorName: string;
-  }) {
+  }): Promise<{ prompt: Record<string, unknown> | null; group: Record<string, unknown> }> {
     try {
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-      const Prompt = mongoose.models.Prompt as Model<IPrompt>;
       const { prompt, group, author, authorName } = saveData;
+      return await withTransaction(async (tx) => {
+        const [groupRow] = await tx
+          .insert(promptGroups)
+          .values({
+            ...mapGroupPayload(group),
+            id: newId(),
+            author,
+            authorName,
+            productionId: null,
+            tenantId: getInsertTenantId(),
+          } as PromptGroupInsert)
+          .returning();
 
-      let newPromptGroup = await PromptGroup.findOneAndUpdate(
-        { ...group, author, authorName, productionId: null },
-        { $setOnInsert: { ...group, author, authorName, productionId: null } },
-        { new: true, upsert: true },
-      )
-        .lean()
-        .select('-__v')
-        .exec();
+        const [promptRow] = await tx
+          .insert(prompts)
+          .values({
+            ...mapPromptPayload(prompt),
+            id: newId(),
+            groupId: groupRow.id,
+            author,
+            tenantId: getInsertTenantId(),
+          } as PromptInsert)
+          .returning();
 
-      const newPrompt = await Prompt.findOneAndUpdate(
-        { ...prompt, author, groupId: newPromptGroup!._id },
-        { $setOnInsert: { ...prompt, author, groupId: newPromptGroup!._id } },
-        { new: true, upsert: true },
-      )
-        .lean()
-        .select('-__v')
-        .exec();
+        const [updatedGroup] = await tx
+          .update(promptGroups)
+          .set({ productionId: promptRow.id })
+          .where(eq(promptGroups.id, groupRow.id))
+          .returning();
 
-      newPromptGroup = (await PromptGroup.findByIdAndUpdate(
-        newPromptGroup!._id,
-        { productionId: newPrompt!._id },
-        { new: true },
-      )
-        .lean()
-        .select('-__v')
-        .exec())!;
-
-      return {
-        prompt: newPrompt,
-        group: {
-          ...newPromptGroup,
-          productionPrompt: { prompt: (newPrompt as unknown as IPrompt).prompt },
-        },
-      };
+        return {
+          prompt: toPromptDoc(promptRow),
+          group: {
+            ...toPromptGroupDoc(updatedGroup),
+            productionPrompt: { prompt: promptRow.prompt },
+          },
+        };
+      });
     } catch (error) {
       logger.error('Error saving prompt group', error);
       throw new Error('Error saving prompt group');
     }
   }
 
-  /**
-   * Save a prompt.
-   */
   async function savePrompt(saveData: {
     prompt: Record<string, unknown>;
-    author: string | Types.ObjectId;
-  }) {
+    author: string;
+  }): Promise<{ prompt: IPrompt } | { message: string }> {
     try {
-      const Prompt = mongoose.models.Prompt as Model<IPrompt>;
       const { prompt, author } = saveData;
-      const newPromptData = { ...prompt, author };
-
-      let newPrompt;
-      try {
-        newPrompt = await Prompt.create(newPromptData);
-      } catch (error: unknown) {
-        if ((error as Error)?.message?.includes('groupId_1_version_1')) {
-          await Prompt.db.collection('prompts').dropIndex('groupId_1_version_1');
-        } else {
-          throw error;
-        }
-        newPrompt = await Prompt.create(newPromptData);
-      }
-
-      return { prompt: newPrompt };
+      const [row] = await getDb()
+        .insert(prompts)
+        .values({
+          ...mapPromptPayload(prompt),
+          id: newId(),
+          groupId: String(prompt.groupId),
+          author: String(author),
+          tenantId: getInsertTenantId(),
+        } as PromptInsert)
+        .returning();
+      return { prompt: toLean<IPrompt>(toPromptDoc(row)) };
     } catch (error) {
       logger.error('Error saving prompt', error);
       return { message: 'Error saving prompt' };
     }
   }
 
-  /**
-   * Get prompts by filter.
-   */
-  async function getPrompts(filter: Record<string, unknown>) {
+  async function getPrompts(
+    filter: Record<string, unknown>,
+  ): Promise<Record<string, unknown>[] | { message: string }> {
     try {
-      const Prompt = mongoose.models.Prompt as Model<IPrompt>;
-      return await Prompt.find(filter).sort({ createdAt: -1 }).lean();
+      const conds = promptConds(filter);
+      const rows = await getDb()
+        .select()
+        .from(prompts)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(desc(prompts.createdAt));
+      return rows.map(toPromptDoc);
     } catch (error) {
       logger.error('Error getting prompts', error);
       return { message: 'Error getting prompts' };
     }
   }
 
-  /**
-   * Get a single prompt by filter.
-   */
-  async function getPrompt(filter: Record<string, unknown>) {
+  async function getPrompt(
+    filter: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | null | { message: string }> {
     try {
-      const Prompt = mongoose.models.Prompt as Model<IPrompt>;
-      if (filter.groupId) {
-        filter.groupId = new ObjectId(filter.groupId as string);
-      }
-      return await Prompt.findOne(filter).lean();
+      const conds = promptConds(filter);
+      const rows = await getDb()
+        .select()
+        .from(prompts)
+        .where(conds.length ? and(...conds) : undefined)
+        .limit(1);
+      return rows.length ? toPromptDoc(rows[0]) : null;
     } catch (error) {
       logger.error('Error getting prompt', error);
       return { message: 'Error getting prompt' };
     }
   }
 
-  /**
-   * Get random prompt groups from distinct categories.
-   */
-  async function getRandomPromptGroups(filter: { skip: number | string; limit: number | string }) {
+  async function getRandomPromptGroups(filter: {
+    skip: number | string;
+    limit: number | string;
+  }): Promise<{ prompts: unknown[] } | { message: string }> {
     try {
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-      const categories = await PromptGroup.distinct('category', { category: { $ne: '' } });
+      const categoryRows = await getDb()
+        .selectDistinct({ category: promptGroups.category })
+        .from(promptGroups)
+        .where(ne(promptGroups.category, ''));
+      const categories = categoryRows.map((r) => r.category);
 
       for (let i = categories.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
@@ -559,20 +664,56 @@ export function createPromptMethods(
         return { prompts: [] };
       }
 
-      const groups = await PromptGroup.find({ category: { $in: selectedCategories } }).lean();
+      const rows = await getDb()
+        .select()
+        .from(promptGroups)
+        .where(inArray(promptGroups.category, selectedCategories));
 
-      const groupByCategory = new Map<string, unknown>();
-      for (const group of groups) {
-        if (!groupByCategory.has(group.category)) {
-          groupByCategory.set(group.category, group);
+      const groupByCategory = new Map<string, Record<string, unknown>>();
+      for (const row of rows) {
+        if (!groupByCategory.has(row.category)) {
+          groupByCategory.set(row.category, toPromptGroupDoc(row));
         }
       }
 
-      const prompts = selectedCategories
-        .map((cat: string) => groupByCategory.get(cat))
+      const selectedPrompts = selectedCategories
+        .map((cat) => groupByCategory.get(cat))
         .filter(Boolean);
 
-      return { prompts };
+      return { prompts: selectedPrompts };
+    } catch (error) {
+      logger.error('Error getting prompt groups', error);
+      return { message: 'Error getting prompt groups' };
+    }
+  }
+
+  async function getPromptGroupsWithPrompts(
+    filter: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | null | { message: string }> {
+    try {
+      const conds = promptGroupConds(filter);
+      const rows = await getDb()
+        .select()
+        .from(promptGroups)
+        .where(conds.length ? and(...conds) : undefined)
+        .limit(1);
+      if (rows.length === 0) {
+        return null;
+      }
+
+      const promptRows = await getDb()
+        .select()
+        .from(prompts)
+        .where(eq(prompts.groupId, rows[0].id));
+
+      const groupDoc = toPromptGroupDoc(rows[0]);
+      delete groupDoc._id;
+      groupDoc.prompts = promptRows.map((row) => {
+        const doc = toPromptDoc(row);
+        delete doc._id;
+        return doc;
+      });
+      return groupDoc;
     } catch (error) {
       logger.error('Error getting prompt groups', error);
       return { message: 'Error getting prompt groups' };
@@ -580,62 +721,32 @@ export function createPromptMethods(
   }
 
   /**
-   * Get prompt groups with populated prompts.
+   * Get a single prompt group with its production prompt via LEFT JOIN. RLS scopes the join, so a
+   * production prompt owned by a different tenant is invisible (yields `productionPrompt: null`),
+   * matching the former app-side tenant guard; `SYSTEM_TENANT_ID` context sees all.
    */
-  async function getPromptGroupsWithPrompts(filter: Record<string, unknown>) {
+  async function getPromptGroup(
+    filter: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | null> {
     try {
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-      return await PromptGroup.findOne(filter)
-        .populate({
-          path: 'prompts',
-          select: '-_id -__v -user',
-        })
-        .select('-_id -__v -user')
-        .lean();
-    } catch (error) {
-      logger.error('Error getting prompt groups', error);
-      return { message: 'Error getting prompt groups' };
-    }
-  }
+      if (filter._id != null && !isUuidString(String(filter._id))) {
+        return null;
+      }
+      const conds = promptGroupConds(filter);
+      const rows = await getDb()
+        .select({ group: promptGroups, prod: prompts })
+        .from(promptGroups)
+        .leftJoin(prompts, eq(prompts.id, promptGroups.productionId))
+        .where(conds.length ? and(...conds) : undefined)
+        .limit(1);
 
-  /**
-   * Get a single prompt group by filter, with productionPrompt populated via $lookup.
-   */
-  async function getPromptGroup(filter: Record<string, unknown>) {
-    try {
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-      // Cast string _id to ObjectId for aggregation (findOne auto-casts, aggregate does not)
-      const matchFilter = { ...filter };
-      if (typeof matchFilter._id === 'string') {
-        matchFilter._id = new ObjectId(matchFilter._id);
+      if (rows.length === 0) {
+        return null;
       }
-      const tenantId = getTenantId();
-      const useTenantFilter = tenantId && tenantId !== SYSTEM_TENANT_ID;
-
-      const result = await PromptGroup.aggregate([
-        { $match: matchFilter },
-        {
-          $lookup: {
-            from: 'prompts',
-            localField: 'productionId',
-            foreignField: '_id',
-            as: 'productionPrompt',
-          },
-        },
-        { $unwind: { path: '$productionPrompt', preserveNullAndEmptyArrays: true } },
-      ]);
-      const group = result[0] || null;
-      if (
-        group?.productionPrompt &&
-        useTenantFilter &&
-        group.productionPrompt.tenantId !== tenantId
-      ) {
-        group.productionPrompt = null;
-      }
-      if (group?.author) {
-        group.author = group.author.toString();
-      }
-      return group;
+      const { group, prod } = rows[0];
+      const doc = toPromptGroupDoc(group);
+      doc.productionPrompt = prod && prod.id ? toPromptDoc(prod) : null;
+      return doc;
     } catch (error) {
       logger.error('Error getting prompt group', error);
       return null;
@@ -643,19 +754,20 @@ export function createPromptMethods(
   }
 
   /**
-   * Returns the _id values of all prompt groups authored by the given user.
-   * Used by the "Shared Prompts" and "My Prompts" filters to distinguish
-   * owned prompts from prompts shared with the user.
+   * Returns the `_id` values (uuid strings) of all prompt groups authored by the given user. Used by
+   * the "Shared Prompts" and "My Prompts" filters to distinguish owned from shared prompts.
    */
-  async function getOwnedPromptGroupIds(author: string) {
+  async function getOwnedPromptGroupIds(author: string): Promise<string[]> {
     try {
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-      if (!author || !ObjectId.isValid(author)) {
+      if (!author || !isUuidString(author)) {
         logger.warn('getOwnedPromptGroupIds called with invalid author', { author });
         return [];
       }
-      const groups = await PromptGroup.find({ author: new ObjectId(author) }, { _id: 1 }).lean();
-      return groups.map((g) => g._id);
+      const rows = await getDb()
+        .select({ id: promptGroups.id })
+        .from(promptGroups)
+        .where(eq(promptGroups.author, author));
+      return rows.map((g) => g.id);
     } catch (error) {
       logger.error('Error getting owned prompt group IDs', error);
       return [];
@@ -663,165 +775,165 @@ export function createPromptMethods(
   }
 
   /**
-   * Delete a prompt, potentially removing the group if it's the last prompt.
+   * Delete a prompt, removing the group (and its prompts, via FK CASCADE) if it was the last one.
    *
-   * **Authorization is enforced upstream.** This method performs no ownership
-   * check — it deletes any prompt by ID. Callers must gate access via
-   * `canAccessPromptViaGroup` middleware before invoking this.
+   * **Authorization is enforced upstream.** This method performs no ownership check.
    */
   async function deletePrompt({
     promptId,
     groupId,
   }: {
-    promptId: string | Types.ObjectId;
-    groupId: string | Types.ObjectId;
-  }) {
-    const Prompt = mongoose.models.Prompt as Model<IPrompt>;
-    const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
+    promptId: string;
+    groupId: string;
+  }): Promise<{ prompt: string; promptGroup?: { message: string; id: string } }> {
+    const pid = String(promptId);
+    const gid = String(groupId);
 
-    const query: Record<string, unknown> = { _id: promptId, groupId };
-    const { deletedCount } = await Prompt.deleteOne(query);
-    if (deletedCount === 0) {
+    const deleted = await getDb()
+      .delete(prompts)
+      .where(and(eq(prompts.id, pid), eq(prompts.groupId, gid)))
+      .returning({ id: prompts.id });
+    if (deleted.length === 0) {
       throw new Error('Failed to delete the prompt');
     }
 
-    const remainingPrompts = await Prompt.find({ groupId })
-      .select('_id')
-      .sort({ createdAt: 1 })
-      .lean();
+    const remainingPrompts = await getDb()
+      .select({ id: prompts.id })
+      .from(prompts)
+      .where(eq(prompts.groupId, gid))
+      .orderBy(asc(prompts.createdAt));
 
     if (remainingPrompts.length === 0) {
       try {
         await deps.removeAllPermissions({
           resourceType: ResourceType.PROMPTGROUP,
-          resourceId: groupId,
+          resourceId: gid,
         });
       } catch (error) {
         logger.error('Error removing promptGroup permissions:', error);
       }
 
-      await PromptGroup.deleteOne({ _id: groupId });
+      await getDb().delete(promptGroups).where(eq(promptGroups.id, gid));
 
       return {
         prompt: 'Prompt deleted successfully',
-        promptGroup: {
-          message: 'Prompt group deleted successfully',
-          id: groupId,
-        },
+        promptGroup: { message: 'Prompt group deleted successfully', id: gid },
       };
-    } else {
-      const promptGroup = (await PromptGroup.findById(
-        groupId,
-      ).lean()) as unknown as IPromptGroup | null;
-      if (promptGroup && promptGroup.productionId?.toString() === promptId.toString()) {
-        await PromptGroup.updateOne(
-          { _id: groupId },
-          { productionId: remainingPrompts[remainingPrompts.length - 1]._id },
-        );
-      }
-
-      return { prompt: 'Prompt deleted successfully' };
     }
+
+    const [group] = await getDb()
+      .select({ productionId: promptGroups.productionId })
+      .from(promptGroups)
+      .where(eq(promptGroups.id, gid))
+      .limit(1);
+    if (group && group.productionId === pid) {
+      await getDb()
+        .update(promptGroups)
+        .set({ productionId: remainingPrompts[remainingPrompts.length - 1].id })
+        .where(eq(promptGroups.id, gid));
+    }
+
+    return { prompt: 'Prompt deleted successfully' };
   }
 
   /**
-   * Delete all prompts and prompt groups created by a specific user.
+   * Deletes prompt groups solely owned by the user and their prompts (FK CASCADE) plus ACL entries.
+   * Groups with other owners are left intact. Legacy (pre-ACL) groups — authored by the user but
+   * with no ACL entries — are also removed so the permission migration cannot orphan them.
    */
-  /**
-   * Deletes prompt groups solely owned by the user and cleans up their prompts/ACLs.
-   * Groups with other owners are left intact; the caller is responsible for
-   * removing the user's own ACL principal entries separately.
-   *
-   * Also handles legacy (pre-ACL) prompt groups that only have the author field set,
-   * ensuring they are not orphaned if the permission migration has not been run.
-   */
-  async function deleteUserPrompts(userId: string) {
+  async function deleteUserPrompts(userId: string): Promise<void> {
     try {
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-      const Prompt = mongoose.models.Prompt as Model<IPrompt>;
-      const AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
+      const uid = String(userId);
+      const soleOwnedIds = (await getSoleOwnedResourceIds(uid, ResourceType.PROMPTGROUP)).map(
+        (id) => String(id),
+      );
 
-      const userObjectId = new ObjectId(userId);
-      const soleOwnedIds = await getSoleOwnedResourceIds(userObjectId, ResourceType.PROMPTGROUP);
-
-      const authoredGroups = await PromptGroup.find({ author: userObjectId }).select('_id').lean();
-      const authoredGroupIds = authoredGroups.map((g) => g._id);
+      const authoredGroups = await getDb()
+        .select({ id: promptGroups.id })
+        .from(promptGroups)
+        .where(eq(promptGroups.author, uid));
+      const authoredGroupIds = authoredGroups.map((g) => g.id);
 
       const migratedEntries =
         authoredGroupIds.length > 0
-          ? await AclEntry.find({
-              resourceType: ResourceType.PROMPTGROUP,
-              resourceId: { $in: authoredGroupIds },
-            })
-              .select('resourceId')
-              .lean()
+          ? await getDb()
+              .select({ resourceId: aclEntries.resourceId })
+              .from(aclEntries)
+              .where(
+                and(
+                  eq(aclEntries.resourceType, ResourceType.PROMPTGROUP),
+                  inArray(aclEntries.resourceId, authoredGroupIds),
+                ),
+              )
           : [];
-      const migratedIds = new Set(migratedEntries.map((e) => e.resourceId.toString()));
-      const legacyGroupIds = authoredGroupIds.filter((id) => !migratedIds.has(id.toString()));
+      const migratedIds = new Set(migratedEntries.map((e) => e.resourceId));
+      const legacyGroupIds = authoredGroupIds.filter((id) => !migratedIds.has(id));
 
-      const allGroupIdsToDelete = [...soleOwnedIds, ...legacyGroupIds];
+      const allGroupIdsToDelete = [...new Set([...soleOwnedIds, ...legacyGroupIds])];
 
       if (allGroupIdsToDelete.length === 0) {
         return;
       }
 
-      await AclEntry.deleteMany({
-        resourceType: ResourceType.PROMPTGROUP,
-        resourceId: { $in: allGroupIdsToDelete },
-      });
+      await Promise.all(
+        allGroupIdsToDelete.map((id) =>
+          deps
+            .removeAllPermissions({ resourceType: ResourceType.PROMPTGROUP, resourceId: id })
+            .catch((error) =>
+              logger.error('[deleteUserPrompts] Error removing promptGroup permissions:', error),
+            ),
+        ),
+      );
 
-      await PromptGroup.deleteMany({ _id: { $in: allGroupIdsToDelete } });
-      await Prompt.deleteMany({ groupId: { $in: allGroupIdsToDelete } });
+      await getDb().delete(promptGroups).where(inArray(promptGroups.id, allGroupIdsToDelete));
     } catch (error) {
       logger.error('[deleteUserPrompts] General error:', error);
     }
   }
 
-  /**
-   * Update a prompt group.
-   */
-  async function updatePromptGroup(filter: Record<string, unknown>, data: Record<string, unknown>) {
+  async function updatePromptGroup(
+    filter: Record<string, unknown>,
+    data: Record<string, unknown>,
+  ): Promise<IPromptGroupDocument | { message: string }> {
     try {
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-      const updateOps = {};
-      const updateData = { ...data, ...updateOps };
-      const updatedDoc = await PromptGroup.findOneAndUpdate(filter, updateData, {
-        new: true,
-        upsert: false,
-      });
+      const conds = promptGroupConds(filter);
+      if (conds.length === 0) {
+        throw new Error('Prompt group not found');
+      }
+      const rows = await getDb()
+        .update(promptGroups)
+        .set(mapGroupUpdate(data))
+        .where(and(...conds))
+        .returning();
 
-      if (!updatedDoc) {
+      if (rows.length === 0) {
         throw new Error('Prompt group not found');
       }
 
-      return updatedDoc;
+      return toLean<IPromptGroupDocument>(toPromptGroupDoc(rows[0]));
     } catch (error) {
       logger.error('Error updating prompt group', error);
       return { message: 'Error updating prompt group' };
     }
   }
 
-  /**
-   * Make a prompt the production prompt for its group.
-   */
-  async function makePromptProduction(promptId: string) {
+  async function makePromptProduction(promptId: string): Promise<{ message: string }> {
     try {
-      const Prompt = mongoose.models.Prompt as Model<IPrompt>;
-      const PromptGroup = mongoose.models.PromptGroup as Model<IPromptGroupDocument>;
-
-      const prompt = await Prompt.findById(promptId).lean();
+      const pid = String(promptId);
+      const [prompt] = await getDb()
+        .select({ id: prompts.id, groupId: prompts.groupId })
+        .from(prompts)
+        .where(eq(prompts.id, pid))
+        .limit(1);
 
       if (!prompt) {
         throw new Error('Prompt not found');
       }
 
-      await PromptGroup.findByIdAndUpdate(
-        prompt.groupId,
-        { productionId: prompt._id },
-        { new: true },
-      )
-        .lean()
-        .exec();
+      await getDb()
+        .update(promptGroups)
+        .set({ productionId: prompt.id })
+        .where(eq(promptGroups.id, prompt.groupId));
 
       return { message: 'Prompt production made successfully' };
     } catch (error) {
@@ -831,18 +943,20 @@ export function createPromptMethods(
   }
 
   /**
-   * Update prompt labels.
+   * Verifies the prompt exists and reports success. The former `labels` write is removed — the field
+   * is absent from the schema and was silently discarded by Mongo strict mode (p2-schema §4).
    */
-  async function updatePromptLabels(
-    _id: string,
-    labels: unknown,
-  ): Promise<{
-    message: string;
-  }> {
+  async function updatePromptLabels(_id: string, _labels: unknown): Promise<{ message: string }> {
     try {
-      const Prompt = mongoose.models.Prompt as Model<IPrompt>;
-      const response = await Prompt.updateOne({ _id }, { $set: { labels } });
-      if (response.matchedCount === 0) {
+      if (!isUuidString(String(_id))) {
+        return { message: 'Prompt not found' };
+      }
+      const rows = await getDb()
+        .select({ id: prompts.id })
+        .from(prompts)
+        .where(eq(prompts.id, String(_id)))
+        .limit(1);
+      if (rows.length === 0) {
         return { message: 'Prompt not found' };
       }
       return { message: 'Prompt labels updated successfully' };

@@ -262,7 +262,7 @@ class AgentClient extends BaseClient {
    * the live content index, bump the shared index offset so subsequent SDK
    * step indices land past it, and emit `on_steer_applied` so the live client
    * replaces its pending chip with the inline part (the emitted chunk also
-   * reaches the Redis chunk log for reconnect reconstruction).
+   * reaches the job store's chunk log for reconnect reconstruction).
    *
    * Runs BEFORE the drain hook's media encode so an abort during the encode
    * cannot lose the steer. File refs persist from the queue item (sanitized at
@@ -1825,7 +1825,7 @@ class AgentClient extends BaseClient {
         // turn starts clean instead of rehydrating a stale interrupt — thread_id is
         // the stable conversationId. No-op when HITL is off or nothing is orphaned.
         // Deliberately UNCONDITIONAL per HITL turn: any cheaper gate (job metadata,
-        // a Redis flag) can go stale across replicas/restarts and skip the prune
+        // a cached flag) can go stale across restarts and skip the prune
         // exactly when an orphan exists, while these are two indexed, usually-empty
         // deleteMany ops — correctness over a micro-optimization.
         // The gate mirrors createRun's checkpointer condition: the approval policy
@@ -1989,9 +1989,8 @@ class AgentClient extends BaseClient {
    * reconstruct the graph structure.
    *
    * `seedContent` is the content streamed before the pause (the assistant message +
-   * its tool call). In Redis mode the job store's append log already spans the pause,
-   * so the finalized message is complete regardless; seeding keeps the in-memory store
-   * complete too. The run drives events through the same `streamId`, so the client's
+   * its tool call). Seeding keeps the in-memory job store complete across the pause.
+   * The run drives events through the same `streamId`, so the client's
    * open SSE receives the continuation live.
    *
    * Unlike `chatCompletion`, this does NOT prune the checkpoint in its `finally` — the
@@ -2047,8 +2046,7 @@ class AgentClient extends BaseClient {
         version: 'v2',
       };
 
-      // Seed pre-pause content so the in-memory job store reports the complete turn
-      // (Redis aggregates across the pause via its append log; this covers in-memory).
+      // Seed pre-pause content so the in-memory job store reports the complete turn.
       if (Array.isArray(seedContent) && seedContent.length > 0) {
         this.contentParts.push(...seedContent);
       }
@@ -2144,9 +2142,9 @@ class AgentClient extends BaseClient {
       }
 
       // Do NOT cache the rebuilt graph on resume: it was created with `messages: []`, so
-      // RedisJobStore.getContentParts() (which prefers a cached graph over reconstructing
+      // the job store's getContentParts() (which prefers a cached graph over reconstructing
       // from the chunk log) would return only the resumed segment and drop the pre-pause
-      // assistant/tool-call content on a same-replica reload/status poll. Skipping it makes
+      // assistant/tool-call content on a reload/status poll. Skipping it makes
       // introspection fall back to the durable chunk reconstruction, which is complete.
       // `setContentParts` still points the in-memory store at the seeded client content.
       if (streamId && this.contentParts) {

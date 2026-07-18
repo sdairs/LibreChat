@@ -1,8 +1,42 @@
-import type { Model } from 'mongoose';
-import type { IBanner, IUser } from '~/types';
-import logger from '~/config/winston';
+import { and, eq, gte, isNull, lte, or } from 'drizzle-orm';
 
-export function createBannerMethods(mongoose: typeof import('mongoose')): {
+import type { IBanner, IUser } from '~/types';
+
+import logger from '~/config/winston';
+import { getDb, stripNulls } from '../db';
+import { banners } from '../db/schema';
+
+type BannerRow = typeof banners.$inferSelect;
+
+/**
+ * Boundary cast: a PG row mapped to the lean-doc shape is presented
+ * as the frozen `IBanner` contract(a plain object
+ * with a string `_id` at runtime, which is exactly what the frozen surface consumers read).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/** Maps a `banners` row to the lean `IBanner` contract (`id` → `_id`, `null` columns dropped). */
+function toBannerDoc(row: BannerRow): IBanner {
+  return toLean<IBanner>(
+    stripNulls({
+      _id: row.id,
+      bannerId: row.bannerId,
+      message: row.message,
+      displayFrom: row.displayFrom,
+      displayTo: row.displayTo,
+      type: row.type,
+      isPublic: row.isPublic,
+      persistable: row.persistable,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
+}
+
+export function createBannerMethods(): {
   getBanner: (user?: IUser | null) => Promise<IBanner | null>;
 } {
   /**
@@ -10,15 +44,26 @@ export function createBannerMethods(mongoose: typeof import('mongoose')): {
    */
   async function getBanner(user?: IUser | null): Promise<IBanner | null> {
     try {
-      const Banner = mongoose.models.Banner as Model<IBanner>;
       const now = new Date();
-      const banner = (await Banner.findOne({
-        displayFrom: { $lte: now },
-        $or: [{ displayTo: { $gte: now } }, { displayTo: null }],
-        type: 'banner',
-      }).lean()) as IBanner | null;
+      const rows = await getDb()
+        .select()
+        .from(banners)
+        .where(
+          and(
+            eq(banners.type, 'banner'),
+            lte(banners.displayFrom, now),
+            or(gte(banners.displayTo, now), isNull(banners.displayTo)),
+          ),
+        )
+        .limit(1);
 
-      if (!banner || banner.isPublic || user != null) {
+      const row = rows[0];
+      if (!row) {
+        return null;
+      }
+
+      const banner = toBannerDoc(row);
+      if (banner.isPublic || user != null) {
         return banner;
       }
 

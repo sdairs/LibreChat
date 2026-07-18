@@ -6,7 +6,6 @@ import {
   BASE_CONFIG_PRINCIPAL_ID,
 } from '@librechat/data-schemas';
 import type { AppConfig, IConfig } from '@librechat/data-schemas';
-import type { Types } from 'mongoose';
 
 const BASE_CONFIG_KEY = '_BASE_';
 
@@ -37,14 +36,14 @@ export interface AppConfigServiceDeps {
   cacheKeys: { APP_CONFIG: string };
   /** Fetch applicable DB config overrides for a set of principals. */
   getApplicableConfigs: (
-    principals?: Array<{ principalType: string; principalId?: string | Types.ObjectId }>,
+    principals?: Array<{ principalType: string; principalId?: string }>,
   ) => Promise<IConfig[]>;
   /** Resolve full principal list (user + role + groups) from userId/role. */
   getUserPrincipals: (params: {
-    userId: string | Types.ObjectId;
+    userId: string;
     role?: string | null;
     idOnTheSource?: string | null;
-  }) => Promise<Array<{ principalType: string; principalId?: string | Types.ObjectId }>>;
+  }) => Promise<Array<{ principalType: string; principalId?: string }>>;
   /** TTL in ms for per-user/role merged config caches. Defaults to 60 000. */
   overrideCacheTtl?: number;
 }
@@ -137,7 +136,7 @@ export function createAppConfigService(deps: AppConfigServiceDeps): {
     role?: string,
     userId?: string,
     idOnTheSource?: string | null,
-  ): Promise<Array<{ principalType: string; principalId?: string | Types.ObjectId }>> {
+  ): Promise<Array<{ principalType: string; principalId?: string }>> {
     if (userId) {
       const params: { userId: string; role?: string | null; idOnTheSource?: string | null } = {
         userId,
@@ -148,7 +147,7 @@ export function createAppConfigService(deps: AppConfigServiceDeps): {
       }
       return getUserPrincipals(params);
     }
-    const principals: Array<{ principalType: string; principalId?: string | Types.ObjectId }> = [];
+    const principals: Array<{ principalType: string; principalId?: string }> = [];
     if (role) {
       principals.push({ principalType: PrincipalType.ROLE, principalId: role });
     }
@@ -269,11 +268,8 @@ export function createAppConfigService(deps: AppConfigServiceDeps): {
     const namespace = cacheKeys.APP_CONFIG;
     const overrideSegment = tenantId ? `_OVERRIDE_:${tenantId}:` : '_OVERRIDE_:';
 
-    // In-memory store — enumerate keys directly.
-    // APP_CONFIG defaults to FORCED_IN_MEMORY_CACHE_NAMESPACES, so this is the
-    // standard path. Redis SCAN is intentionally avoided here — it can cause 60s+
-    // stalls under concurrent load (see #12410). When APP_CONFIG is Redis-backed
-    // and store.keys() is unavailable, overrides expire naturally via TTL.
+    // In-memory store — enumerate keys directly. When the store does not support
+    // key enumeration, overrides expire naturally via TTL.
     const store = (cache as CacheStore).opts?.store;
     if (store && typeof store.keys === 'function') {
       // Keyv stores keys with a namespace prefix (e.g. "APP_CONFIG:_OVERRIDE_:...").
@@ -298,9 +294,7 @@ export function createAppConfigService(deps: AppConfigServiceDeps): {
 
     logger.warn(
       '[clearOverrideCache] Cache store does not support key enumeration. ' +
-        'Override caches will expire naturally via TTL (%dms). ' +
-        'This is expected when APP_CONFIG is Redis-backed — Redis SCAN is avoided ' +
-        'for performance reasons (see #12410).',
+        'Override caches will expire naturally via TTL (%dms).',
       overrideCacheTtl,
     );
   }

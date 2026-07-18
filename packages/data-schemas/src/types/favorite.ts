@@ -1,11 +1,10 @@
-import type { Types, Document } from 'mongoose';
-
 export const FAVORITE_ITEM_TYPES = ['builtin', 'tool', 'mcp', 'skill'] as const;
 
 export type FavoriteItemType = (typeof FAVORITE_ITEM_TYPES)[number];
 
-export interface IToolFavorite extends Document {
-  user: Types.ObjectId;
+export interface IToolFavorite {
+  _id: string;
+  user: string;
   itemType: FavoriteItemType;
   itemId: string;
   tenantId?: string;
@@ -19,7 +18,7 @@ export interface IToolFavoriteLean {
 }
 
 export interface ToolFavoriteParams {
-  userId: string | Types.ObjectId;
+  userId: string;
   itemType: FavoriteItemType;
   itemId: string;
 }

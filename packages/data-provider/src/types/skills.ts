@@ -7,7 +7,7 @@ import type { FileSources } from './files';
  * change, the DB-side validators MUST be updated to match.
  *
  * Exported from `librechat-data-provider` so both frontend form validators
- * and backend Mongoose pre-save hooks use the same literals.
+ * and backend DB-side validators use the same literals.
  */
 export const SKILL_NAME_MAX_LENGTH = 64;
 export const SKILL_DESCRIPTION_MAX_LENGTH = 1024;
@@ -364,7 +364,7 @@ export type TDeleteSkillFileVariables = {
 
 /**
  * Per-user skill active/inactive overrides (GET response and POST body payload).
- * Key = skill ObjectId string, value = explicit active state.
+ * Key = skill id string, value = explicit active state.
  * Skills absent from the map use the ownership-based default:
  * owned = active, shared = `defaultActiveOnShare` from config.
  */

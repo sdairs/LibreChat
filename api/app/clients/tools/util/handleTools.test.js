@@ -1,5 +1,5 @@
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, seedUser } = require('@librechat/data-schemas/testing');
 
 const mockPluginService = {
   updateUserPluginAuth: jest.fn(),
@@ -54,13 +54,12 @@ const { Calculator } = require('@librechat/agents');
 const { Constants } = require('librechat-data-provider');
 const { ASK_USER_QUESTION_TOOL_NAME } = require('@librechat/api');
 
-const { User } = require('~/db/models');
 const PluginService = require('~/server/services/PluginService');
 const { validateTools, loadTools, loadToolWithAuth } = require('./handleTools');
 const { StructuredSD, availableTools, DALLE3 } = require('../');
 
 describe('Tool Handlers', () => {
-  let mongoServer;
+  let t;
   let fakeUser;
   const pluginKey = 'dalle';
   const pluginKey2 = 'wolfram';
@@ -71,9 +70,8 @@ describe('Tool Handlers', () => {
   const authConfigs = mainPlugin.authConfig;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
+    t = await createTestDb();
+    setDbForTests(t.app);
 
     const userAuthValues = {};
     mockPluginService.getUserPluginAuthValue.mockImplementation((userId, authField) => {
@@ -88,21 +86,14 @@ describe('Tool Handlers', () => {
       },
     );
 
-    fakeUser = new User({
+    const userId = await seedUser(t.db, {
       name: 'Fake User',
       username: 'fakeuser',
       email: 'fakeuser@example.com',
-      emailVerified: false,
-      // file deepcode ignore NoHardcodedPasswords/test: fake value
-      password: 'fakepassword123',
-      avatar: '',
       provider: 'local',
       role: 'USER',
-      googleId: null,
-      plugins: [],
-      refreshToken: [],
     });
-    await fakeUser.save();
+    fakeUser = { _id: userId };
     for (const authConfig of authConfigs) {
       await PluginService.updateUserPluginAuth(
         fakeUser._id,
@@ -114,8 +105,8 @@ describe('Tool Handlers', () => {
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {

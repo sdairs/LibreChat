@@ -1,4 +1,3 @@
-import type { Document, Types } from 'mongoose';
 import type {
   AdminAuditLogEntry,
   AuditAction,
@@ -15,8 +14,7 @@ import type {
 
 /**
  * AuditLog is an append-only, hash-chained compliance record. Enforcement lives
- * in `~/schema/auditLog` (immutable fields, pre-update/delete/save hooks) and in
- * `~/methods/auditLog` (per-chain hash linking + a unique `{ chainKey, seq }`
+ * in `~/methods/auditLog` (per-chain hash linking + a unique `{ chainKey, seq }`
  * index that serializes concurrent appends). `createdAt` is set explicitly by
  * the writer so it is covered by the entry hash.
  */
@@ -48,22 +46,21 @@ export type AuditLog = {
   createdAt: Date;
 };
 
-export type IAuditLog = AuditLog &
-  Document & {
-    _id: Types.ObjectId;
-  };
+export type IAuditLog = AuditLog & {
+  _id: string;
+};
 
-/** Actor as accepted by writers; `id` may be an ObjectId for convenience. */
+/** Actor as accepted by writers; `id` is a uuid string. */
 export interface AuditActorInput {
   type: AuditActorType;
-  id?: string | Types.ObjectId;
+  id?: string;
   name: string;
 }
 
-/** Target as accepted by writers; `id` may be an ObjectId for convenience. */
+/** Target as accepted by writers; `id` is a uuid string. */
 export interface AuditTargetInput {
   type: string;
-  id?: string | Types.ObjectId;
+  id?: string;
   name?: string;
 }
 

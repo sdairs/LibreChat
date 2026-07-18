@@ -1,55 +1,51 @@
-import mongoose from 'mongoose';
-import { v4 as uuidv4 } from 'uuid';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { DrizzleQueryError } from 'drizzle-orm/errors';
 import { EToolResources, FileContext } from 'librechat-data-provider';
-import { _resetStrictCache } from '~/models/plugins/tenantIsolation';
-import { runAsSystem } from '~/config/tenantContext';
-import { createFileMethods } from './file';
-import { createModels } from '~/models';
 
-let File: mongoose.Model<unknown>;
-let fileMethods: ReturnType<typeof createFileMethods>;
-let mongoServer: MongoMemoryServer;
-let modelsToCleanup: string[] = [];
+import type { TestDb } from '~/testing';
+import type { FileMethods } from './file';
+
+import { createFileMethods } from './file';
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests, TenantIsolationError } from '~/db';
+import { runAsSystem, tenantStorage } from '~/config/tenantContext';
+import { files } from '~/db/schema';
+
+jest.mock('~/config/winston', () => ({
+  error: jest.fn(),
+  warn: jest.fn(),
+  info: jest.fn(),
+  debug: jest.fn(),
+}));
+
+let t: TestDb;
+let fileMethods: FileMethods;
+let userId: string;
+
+/** Runs `fn` inside an explicit tenant context so its writes/reads are RLS-scoped to `tenantId`. */
+function asTenant<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
+  return tenantStorage.run({ tenantId }, fn);
+}
 
 describe('File Methods', () => {
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
-
-    const models = createModels(mongoose);
-    modelsToCleanup = Object.keys(models);
-    Object.assign(mongoose.models, models);
-
-    File = mongoose.models.File as mongoose.Model<unknown>;
-    fileMethods = createFileMethods(mongoose);
+    t = await createTestDb();
+    setDbForTests(t.app);
+    fileMethods = createFileMethods();
   });
 
   afterAll(async () => {
-    const collections = mongoose.connection.collections;
-    for (const key in collections) {
-      await collections[key].deleteMany({});
-    }
-
-    for (const modelName of modelsToCleanup) {
-      if (mongoose.models[modelName]) {
-        delete mongoose.models[modelName];
-      }
-    }
-
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await File.deleteMany({});
+    await truncateAllTables(t);
+    userId = await seedUser(t.db);
   });
 
   describe('createFile', () => {
     it('should create a new file with TTL', async () => {
-      const fileId = uuidv4();
-      const userId = new mongoose.Types.ObjectId();
+      const fileId = newId();
 
       const file = await fileMethods.createFile({
         file_id: fileId,
@@ -67,8 +63,7 @@ describe('File Methods', () => {
     });
 
     it('should create a file without TTL when disableTTL is true', async () => {
-      const fileId = uuidv4();
-      const userId = new mongoose.Types.ObjectId();
+      const fileId = newId();
 
       const file = await fileMethods.createFile(
         {
@@ -90,86 +85,95 @@ describe('File Methods', () => {
 
   describe('claimCodeFile', () => {
     it('claims code output files independently per tenant', async () => {
-      const userId = new mongoose.Types.ObjectId().toString();
+      const conversationId = newId();
+      const fileA = newId();
+      const fileB = newId();
+      const fileANew = newId();
 
-      const tenantA = await fileMethods.claimCodeFile({
-        filename: 'report.csv',
-        conversationId: 'conversation-1',
-        file_id: 'file-tenant-a',
-        user: userId,
-        tenantId: 'tenant-a',
-      });
-      const tenantB = await fileMethods.claimCodeFile({
-        filename: 'report.csv',
-        conversationId: 'conversation-1',
-        file_id: 'file-tenant-b',
-        user: userId,
-        tenantId: 'tenant-b',
-      });
-      const tenantAAgain = await fileMethods.claimCodeFile({
-        filename: 'report.csv',
-        conversationId: 'conversation-1',
-        file_id: 'file-tenant-a-new',
-        user: userId,
-        tenantId: 'tenant-a',
-      });
+      const tenantA = await asTenant('tenant-a', () =>
+        fileMethods.claimCodeFile({
+          filename: 'report.csv',
+          conversationId,
+          file_id: fileA,
+          user: userId,
+        }),
+      );
+      const tenantB = await asTenant('tenant-b', () =>
+        fileMethods.claimCodeFile({
+          filename: 'report.csv',
+          conversationId,
+          file_id: fileB,
+          user: userId,
+        }),
+      );
+      const tenantAAgain = await asTenant('tenant-a', () =>
+        fileMethods.claimCodeFile({
+          filename: 'report.csv',
+          conversationId,
+          file_id: fileANew,
+          user: userId,
+        }),
+      );
 
-      expect(tenantA.file_id).toBe('file-tenant-a');
+      expect(tenantA.file_id).toBe(fileA);
       expect(tenantA.tenantId).toBe('tenant-a');
-      expect(tenantB.file_id).toBe('file-tenant-b');
+      expect(tenantB.file_id).toBe(fileB);
       expect(tenantB.tenantId).toBe('tenant-b');
-      expect(tenantAAgain.file_id).toBe('file-tenant-a');
+      expect(tenantAAgain.file_id).toBe(fileA);
     });
 
-    it('keeps non-tenant code output claims in the legacy namespace', async () => {
-      const userId = new mongoose.Types.ObjectId().toString();
+    it('keeps files claimed without a tenant context in the legacy (empty-tenant) namespace', async () => {
+      const conversationId = newId();
+      const legacyFile = newId();
+      const tenantFile = newId();
 
       const legacy = await fileMethods.claimCodeFile({
         filename: 'legacy.csv',
-        conversationId: 'conversation-1',
-        file_id: 'legacy-file',
+        conversationId,
+        file_id: legacyFile,
         user: userId,
       });
-      const tenant = await fileMethods.claimCodeFile({
-        filename: 'legacy.csv',
-        conversationId: 'conversation-1',
-        file_id: 'tenant-file',
-        user: userId,
-        tenantId: 'tenant-a',
-      });
+      const tenant = await asTenant('tenant-a', () =>
+        fileMethods.claimCodeFile({
+          filename: 'legacy.csv',
+          conversationId,
+          file_id: tenantFile,
+          user: userId,
+        }),
+      );
 
-      expect(legacy.file_id).toBe('legacy-file');
-      expect(legacy.tenantId).toBeNull();
-      expect(tenant.file_id).toBe('tenant-file');
+      expect(legacy.file_id).toBe(legacyFile);
+      expect(legacy.tenantId).toBe('');
+      expect(tenant.file_id).toBe(tenantFile);
       expect(tenant.tenantId).toBe('tenant-a');
     });
 
-    it('treats null tenantId as the legacy code output namespace', async () => {
-      const userId = new mongoose.Types.ObjectId().toString();
+    it('converges repeated claims within the same (empty-tenant) namespace', async () => {
+      const conversationId = newId();
+      const first = newId();
+      const second = newId();
 
       const legacy = await fileMethods.claimCodeFile({
         filename: 'nullable-legacy.csv',
-        conversationId: 'conversation-1',
-        file_id: 'legacy-null-file',
+        conversationId,
+        file_id: first,
         user: userId,
-        tenantId: null,
       });
       const legacyAgain = await fileMethods.claimCodeFile({
         filename: 'nullable-legacy.csv',
-        conversationId: 'conversation-1',
-        file_id: 'legacy-null-file-new',
+        conversationId,
+        file_id: second,
         user: userId,
       });
 
-      expect(legacy.file_id).toBe('legacy-null-file');
-      expect(legacyAgain.file_id).toBe('legacy-null-file');
+      expect(legacy.file_id).toBe(first);
+      expect(legacyAgain.file_id).toBe(first);
     });
   });
 
   describe('findFileById', () => {
     it('should find a file by file_id', async () => {
-      const fileId = uuidv4();
-      const userId = new mongoose.Types.ObjectId();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
@@ -187,15 +191,14 @@ describe('File Methods', () => {
     });
 
     it('should return null for non-existent file', async () => {
-      const found = await fileMethods.findFileById('non-existent');
+      const found = await fileMethods.findFileById(newId());
       expect(found).toBeNull();
     });
   });
 
   describe('getFiles', () => {
     it('should retrieve multiple files matching filter', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileIds = [uuidv4(), uuidv4(), uuidv4()];
+      const fileIds = [newId(), newId(), newId()];
 
       for (const fileId of fileIds) {
         await fileMethods.createFile({
@@ -208,14 +211,13 @@ describe('File Methods', () => {
         });
       }
 
-      const files = await fileMethods.getFiles({ user: userId });
-      expect(files).toHaveLength(3);
-      expect(files!.map((f) => f.file_id)).toEqual(expect.arrayContaining(fileIds));
+      const found = await fileMethods.getFiles({ user: userId });
+      expect(found).toHaveLength(3);
+      expect(found!.map((f) => f.file_id)).toEqual(expect.arrayContaining(fileIds));
     });
 
     it('should exclude text field by default', async () => {
-      const fileId = uuidv4();
-      const userId = new mongoose.Types.ObjectId();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
@@ -227,20 +229,19 @@ describe('File Methods', () => {
         text: 'Some content here',
       });
 
-      const files = await fileMethods.getFiles({ file_id: fileId });
-      expect(files).toHaveLength(1);
-      expect(files![0].text).toBeUndefined();
+      const found = await fileMethods.getFiles({ file_id: fileId });
+      expect(found).toHaveLength(1);
+      expect(found![0].text).toBeUndefined();
     });
   });
 
   describe('getExpiredFiles', () => {
     it('returns only files whose expiredAt date has passed', async () => {
-      const userId = new mongoose.Types.ObjectId();
       const now = new Date('2030-01-01T00:00:00.000Z');
-      const expiredFileId = uuidv4();
-      const futureFileId = uuidv4();
-      const permanentFileId = uuidv4();
-      const missingExpiryFileId = uuidv4();
+      const expiredFileId = newId();
+      const futureFileId = newId();
+      const permanentFileId = newId();
+      const missingExpiryFileId = newId();
 
       await fileMethods.createFile(
         {
@@ -290,17 +291,16 @@ describe('File Methods', () => {
         true,
       );
 
-      const files = await fileMethods.getExpiredFiles(100, now);
+      const found = await fileMethods.getExpiredFiles(100, now);
 
-      expect(files.map((file) => file.file_id)).toEqual([expiredFileId]);
+      expect(found.map((file) => file.file_id)).toEqual([expiredFileId]);
     });
   });
 
   describe('getToolFilesByIds', () => {
     it('should retrieve files for file_search tool (embedded files)', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const embeddedFileId = uuidv4();
-      const regularFileId = uuidv4();
+      const embeddedFileId = newId();
+      const regularFileId = newId();
 
       await fileMethods.createFile({
         file_id: embeddedFileId,
@@ -322,15 +322,14 @@ describe('File Methods', () => {
       });
 
       const toolSet = new Set([EToolResources.file_search]);
-      const files = await fileMethods.getToolFilesByIds([embeddedFileId, regularFileId], toolSet);
+      const found = await fileMethods.getToolFilesByIds([embeddedFileId, regularFileId], toolSet);
 
-      expect(files).toHaveLength(1);
-      expect(files[0].file_id).toBe(embeddedFileId);
+      expect(found).toHaveLength(1);
+      expect(found[0].file_id).toBe(embeddedFileId);
     });
 
     it('should retrieve files for context tool', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const contextFileId = uuidv4();
+      const contextFileId = newId();
 
       await fileMethods.createFile({
         file_id: contextFileId,
@@ -344,15 +343,14 @@ describe('File Methods', () => {
       });
 
       const toolSet = new Set([EToolResources.context]);
-      const files = await fileMethods.getToolFilesByIds([contextFileId], toolSet);
+      const found = await fileMethods.getToolFilesByIds([contextFileId], toolSet);
 
-      expect(files).toHaveLength(1);
-      expect(files[0].file_id).toBe(contextFileId);
+      expect(found).toHaveLength(1);
+      expect(found[0].file_id).toBe(contextFileId);
     });
 
     it('should not retrieve execute_code files (handled by getCodeGeneratedFiles)', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const codeFileId = uuidv4();
+      const codeFileId = newId();
 
       await fileMethods.createFile({
         file_id: codeFileId,
@@ -365,32 +363,29 @@ describe('File Methods', () => {
         metadata: {
           codeEnvRef: {
             kind: 'user',
-            id: userId.toString(),
+            id: userId,
             storage_session_id: 'session-x',
             file_id: codeFileId,
           },
         },
       });
 
-      // execute_code files are explicitly excluded from getToolFilesByIds
-      // They are retrieved via getCodeGeneratedFiles and getUserCodeFiles instead
       const toolSet = new Set([EToolResources.execute_code]);
-      const files = await fileMethods.getToolFilesByIds([codeFileId], toolSet);
+      const found = await fileMethods.getToolFilesByIds([codeFileId], toolSet);
 
-      expect(files).toHaveLength(0);
+      expect(found).toHaveLength(0);
     });
 
     it('owner-scopes historical tool file lookups', async () => {
-      const ownerId = new mongoose.Types.ObjectId();
-      const victimId = new mongoose.Types.ObjectId();
-      const ownerFileId = uuidv4();
-      const victimFileId = uuidv4();
+      const ownerId = await seedUser(t.db);
+      const victimId = await seedUser(t.db);
+      const ownerFileId = newId();
+      const victimFileId = newId();
 
-      await runAsSystem(() =>
+      await asTenant('tenant-a', () =>
         fileMethods.createFile({
           file_id: ownerFileId,
           user: ownerId,
-          tenantId: 'tenant-a',
           filename: 'owner-embedded.txt',
           filepath: '/uploads/owner-embedded.txt',
           type: 'text/plain',
@@ -398,11 +393,10 @@ describe('File Methods', () => {
           embedded: true,
         }),
       );
-      await runAsSystem(() =>
+      await asTenant('tenant-a', () =>
         fileMethods.createFile({
           file_id: victimFileId,
           user: victimId,
-          tenantId: 'tenant-a',
           filename: 'victim-embedded.txt',
           filepath: '/uploads/victim-embedded.txt',
           type: 'text/plain',
@@ -412,36 +406,28 @@ describe('File Methods', () => {
       );
 
       const toolSet = new Set([EToolResources.file_search]);
-      const files = await fileMethods.getToolFilesByIds([ownerFileId, victimFileId], toolSet, {
-        userId: ownerId.toString(),
-        tenantId: 'tenant-a',
-      });
+      const found = await asTenant('tenant-a', () =>
+        fileMethods.getToolFilesByIds([ownerFileId, victimFileId], toolSet, {
+          userId: ownerId,
+          tenantId: 'tenant-a',
+        }),
+      );
 
-      expect(files).toHaveLength(1);
-      expect(files[0].file_id).toBe(ownerFileId);
+      expect(found).toHaveLength(1);
+      expect(found[0].file_id).toBe(ownerFileId);
     });
   });
 
   describe('getCodeGeneratedFiles', () => {
-    /* The function filters by `file_id IN threadFileIds` — the file_ids
-     * referenced by messages in the current conversation thread —
-     * rather than by `messageId IN threadMessageIds`. The change
-     * matters when a code-output file is shared across sibling branches
-     * (regenerations); the File record's own `messageId` points at
-     * whichever sibling FIRST created it (preserved deliberately by
-     * processCodeOutput for provenance), but `threadFileIds` reaches
-     * any sibling that references the file via `messages.files[]`. */
-
     it('finds a code-output file referenced by the current thread', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const conversationId = uuidv4();
-      const fileId = uuidv4();
+      const conversationId = newId();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
         user: userId,
         conversationId,
-        messageId: 'msg-original-creator',
+        messageId: newId(),
         filename: 'output.csv',
         filepath: '/uploads/output.csv',
         type: 'text/csv',
@@ -450,37 +436,29 @@ describe('File Methods', () => {
         metadata: {
           codeEnvRef: {
             kind: 'user',
-            id: userId.toString(),
+            id: userId,
             storage_session_id: 'sess',
             file_id: fileId,
           },
         },
       });
 
-      const files = await fileMethods.getCodeGeneratedFiles(conversationId, [fileId]);
-      expect(files).toHaveLength(1);
-      expect(files[0].file_id).toBe(fileId);
+      const found = await fileMethods.getCodeGeneratedFiles(conversationId, [fileId]);
+      expect(found).toHaveLength(1);
+      expect(found[0].file_id).toBe(fileId);
     });
 
     it('reaches a file whose creator messageId is on a sibling branch (regression)', async () => {
-      /* Branched-conversation case: sibling A creates the file (its
-       * messageId is preserved on the File record), sibling N
-       * recreates the same filename — claimCodeFile finds the existing
-       * record and the messageId stays at A. The current thread (parent
-       * = N) doesn't include A. Filtering by threadFileIds (which
-       * includes the file_id N's message references) reaches it. */
-      const userId = new mongoose.Types.ObjectId();
-      const conversationId = uuidv4();
-      const fileId = uuidv4();
+      const conversationId = newId();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
         user: userId,
         conversationId,
-        /* The file's messageId points at sibling A — NOT in the
-         * current thread [siblingN, root]. The old `messageId IN`
-         * filter would have excluded the file here. */
-        messageId: 'siblingA',
+        /* The file's messageId points at a sibling branch not in the current thread; filtering by
+         * threadFileIds (which includes this file_id) still reaches it. */
+        messageId: newId(),
         filename: 'output.csv',
         filepath: '/uploads/output.csv',
         type: 'text/csv',
@@ -489,33 +467,34 @@ describe('File Methods', () => {
         metadata: {
           codeEnvRef: {
             kind: 'user',
-            id: userId.toString(),
+            id: userId,
             storage_session_id: 'sess',
             file_id: fileId,
           },
         },
       });
 
-      const files = await fileMethods.getCodeGeneratedFiles(conversationId, [fileId]);
-      expect(files).toHaveLength(1);
-      expect(files[0].file_id).toBe(fileId);
+      const found = await fileMethods.getCodeGeneratedFiles(conversationId, [fileId]);
+      expect(found).toHaveLength(1);
+      expect(found[0].file_id).toBe(fileId);
     });
 
     it('returns empty when threadFileIds is missing or empty', async () => {
-      const conversationId = uuidv4();
+      const conversationId = newId();
       expect(await fileMethods.getCodeGeneratedFiles(conversationId)).toEqual([]);
       expect(await fileMethods.getCodeGeneratedFiles(conversationId, [])).toEqual([]);
     });
 
     it('does not cross conversation boundaries even with matching file_id', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileId = uuidv4();
+      const otherConversationId = newId();
+      const thisConversationId = newId();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
         user: userId,
-        conversationId: 'other-conv',
-        messageId: 'msg-creator',
+        conversationId: otherConversationId,
+        messageId: newId(),
         filename: 'output.csv',
         filepath: '/uploads/output.csv',
         type: 'text/csv',
@@ -524,32 +503,26 @@ describe('File Methods', () => {
         metadata: {
           codeEnvRef: {
             kind: 'user',
-            id: userId.toString(),
+            id: userId,
             storage_session_id: 'sess',
             file_id: fileId,
           },
         },
       });
 
-      const files = await fileMethods.getCodeGeneratedFiles('this-conv', [fileId]);
-      expect(files).toEqual([]);
+      const found = await fileMethods.getCodeGeneratedFiles(thisConversationId, [fileId]);
+      expect(found).toEqual([]);
     });
 
     it('excludes non-execute_code files even when file_id matches', async () => {
-      /* `tool_resources.execute_code.file_ids` is the source of
-       * threadFileIds, but `messages.files[]` includes files of
-       * every context. The `context: execute_code` filter prevents
-       * a user-uploaded chat file from being mistakenly fetched via
-       * this function (it'd go through getUserCodeFiles instead). */
-      const userId = new mongoose.Types.ObjectId();
-      const conversationId = uuidv4();
-      const fileId = uuidv4();
+      const conversationId = newId();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
         user: userId,
         conversationId,
-        messageId: 'msg-1',
+        messageId: newId(),
         filename: 'note.txt',
         filepath: '/uploads/note.txt',
         type: 'text/plain',
@@ -558,35 +531,34 @@ describe('File Methods', () => {
         metadata: {
           codeEnvRef: {
             kind: 'user',
-            id: userId.toString(),
+            id: userId,
             storage_session_id: 'sess',
             file_id: fileId,
           },
         },
       });
 
-      const files = await fileMethods.getCodeGeneratedFiles(conversationId, [fileId]);
-      expect(files).toEqual([]);
+      const found = await fileMethods.getCodeGeneratedFiles(conversationId, [fileId]);
+      expect(found).toEqual([]);
     });
 
     it('owner-scopes code-generated file lookups', async () => {
-      const ownerId = new mongoose.Types.ObjectId();
-      const victimId = new mongoose.Types.ObjectId();
-      const conversationId = uuidv4();
-      const ownerFileId = uuidv4();
-      const victimFileId = uuidv4();
+      const ownerId = await seedUser(t.db);
+      const victimId = await seedUser(t.db);
+      const conversationId = newId();
+      const ownerFileId = newId();
+      const victimFileId = newId();
 
-      for (const [fileId, userId, filename] of [
+      for (const [fileId, ownerUserId, filename] of [
         [ownerFileId, ownerId, 'owner-output.csv'],
         [victimFileId, victimId, 'victim-output.csv'],
       ] as const) {
-        await runAsSystem(() =>
+        await asTenant('tenant-a', () =>
           fileMethods.createFile({
             file_id: fileId,
-            user: userId,
-            tenantId: 'tenant-a',
+            user: ownerUserId,
             conversationId,
-            messageId: `msg-${fileId}`,
+            messageId: newId(),
             filename,
             filepath: `/uploads/${filename}`,
             type: 'text/csv',
@@ -595,7 +567,7 @@ describe('File Methods', () => {
             metadata: {
               codeEnvRef: {
                 kind: 'user',
-                id: userId.toString(),
+                id: ownerUserId,
                 storage_session_id: `sess-${fileId}`,
                 file_id: fileId,
               },
@@ -604,30 +576,30 @@ describe('File Methods', () => {
         );
       }
 
-      const files = await fileMethods.getCodeGeneratedFiles(
-        conversationId,
-        [ownerFileId, victimFileId],
-        { userId: ownerId.toString(), tenantId: 'tenant-a' },
+      const found = await asTenant('tenant-a', () =>
+        fileMethods.getCodeGeneratedFiles(conversationId, [ownerFileId, victimFileId], {
+          userId: ownerId,
+          tenantId: 'tenant-a',
+        }),
       );
 
-      expect(files).toHaveLength(1);
-      expect(files[0].file_id).toBe(ownerFileId);
+      expect(found).toHaveLength(1);
+      expect(found[0].file_id).toBe(ownerFileId);
     });
   });
 
   describe('getUserCodeFiles', () => {
     it('returns only authenticated owner code-env uploads', async () => {
-      const ownerId = new mongoose.Types.ObjectId();
-      const victimId = new mongoose.Types.ObjectId();
-      const ownerFileId = uuidv4();
-      const victimFileId = uuidv4();
+      const ownerId = await seedUser(t.db);
+      const victimId = await seedUser(t.db);
+      const ownerFileId = newId();
+      const victimFileId = newId();
 
-      await runAsSystem(() =>
+      await asTenant('tenant-a', () =>
         fileMethods.createFile({
           file_id: ownerFileId,
           user: ownerId,
-          tenantId: 'tenant-a',
-          conversationId: 'conversation-owner',
+          conversationId: newId(),
           filename: 'owner.csv',
           filepath: '/uploads/owner.csv',
           source: 'local',
@@ -637,19 +609,18 @@ describe('File Methods', () => {
           metadata: {
             codeEnvRef: {
               kind: 'user',
-              id: ownerId.toString(),
+              id: ownerId,
               storage_session_id: 'owner-session',
               file_id: ownerFileId,
             },
           },
         }),
       );
-      await runAsSystem(() =>
+      await asTenant('tenant-a', () =>
         fileMethods.createFile({
           file_id: victimFileId,
           user: victimId,
-          tenantId: 'tenant-a',
-          conversationId: 'conversation-victim',
+          conversationId: newId(),
           filename: 'victim.csv',
           filepath: '/uploads/victim.csv',
           source: 'local',
@@ -659,7 +630,7 @@ describe('File Methods', () => {
           metadata: {
             codeEnvRef: {
               kind: 'user',
-              id: victimId.toString(),
+              id: victimId,
               storage_session_id: 'victim-session',
               file_id: victimFileId,
             },
@@ -667,13 +638,15 @@ describe('File Methods', () => {
         }),
       );
 
-      const files = await fileMethods.getUserCodeFiles([ownerFileId, victimFileId], {
-        userId: ownerId.toString(),
-        tenantId: 'tenant-a',
-      });
+      const found = await asTenant('tenant-a', () =>
+        fileMethods.getUserCodeFiles([ownerFileId, victimFileId], {
+          userId: ownerId,
+          tenantId: 'tenant-a',
+        }),
+      );
 
-      expect(files).toHaveLength(1);
-      expect(files[0]).toMatchObject({
+      expect(found).toHaveLength(1);
+      expect(found[0]).toMatchObject({
         file_id: ownerFileId,
         filename: 'owner.csv',
         filepath: '/uploads/owner.csv',
@@ -681,7 +654,7 @@ describe('File Methods', () => {
         metadata: {
           codeEnvRef: {
             kind: 'user',
-            id: ownerId.toString(),
+            id: ownerId,
             storage_session_id: 'owner-session',
             file_id: ownerFileId,
           },
@@ -690,14 +663,13 @@ describe('File Methods', () => {
     });
 
     it('excludes files outside the authenticated tenant scope', async () => {
-      const ownerId = new mongoose.Types.ObjectId();
-      const fileId = uuidv4();
+      const ownerId = await seedUser(t.db);
+      const fileId = newId();
 
-      await runAsSystem(() =>
+      await asTenant('tenant-b', () =>
         fileMethods.createFile({
           file_id: fileId,
           user: ownerId,
-          tenantId: 'tenant-b',
           filename: 'tenant-b.csv',
           filepath: '/uploads/tenant-b.csv',
           source: 'local',
@@ -707,7 +679,7 @@ describe('File Methods', () => {
           metadata: {
             codeEnvRef: {
               kind: 'user',
-              id: ownerId.toString(),
+              id: ownerId,
               storage_session_id: 'tenant-b-session',
               file_id: fileId,
             },
@@ -715,19 +687,20 @@ describe('File Methods', () => {
         }),
       );
 
-      const files = await fileMethods.getUserCodeFiles([fileId], {
-        userId: ownerId.toString(),
-        tenantId: 'tenant-a',
-      });
+      const found = await asTenant('tenant-a', () =>
+        fileMethods.getUserCodeFiles([fileId], {
+          userId: ownerId,
+          tenantId: 'tenant-a',
+        }),
+      );
 
-      expect(files).toEqual([]);
+      expect(found).toEqual([]);
     });
   });
 
   describe('updateFile', () => {
     it('should update file data and remove TTL', async () => {
-      const fileId = uuidv4();
-      const userId = new mongoose.Types.ObjectId();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
@@ -750,15 +723,9 @@ describe('File Methods', () => {
       expect(updated?.expiresAt).toBeUndefined();
     });
 
-    /* The optional `extraFilter` enables conditional updates — used by
-     * the deferred-preview render's `finalizePreview` to guard against
-     * an older render of the same `file_id` overwriting a newer turn's
-     * record on cross-turn filename reuse. (Codex P1 review on PR
-     * #12957.) */
     describe('extraFilter (conditional update)', () => {
       it('commits when the extra filter matches the current document', async () => {
-        const fileId = uuidv4();
-        const userId = new mongoose.Types.ObjectId();
+        const fileId = newId();
         await fileMethods.createFile({
           file_id: fileId,
           user: userId,
@@ -781,8 +748,7 @@ describe('File Methods', () => {
       });
 
       it('returns null and skips the write when the extra filter does NOT match', async () => {
-        const fileId = uuidv4();
-        const userId = new mongoose.Types.ObjectId();
+        const fileId = newId();
         await fileMethods.createFile({
           file_id: fileId,
           user: userId,
@@ -791,12 +757,9 @@ describe('File Methods', () => {
           type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           bytes: 100,
           status: 'pending',
-          previewRevision: 'rev-B', // newer turn has rotated the revision
+          previewRevision: 'rev-B',
         });
 
-        /* An older render that started while revision was 'rev-A' tries
-         * to commit. The newer turn has since rotated to 'rev-B'. The
-         * conditional update silently no-ops. */
         const updated = await fileMethods.updateFile(
           { file_id: fileId, status: 'ready', text: '<stale/>' },
           { previewRevision: 'rev-A' },
@@ -804,7 +767,6 @@ describe('File Methods', () => {
 
         expect(updated).toBeNull();
 
-        /* Critical: the newer record's text MUST be untouched. */
         const fresh = await fileMethods.findFileById(fileId);
         expect(fresh?.previewRevision).toBe('rev-B');
         expect(fresh?.status).toBe('pending');
@@ -812,8 +774,7 @@ describe('File Methods', () => {
       });
 
       it('falls back to single-key update when extraFilter is omitted (back-compat)', async () => {
-        const fileId = uuidv4();
-        const userId = new mongoose.Types.ObjectId();
+        const fileId = newId();
         await fileMethods.createFile({
           file_id: fileId,
           user: userId,
@@ -836,8 +797,7 @@ describe('File Methods', () => {
 
   describe('updateFileUsage', () => {
     it('should increment usage count', async () => {
-      const fileId = uuidv4();
-      const userId = new mongoose.Types.ObjectId();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
@@ -857,14 +817,13 @@ describe('File Methods', () => {
     });
 
     it('should skip usage and TTL mutation when the owner filter does not match', async () => {
-      const fileId = uuidv4();
-      const ownerId = new mongoose.Types.ObjectId();
-      const otherUserId = new mongoose.Types.ObjectId();
+      const fileId = newId();
+      const otherUserId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
         temp_file_id: 'tmp-file',
-        user: ownerId,
+        user: userId,
         filename: 'owned.txt',
         filepath: '/uploads/owned.txt',
         type: 'text/plain',
@@ -874,7 +833,7 @@ describe('File Methods', () => {
 
       const denied = await fileMethods.updateFileUsage({
         file_id: fileId,
-        user: otherUserId.toString(),
+        user: otherUserId,
       });
       const unchanged = await fileMethods.findFileById(fileId);
 
@@ -885,7 +844,7 @@ describe('File Methods', () => {
 
       const allowed = await fileMethods.updateFileUsage({
         file_id: fileId,
-        user: ownerId.toString(),
+        user: userId,
       });
 
       expect(allowed?.usage).toBe(1);
@@ -896,8 +855,7 @@ describe('File Methods', () => {
 
   describe('updateFilesUsage', () => {
     it('should update usage for multiple files', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileIds = [uuidv4(), uuidv4()];
+      const fileIds = [newId(), newId()];
 
       for (const fileId of fileIds) {
         await fileMethods.createFile({
@@ -911,18 +869,17 @@ describe('File Methods', () => {
         });
       }
 
-      const files = fileIds.map((file_id) => ({ file_id }));
-      const updated = await fileMethods.updateFilesUsage(files);
+      const toUpdate = fileIds.map((file_id) => ({ file_id }));
+      const updated = await fileMethods.updateFilesUsage(toUpdate);
 
       expect(updated).toHaveLength(2);
       for (const file of updated) {
-        expect((file as { usage: number }).usage).toBe(1);
+        expect(file.usage).toBe(1);
       }
     });
 
     it('should deduplicate files', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileId = uuidv4();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
@@ -934,16 +891,15 @@ describe('File Methods', () => {
         usage: 0,
       });
 
-      const files = [{ file_id: fileId }, { file_id: fileId }, { file_id: fileId }];
-      const updated = await fileMethods.updateFilesUsage(files);
+      const toUpdate = [{ file_id: fileId }, { file_id: fileId }, { file_id: fileId }];
+      const updated = await fileMethods.updateFilesUsage(toUpdate);
 
       expect(updated).toHaveLength(1);
-      expect((updated[0] as { usage: number }).usage).toBe(1);
+      expect(updated[0].usage).toBe(1);
     });
 
     it('should filter out null results when files do not exist', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const existingFileId = uuidv4();
+      const existingFileId = newId();
 
       await fileMethods.createFile({
         file_id: existingFileId,
@@ -955,17 +911,15 @@ describe('File Methods', () => {
         usage: 0,
       });
 
-      const files = [{ file_id: existingFileId }, { file_id: 'non-existent-file' }];
-      const updated = await fileMethods.updateFilesUsage(files);
+      const toUpdate = [{ file_id: existingFileId }, { file_id: newId() }];
+      const updated = await fileMethods.updateFilesUsage(toUpdate);
 
       expect(updated.length).toBeGreaterThan(0);
       expect(updated).not.toContain(null);
       expect(updated).not.toContain(undefined);
-      const existingFile = updated.find(
-        (f) => (f as { file_id: string }).file_id === existingFileId,
-      );
+      const existingFile = updated.find((f) => f.file_id === existingFileId);
       expect(existingFile).toBeDefined();
-      expect((existingFile as { usage: number }).usage).toBe(1);
+      expect(existingFile?.usage).toBe(1);
     });
 
     it('should handle empty files array', async () => {
@@ -974,8 +928,7 @@ describe('File Methods', () => {
     });
 
     it('should handle fileIds parameter', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileIds = [uuidv4(), uuidv4()];
+      const fileIds = [newId(), newId()];
 
       for (const fileId of fileIds) {
         await fileMethods.createFile({
@@ -989,21 +942,20 @@ describe('File Methods', () => {
         });
       }
 
-      const files = [{ file_id: fileIds[0] }];
-      const updated = await fileMethods.updateFilesUsage(files, [fileIds[1]]);
+      const toUpdate = [{ file_id: fileIds[0] }];
+      const updated = await fileMethods.updateFilesUsage(toUpdate, [fileIds[1]]);
 
       expect(updated).toHaveLength(2);
-      const file1 = updated.find((f) => (f as { file_id: string }).file_id === fileIds[0]);
-      const file2 = updated.find((f) => (f as { file_id: string }).file_id === fileIds[1]);
+      const file1 = updated.find((f) => f.file_id === fileIds[0]);
+      const file2 = updated.find((f) => f.file_id === fileIds[1]);
       expect(file1).toBeDefined();
       expect(file2).toBeDefined();
-      expect((file1 as { usage: number }).usage).toBe(1);
-      expect((file2 as { usage: number }).usage).toBe(1);
+      expect(file1?.usage).toBe(1);
+      expect(file2?.usage).toBe(1);
     });
 
     it('should deduplicate between files and fileIds parameters', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileId = uuidv4();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
@@ -1015,22 +967,21 @@ describe('File Methods', () => {
         usage: 0,
       });
 
-      const files = [{ file_id: fileId }];
-      const updated = await fileMethods.updateFilesUsage(files, [fileId]);
+      const toUpdate = [{ file_id: fileId }];
+      const updated = await fileMethods.updateFilesUsage(toUpdate, [fileId]);
 
       expect(updated).toHaveLength(1);
-      expect((updated[0] as { usage: number }).usage).toBe(1);
+      expect(updated[0].usage).toBe(1);
     });
 
     it('should only return and mutate files owned by the scoped user', async () => {
-      const ownerId = new mongoose.Types.ObjectId();
-      const otherUserId = new mongoose.Types.ObjectId();
-      const ownerFileId = uuidv4();
-      const otherFileId = uuidv4();
+      const otherUserId = await seedUser(t.db);
+      const ownerFileId = newId();
+      const otherFileId = newId();
 
       await fileMethods.createFile({
         file_id: ownerFileId,
-        user: ownerId,
+        user: userId,
         filename: 'owner.txt',
         filepath: '/uploads/owner.txt',
         type: 'text/plain',
@@ -1052,7 +1003,7 @@ describe('File Methods', () => {
       const updated = await fileMethods.updateFilesUsage(
         [{ file_id: ownerFileId }, { file_id: otherFileId }],
         undefined,
-        { user: ownerId.toString() },
+        { user: userId },
       );
       const otherFile = await fileMethods.findFileById(otherFileId);
 
@@ -1067,8 +1018,7 @@ describe('File Methods', () => {
 
   describe('deleteFile', () => {
     it('should delete a file by file_id', async () => {
-      const fileId = uuidv4();
-      const userId = new mongoose.Types.ObjectId();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
@@ -1090,8 +1040,7 @@ describe('File Methods', () => {
 
   describe('deleteFiles', () => {
     it('should delete multiple files by file_ids', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileIds = [uuidv4(), uuidv4(), uuidv4()];
+      const fileIds = [newId(), newId(), newId()];
 
       for (const fileId of fileIds) {
         await fileMethods.createFile({
@@ -1112,11 +1061,10 @@ describe('File Methods', () => {
     });
 
     it('should delete all files for a user', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const otherUserId = new mongoose.Types.ObjectId();
+      const otherUserId = await seedUser(t.db);
 
       await fileMethods.createFile({
-        file_id: uuidv4(),
+        file_id: newId(),
         user: userId,
         filename: 'user-file-1.txt',
         filepath: '/uploads/user-file-1.txt',
@@ -1125,7 +1073,7 @@ describe('File Methods', () => {
       });
 
       await fileMethods.createFile({
-        file_id: uuidv4(),
+        file_id: newId(),
         user: userId,
         filename: 'user-file-2.txt',
         filepath: '/uploads/user-file-2.txt',
@@ -1134,7 +1082,7 @@ describe('File Methods', () => {
       });
 
       await fileMethods.createFile({
-        file_id: uuidv4(),
+        file_id: newId(),
         user: otherUserId,
         filename: 'other-user-file.txt',
         filepath: '/uploads/other-user-file.txt',
@@ -1142,19 +1090,48 @@ describe('File Methods', () => {
         bytes: 100,
       });
 
-      const result = await fileMethods.deleteFiles([], userId.toString());
+      const result = await fileMethods.deleteFiles([], userId);
       expect(result.deletedCount).toBe(2);
 
       const remaining = await fileMethods.getFiles({});
       expect(remaining).toHaveLength(1);
-      expect(remaining![0].user?.toString()).toBe(otherUserId.toString());
+      expect(remaining![0].user?.toString()).toBe(otherUserId);
+    });
+  });
+
+  describe('deleteFileByFilter', () => {
+    it('deletes a single file matching the filter', async () => {
+      const fileId = newId();
+      await fileMethods.createFile({
+        file_id: fileId,
+        user: userId,
+        filename: 'avatar.png',
+        filepath: '/uploads/avatar.png',
+        type: 'image/png',
+        bytes: 100,
+      });
+
+      const deleted = await fileMethods.deleteFileByFilter({
+        user: userId,
+        filepath: '/uploads/avatar.png',
+      });
+
+      expect(deleted?.file_id).toBe(fileId);
+      expect(await fileMethods.findFileById(fileId)).toBeNull();
+    });
+
+    it('returns null when nothing matches', async () => {
+      const deleted = await fileMethods.deleteFileByFilter({
+        user: userId,
+        filepath: '/uploads/missing.png',
+      });
+      expect(deleted).toBeNull();
     });
   });
 
   describe('batchUpdateFiles', () => {
     it('should update multiple file paths', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileIds = [uuidv4(), uuidv4()];
+      const fileIds = [newId(), newId()];
 
       for (const fileId of fileIds) {
         await fileMethods.createFile({
@@ -1181,8 +1158,7 @@ describe('File Methods', () => {
     });
 
     it('should persist storage metadata when provided', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileId = uuidv4();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
@@ -1209,8 +1185,7 @@ describe('File Methods', () => {
     });
 
     it('should not overwrite existing storage metadata when omitted', async () => {
-      const userId = new mongoose.Types.ObjectId();
-      const fileId = uuidv4();
+      const fileId = newId();
 
       await fileMethods.createFile({
         file_id: fileId,
@@ -1242,33 +1217,25 @@ describe('File Methods', () => {
   });
 
   describe('sweepOrphanedPreviews', () => {
-    /* The deferred-preview flow runs the deferred render in-process. If the
-     * backend restarts mid-extraction, records stay at `status: 'pending'`
-     * forever. The boot-time sweep transitions stale ones to 'failed'
-     * with `previewError: 'orphaned'` so the frontend stops polling. */
-    const userId = new mongoose.Types.ObjectId();
-
-    /**
-     * Stamp a precise `updatedAt` on a file record. Mongoose timestamps
-     * insist on the current time during create, so we backdate via a
-     * direct collection write afterwards.
-     */
+    /** Inserts a `files` row directly with a backdated `updated_at` (the sweep candidate key). */
     async function makeFile(opts: {
       ageMs: number;
       status?: 'pending' | 'ready' | 'failed';
     }): Promise<string> {
-      const fileId = uuidv4();
-      await fileMethods.createFile({
-        file_id: fileId,
-        user: userId,
+      const fileId = newId();
+      const backdated = new Date(Date.now() - opts.ageMs);
+      await t.db.insert(files).values({
+        id: newId(),
+        fileId,
+        userId,
         filename: `${fileId}.xlsx`,
         filepath: `/uploads/${fileId}.xlsx`,
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         bytes: 1024,
         ...(opts.status ? { status: opts.status } : {}),
+        updatedAt: backdated,
+        tenantId: getInsertTenantId(),
       });
-      const backdated = new Date(Date.now() - opts.ageMs);
-      await File.collection.updateOne({ file_id: fileId }, { $set: { updatedAt: backdated } });
       return fileId;
     }
 
@@ -1279,16 +1246,11 @@ describe('File Methods', () => {
       const count = await fileMethods.sweepOrphanedPreviews();
       expect(count).toBe(1);
 
-      const staleAfter = (await fileMethods.findFileById(stale)) as {
-        status?: string;
-        previewError?: string;
-      } | null;
+      const staleAfter = await fileMethods.findFileById(stale);
       expect(staleAfter?.status).toBe('failed');
       expect(staleAfter?.previewError).toBe('orphaned');
 
-      const freshAfter = (await fileMethods.findFileById(fresh)) as {
-        status?: string;
-      } | null;
+      const freshAfter = await fileMethods.findFileById(fresh);
       expect(freshAfter?.status).toBe('pending');
     });
 
@@ -1299,17 +1261,17 @@ describe('File Methods', () => {
       const count = await fileMethods.sweepOrphanedPreviews();
       expect(count).toBe(0);
 
-      const readyAfter = (await fileMethods.findFileById(ready)) as { status?: string } | null;
-      const failedAfter = (await fileMethods.findFileById(failed)) as { status?: string } | null;
+      const readyAfter = await fileMethods.findFileById(ready);
+      const failedAfter = await fileMethods.findFileById(failed);
       expect(readyAfter?.status).toBe('ready');
       expect(failedAfter?.status).toBe('failed');
     });
 
     it('does not touch legacy records with no status field (back-compat)', async () => {
-      const legacy = await makeFile({ ageMs: 60 * 60 * 1000 }); // no status set
+      const legacy = await makeFile({ ageMs: 60 * 60 * 1000 });
       const count = await fileMethods.sweepOrphanedPreviews();
       expect(count).toBe(0);
-      const after = (await fileMethods.findFileById(legacy)) as { status?: string } | null;
+      const after = await fileMethods.findFileById(legacy);
       expect(after?.status).toBeUndefined();
     });
 
@@ -1317,15 +1279,11 @@ describe('File Methods', () => {
       const old10s = await makeFile({ ageMs: 10 * 1000, status: 'pending' });
       const old1m = await makeFile({ ageMs: 60 * 1000, status: 'pending' });
 
-      // Cutoff = 30s — only the 60s-old record should be swept.
       const count = await fileMethods.sweepOrphanedPreviews(30 * 1000);
       expect(count).toBe(1);
 
-      const tenSecAfter = (await fileMethods.findFileById(old10s)) as { status?: string } | null;
-      const oneMinAfter = (await fileMethods.findFileById(old1m)) as {
-        status?: string;
-        previewError?: string;
-      } | null;
+      const tenSecAfter = await fileMethods.findFileById(old10s);
+      const oneMinAfter = await fileMethods.findFileById(old1m);
       expect(tenSecAfter?.status).toBe('pending');
       expect(oneMinAfter?.status).toBe('failed');
       expect(oneMinAfter?.previewError).toBe('orphaned');
@@ -1340,16 +1298,19 @@ describe('File Methods', () => {
     describe('strict tenant isolation (boot-time recovery)', () => {
       afterEach(() => {
         delete process.env.TENANT_ISOLATION_STRICT;
-        _resetStrictCache();
       });
 
-      it('throws under strict mode without runAsSystem', async () => {
+      it('throws under strict mode without a system context', async () => {
         await runAsSystem(() => makeFile({ ageMs: 10 * 60 * 1000, status: 'pending' }));
         process.env.TENANT_ISOLATION_STRICT = 'true';
-        _resetStrictCache();
-        await expect(fileMethods.sweepOrphanedPreviews()).rejects.toThrow(
-          /Query attempted without tenant context in strict mode/,
-        );
+        let caught: unknown;
+        try {
+          await fileMethods.sweepOrphanedPreviews();
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(DrizzleQueryError);
+        expect((caught as DrizzleQueryError).cause).toBeInstanceOf(TenantIsolationError);
       });
 
       it('succeeds under strict mode when wrapped in runAsSystem', async () => {
@@ -1357,13 +1318,9 @@ describe('File Methods', () => {
           makeFile({ ageMs: 10 * 60 * 1000, status: 'pending' }),
         );
         process.env.TENANT_ISOLATION_STRICT = 'true';
-        _resetStrictCache();
         const count = await runAsSystem(() => fileMethods.sweepOrphanedPreviews());
         expect(count).toBe(1);
-        const after = (await runAsSystem(() => fileMethods.findFileById(stale))) as {
-          status?: string;
-          previewError?: string;
-        } | null;
+        const after = await runAsSystem(() => fileMethods.findFileById(stale));
         expect(after?.status).toBe('failed');
         expect(after?.previewError).toBe('orphaned');
       });

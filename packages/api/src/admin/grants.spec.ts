@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 import { PrincipalType } from 'librechat-data-provider';
 import { SystemCapabilities, expandImplications } from '@librechat/data-schemas';
 import type { ISystemGrant } from '@librechat/data-schemas';
@@ -12,11 +12,11 @@ jest.mock('@librechat/data-schemas', () => ({
   logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() },
 }));
 
-const validObjectId = new Types.ObjectId().toString();
+const validObjectId = new ObjectId().toString();
 
 function mockGrant(overrides: Partial<ISystemGrant> = {}): ISystemGrant {
   return {
-    _id: new Types.ObjectId(),
+    _id: new ObjectId(),
     principalType: PrincipalType.ROLE,
     principalId: 'editor',
     capability: SystemCapabilities.READ_USERS,
@@ -30,14 +30,14 @@ function createReqRes(
     params?: Record<string, string>;
     query?: Record<string, string>;
     body?: Record<string, unknown>;
-    user?: { _id: Types.ObjectId; role: string; tenantId?: string };
+    user?: { _id: ObjectId; role: string; tenantId?: string };
   } = {},
 ) {
   const req = {
     params: overrides.params ?? {},
     query: overrides.query ?? {},
     body: overrides.body ?? {},
-    user: overrides.user ?? { _id: new Types.ObjectId(), role: 'admin' },
+    user: overrides.user ?? { _id: new ObjectId(), role: 'admin' },
   } as unknown as ServerRequest;
 
   const json = jest.fn();
@@ -56,7 +56,7 @@ function createDeps(overrides: Partial<AdminGrantsDeps> = {}): AdminGrantsDeps {
     grantCapability: jest.fn().mockResolvedValue({ grant: mockGrant(), created: true }),
     revokeCapability: jest.fn().mockResolvedValue({ deletedCount: 1 }),
     getUserPrincipals: jest.fn().mockResolvedValue([
-      { principalType: PrincipalType.USER, principalId: new Types.ObjectId() },
+      { principalType: PrincipalType.USER, principalId: new ObjectId() },
       { principalType: PrincipalType.ROLE, principalId: 'admin' },
     ]),
     hasCapabilityForPrincipals: jest.fn().mockResolvedValue(true),
@@ -161,7 +161,7 @@ describe('createAdminGrantsHandlers', () => {
       const deps = createDeps();
       const handlers = createAdminGrantsHandlers(deps);
       const { req, res } = createReqRes({
-        user: { _id: new Types.ObjectId(), role: 'admin', tenantId: 'tenant-1' },
+        user: { _id: new ObjectId(), role: 'admin', tenantId: 'tenant-1' },
       });
 
       await handlers.listGrants(req, res);
@@ -214,7 +214,7 @@ describe('createAdminGrantsHandlers', () => {
 
     it('uses cached principals when available', async () => {
       const cachedPrincipals = [
-        { principalType: PrincipalType.USER, principalId: new Types.ObjectId() },
+        { principalType: PrincipalType.USER, principalId: new ObjectId() },
         { principalType: PrincipalType.ROLE, principalId: 'admin' },
       ];
       const deps = createDeps({
@@ -235,7 +235,7 @@ describe('createAdminGrantsHandlers', () => {
   describe('getEffectiveCapabilities', () => {
     it('uses cached principals when available', async () => {
       const cachedPrincipals = [
-        { principalType: PrincipalType.USER, principalId: new Types.ObjectId() },
+        { principalType: PrincipalType.USER, principalId: new ObjectId() },
         { principalType: PrincipalType.ROLE, principalId: 'admin' },
       ];
       const deps = createDeps({
@@ -281,7 +281,7 @@ describe('createAdminGrantsHandlers', () => {
     });
 
     it('queries all principals in a single batch', async () => {
-      const userId = new Types.ObjectId();
+      const userId = new ObjectId();
       const principals = [
         { principalType: PrincipalType.USER, principalId: userId },
         { principalType: PrincipalType.ROLE, principalId: 'editor' },
@@ -309,7 +309,7 @@ describe('createAdminGrantsHandlers', () => {
       const deps = createDeps();
       const handlers = createAdminGrantsHandlers(deps);
       const { req, res } = createReqRes({
-        user: { _id: new Types.ObjectId(), role: 'admin', tenantId: 'tenant-1' },
+        user: { _id: new ObjectId(), role: 'admin', tenantId: 'tenant-1' },
       });
 
       await handlers.getEffectiveCapabilities(req, res);
@@ -357,7 +357,7 @@ describe('createAdminGrantsHandlers', () => {
       const readUsersGrant = mockGrant({ capability: SystemCapabilities.READ_USERS });
       const deps = createDeps({
         getUserPrincipals: jest.fn().mockResolvedValue([
-          { principalType: PrincipalType.USER, principalId: new Types.ObjectId() },
+          { principalType: PrincipalType.USER, principalId: new ObjectId() },
           { principalType: PrincipalType.ROLE, principalId: 'editor' },
         ]),
         getCapabilitiesForPrincipals: jest.fn().mockResolvedValue([readUsersGrant, readUsersGrant]),
@@ -489,7 +489,7 @@ describe('createAdminGrantsHandlers', () => {
       const handlers = createAdminGrantsHandlers(deps);
       const { req, res } = createReqRes({
         params: { principalType: PrincipalType.ROLE, principalId: 'editor' },
-        user: { _id: new Types.ObjectId(), role: 'admin', tenantId: 'tenant-1' },
+        user: { _id: new ObjectId(), role: 'admin', tenantId: 'tenant-1' },
       });
 
       await handlers.getPrincipalGrants(req, res);
@@ -619,7 +619,7 @@ describe('createAdminGrantsHandlers', () => {
     });
 
     it('passes grantedBy from the authenticated user', async () => {
-      const userId = new Types.ObjectId();
+      const userId = new ObjectId();
       const deps = createDeps();
       const handlers = createAdminGrantsHandlers(deps);
       const { req, res } = createReqRes({ body: validBody, user: { _id: userId, role: 'admin' } });
@@ -636,7 +636,7 @@ describe('createAdminGrantsHandlers', () => {
       const handlers = createAdminGrantsHandlers(deps);
       const { req, res } = createReqRes({
         body: validBody,
-        user: { _id: new Types.ObjectId(), role: 'admin', tenantId: 'tenant-1' },
+        user: { _id: new ObjectId(), role: 'admin', tenantId: 'tenant-1' },
       });
 
       await handlers.assignGrant(req, res);
@@ -1010,7 +1010,7 @@ describe('createAdminGrantsHandlers', () => {
       const handlers = createAdminGrantsHandlers(deps);
       const { req, res } = createReqRes({
         params: validParams,
-        user: { _id: new Types.ObjectId(), role: 'admin', tenantId: 'tenant-1' },
+        user: { _id: new ObjectId(), role: 'admin', tenantId: 'tenant-1' },
       });
 
       await handlers.revokeGrant(req, res);
@@ -1182,11 +1182,11 @@ describe('createAdminGrantsHandlers', () => {
 
     function reqUser(overrides: { name?: string; username?: string; email?: string } = {}) {
       return {
-        _id: new Types.ObjectId(),
+        _id: new ObjectId(),
         role: 'admin',
         tenantId: 'tenant-1',
         ...overrides,
-      } as { _id: Types.ObjectId; role: string; tenantId?: string };
+      } as { _id: ObjectId; role: string; tenantId?: string };
     }
 
     it('emits a grant.assigned entry after a successful assignment', async () => {

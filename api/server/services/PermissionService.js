@@ -1,12 +1,6 @@
-const mongoose = require('mongoose');
 const { isEnabled } = require('@librechat/api');
-const {
-  getTransactionSupport,
-  tenantStorage,
-  getTenantId,
-  logger,
-} = require('@librechat/data-schemas');
-const { ResourceType, PrincipalType, PrincipalModel } = require('librechat-data-provider');
+const { withTransaction, tenantStorage, getTenantId, logger } = require('@librechat/data-schemas');
+const { isUUID, ResourceType, PrincipalType, PrincipalModel } = require('librechat-data-provider');
 const {
   entraIdPrincipalFeatureEnabled,
   getUserOwnedEntraGroups,
@@ -17,8 +11,13 @@ const {
 } = require('~/server/services/GraphApiService');
 const db = require('~/models');
 
-/** @type {boolean|null} */
-let transactionSupportCache = null;
+/**
+ * Validates that a user/group/resource id is a well-formed uuid (the Postgres primary-key format).
+ * Replaces the Mongo `ObjectId.isValid` gate: ObjectId hex strings are no longer valid ids.
+ * @param {unknown} value - The id to validate
+ * @returns {boolean} Whether the id is a valid uuid
+ */
+const isValidId = (value) => typeof value === 'string' && isUUID.safeParse(value).success;
 
 /**
  * Validates that the resourceType is one of the supported enum values
@@ -55,12 +54,11 @@ const ensureLocalGroupPrincipalExists = async (principalId) => {
  * Grant a permission to a principal for a resource using a role
  * @param {Object} params - Parameters for granting role-based permission
  * @param {string} params.principalType - PrincipalType.USER, PrincipalType.GROUP, or PrincipalType.PUBLIC
- * @param {string|mongoose.Types.ObjectId|null} params.principalId - The ID of the principal (null for PrincipalType.PUBLIC)
+ * @param {string|null} params.principalId - The ID of the principal (null for PrincipalType.PUBLIC)
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @param {string} params.accessRoleId - The ID of the role (e.g., AccessRoleIds.AGENT_VIEWER, AccessRoleIds.AGENT_EDITOR)
- * @param {string|mongoose.Types.ObjectId} params.grantedBy - User ID granting the permission
- * @param {mongoose.ClientSession} [params.session] - Optional MongoDB session for transactions
+ * @param {string} params.grantedBy - User ID granting the permission
  * @returns {Promise<Object>} The created or updated ACL entry
  */
 const grantPermission = async ({
@@ -70,7 +68,6 @@ const grantPermission = async ({
   resourceId,
   accessRoleId,
   grantedBy,
-  session,
 }) => {
   try {
     if (!Object.values(PrincipalType).includes(principalType)) {
@@ -87,16 +84,12 @@ const grantPermission = async ({
       if (typeof principalId !== 'string' || principalId.trim().length === 0) {
         throw new Error(`Invalid role ID: ${principalId}`);
       }
-    } else if (
-      principalType &&
-      principalType !== PrincipalType.PUBLIC &&
-      !mongoose.Types.ObjectId.isValid(principalId)
-    ) {
-      // User and Group IDs must be valid ObjectIds
+    } else if (principalType && principalType !== PrincipalType.PUBLIC && !isValidId(principalId)) {
+      // User and Group IDs must be valid uuids
       throw new Error(`Invalid principal ID: ${principalId}`);
     }
 
-    if (!resourceId || !mongoose.Types.ObjectId.isValid(resourceId)) {
+    if (!resourceId || !isValidId(resourceId)) {
       throw new Error(`Invalid resource ID: ${resourceId}`);
     }
 
@@ -121,7 +114,7 @@ const grantPermission = async ({
       resourceId,
       role.permBits,
       grantedBy,
-      session,
+      undefined,
       role._id,
     );
   } catch (error) {
@@ -133,10 +126,10 @@ const grantPermission = async ({
 /**
  * Check if a user has specific permission bits on a resource
  * @param {Object} params - Parameters for checking permissions
- * @param {string|mongoose.Types.ObjectId} params.userId - The ID of the user
+ * @param {string} params.userId - The ID of the user
  * @param {string} [params.role] - Optional user role (if not provided, will query from DB)
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @param {number} params.requiredPermissions - The permission bits required (e.g., 1 for VIEW, 3 for VIEW+EDIT)
  * @returns {Promise<boolean>} Whether the user has the required permission bits
  */
@@ -167,10 +160,10 @@ const checkPermission = async ({ userId, role, resourceType, resourceId, require
 /**
  * Get effective permission bitmask for a user on a resource
  * @param {Object} params - Parameters for getting effective permissions
- * @param {string|mongoose.Types.ObjectId} params.userId - The ID of the user
+ * @param {string} params.userId - The ID of the user
  * @param {string} [params.role] - Optional user role (if not provided, will query from DB)
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @returns {Promise<number>} Effective permission bitmask
  */
 const getEffectivePermissions = async ({ userId, role, resourceType, resourceId }) => {
@@ -195,10 +188,10 @@ const getEffectivePermissions = async ({ userId, role, resourceType, resourceId 
  * Returns map of resourceId → effectivePermissionBits
  *
  * @param {Object} params - Parameters
- * @param {string|mongoose.Types.ObjectId} params.userId - User ID
+ * @param {string} params.userId - User ID
  * @param {string} [params.role] - User role (for group membership)
  * @param {string} params.resourceType - Resource type (must be valid ResourceType)
- * @param {Array<mongoose.Types.ObjectId>} params.resourceIds - Array of resource IDs
+ * @param {Array<string>} params.resourceIds - Array of resource IDs
  * @returns {Promise<Map<string, number>>} Map of resourceId string → permission bits
  * @throws {Error} If resourceType is invalid
  */
@@ -236,7 +229,7 @@ const getResourcePermissionsMap = async ({ userId, role, resourceType, resourceI
 /**
  * Find all resources of a specific type that a user has access to with specific permission bits
  * @param {Object} params - Parameters for finding accessible resources
- * @param {string|mongoose.Types.ObjectId} params.userId - The ID of the user
+ * @param {string} params.userId - The ID of the user
  * @param {string} [params.role] - Optional user role (if not provided, will query from DB)
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
  * @param {number} params.requiredPermissions - The minimum permission bits required (e.g., 1 for VIEW, 3 for VIEW+EDIT)
@@ -502,13 +495,12 @@ const ensureGroupPrincipalExists = async function (principal, authContext = null
  * @param {string} user.idOnTheSource - User's Entra ID (oid from token claims)
  * @param {string} user.provider - Authentication provider ('openid')
  * @param {string} accessToken - Access token for Graph API calls
- * @param {mongoose.ClientSession} [session] - Optional MongoDB session for transactions
  * @returns {Promise<void>}
  */
-const syncUserEntraGroupMemberships = async (user, accessToken, session = null) => {
+const syncUserEntraGroupMemberships = async (user, accessToken) => {
   const tenantId = user?.tenantId ? String(user.tenantId) : undefined;
   if (!tenantId || getTenantId() != null) {
-    return performEntraGroupMembershipSync(user, accessToken, session);
+    return performEntraGroupMembershipSync(user, accessToken);
   }
   /**
    * The OAuth callback runs before `tenantContextMiddleware`, so establish the
@@ -516,11 +508,11 @@ const syncUserEntraGroupMemberships = async (user, accessToken, session = null) 
    * cache invalidation are then scoped exactly like authenticated reads.
    */
   return tenantStorage.run({ tenantId, userId: user._id?.toString() }, async () =>
-    performEntraGroupMembershipSync(user, accessToken, session),
+    performEntraGroupMembershipSync(user, accessToken),
   );
 };
 
-const performEntraGroupMembershipSync = async (user, accessToken, session = null) => {
+const performEntraGroupMembershipSync = async (user, accessToken) => {
   try {
     if (!entraIdPrincipalFeatureEnabled(user) || !accessToken || !user.idOnTheSource) {
       return;
@@ -539,8 +531,6 @@ const performEntraGroupMembershipSync = async (user, accessToken, session = null
         allGroupIds = [...new Set(allGroupIds)];
       }
     }
-
-    const sessionOptions = session ? { session } : {};
 
     // Early return if no groups found (protects against temporary API failures)
     if (allGroupIds.length === 0) {
@@ -562,7 +552,6 @@ const performEntraGroupMembershipSync = async (user, accessToken, session = null
         memberIds: { $ne: user.idOnTheSource },
       },
       { $addToSet: { memberIds: user.idOnTheSource } },
-      sessionOptions,
     );
 
     logger.debug(
@@ -570,7 +559,7 @@ const performEntraGroupMembershipSync = async (user, accessToken, session = null
     );
 
     // Step 3: Find which groups don't exist in DB using db layer
-    const existingGroups = await db.findGroupsByExternalIds(allGroupIds, 'entra', session);
+    const existingGroups = await db.findGroupsByExternalIds(allGroupIds, 'entra');
     const existingGroupIds = new Set(existingGroups.map((g) => g.idOnTheSource));
 
     const missingGroupIds = allGroupIds.filter((id) => !existingGroupIds.has(id));
@@ -595,16 +584,11 @@ const performEntraGroupMembershipSync = async (user, accessToken, session = null
         // Step 5: Upsert missing groups (race-safe by design)
         // Use upsertGroupByExternalId for each group to handle concurrent creates gracefully
         const upsertPromises = groupDetails.map((group) =>
-          db.upsertGroupByExternalId(
-            group.id,
-            'entra',
-            {
-              name: group.name,
-              email: group.email,
-              description: group.description,
-            },
-            session,
-          ),
+          db.upsertGroupByExternalId(group.id, 'entra', {
+            name: group.name,
+            email: group.email,
+            description: group.description,
+          }),
         );
 
         await Promise.all(upsertPromises);
@@ -617,7 +601,6 @@ const performEntraGroupMembershipSync = async (user, accessToken, session = null
             memberIds: { $ne: user.idOnTheSource },
           },
           { $addToSet: { memberIds: user.idOnTheSource } },
-          sessionOptions,
         );
 
         logger.info(
@@ -642,7 +625,6 @@ const performEntraGroupMembershipSync = async (user, accessToken, session = null
         idOnTheSource: { $nin: allGroupIds },
       },
       { $pullAll: { memberIds: [user.idOnTheSource] } },
-      sessionOptions,
     );
 
     logger.debug(
@@ -663,7 +645,7 @@ const performEntraGroupMembershipSync = async (user, accessToken, session = null
  * Check if public has a specific permission on a resource
  * @param {Object} params - Parameters for checking public permission
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @param {number} params.requiredPermissions - The permission bits required (e.g., 1 for VIEW, 3 for VIEW+EDIT)
  * @returns {Promise<boolean>} Whether public has the required permission bits
  */
@@ -702,11 +684,10 @@ const hasPublicPermission = async ({ resourceType, resourceId, requiredPermissio
  *
  * @param {Object} params - Parameters for bulk permission update
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @param {Array<TPrincipal>} params.updatedPrincipals - Array of principals to grant/update permissions for
  * @param {Array<TPrincipal>} params.revokedPrincipals - Array of principals to revoke permissions from
- * @param {string|mongoose.Types.ObjectId} params.grantedBy - User ID making the changes
- * @param {mongoose.ClientSession} [params.session] - Optional MongoDB session for transactions
+ * @param {string} params.grantedBy - User ID making the changes
  * @returns {Promise<Object>} Results object with granted, updated, revoked arrays and error details
  */
 const bulkUpdateResourcePermissions = async ({
@@ -715,13 +696,7 @@ const bulkUpdateResourcePermissions = async ({
   updatedPrincipals = [],
   revokedPrincipals = [],
   grantedBy,
-  session,
 }) => {
-  const supportsTransactions = await getTransactionSupport(mongoose, transactionSupportCache);
-  transactionSupportCache = supportsTransactions;
-  let localSession = session;
-  let shouldEndSession = false;
-
   try {
     if (!Array.isArray(updatedPrincipals)) {
       throw new Error('updatedPrincipals must be an array');
@@ -731,23 +706,21 @@ const bulkUpdateResourcePermissions = async ({
       throw new Error('revokedPrincipals must be an array');
     }
 
-    if (!resourceId || !mongoose.Types.ObjectId.isValid(resourceId)) {
+    if (!resourceId || !isValidId(resourceId)) {
       throw new Error(`Invalid resource ID: ${resourceId}`);
     }
-
-    if (!localSession && supportsTransactions) {
-      localSession = await mongoose.startSession();
-      localSession.startTransaction();
-      shouldEndSession = true;
-    }
-
-    const sessionOptions = localSession ? { session: localSession } : {};
 
     const roles = await db.findRolesByResourceType(resourceType);
     const rolesMap = new Map();
     roles.forEach((role) => {
       rolesMap.set(role.accessRoleId, role);
     });
+
+    const principalModelMap = {
+      [PrincipalType.USER]: PrincipalModel.USER,
+      [PrincipalType.GROUP]: PrincipalModel.GROUP,
+      [PrincipalType.ROLE]: PrincipalModel.ROLE,
+    };
 
     const results = {
       granted: [],
@@ -784,17 +757,8 @@ const bulkUpdateResourcePermissions = async ({
         };
 
         if (principal.type !== PrincipalType.PUBLIC) {
-          query.principalId =
-            principal.type === PrincipalType.ROLE
-              ? principal.id
-              : new mongoose.Types.ObjectId(principal.id);
+          query.principalId = principal.id;
         }
-
-        const principalModelMap = {
-          [PrincipalType.USER]: PrincipalModel.USER,
-          [PrincipalType.GROUP]: PrincipalModel.GROUP,
-          [PrincipalType.ROLE]: PrincipalModel.ROLE,
-        };
 
         const update = {
           $set: {
@@ -808,10 +772,7 @@ const bulkUpdateResourcePermissions = async ({
             resourceType,
             resourceId,
             ...(principal.type !== PrincipalType.PUBLIC && {
-              principalId:
-                principal.type === PrincipalType.ROLE
-                  ? principal.id
-                  : new mongoose.Types.ObjectId(principal.id),
+              principalId: principal.id,
               principalModel: principalModelMap[principal.type],
             }),
           },
@@ -846,10 +807,6 @@ const bulkUpdateResourcePermissions = async ({
       }
     }
 
-    if (bulkWrites.length > 0) {
-      await db.bulkWriteAclEntries(bulkWrites, sessionOptions);
-    }
-
     const deleteQueries = [];
     for (const principal of revokedPrincipals) {
       try {
@@ -860,10 +817,7 @@ const bulkUpdateResourcePermissions = async ({
         };
 
         if (principal.type !== PrincipalType.PUBLIC) {
-          query.principalId =
-            principal.type === PrincipalType.ROLE
-              ? principal.id
-              : new mongoose.Types.ObjectId(principal.id);
+          query.principalId = principal.id;
         }
 
         deleteQueries.push(query);
@@ -887,33 +841,23 @@ const bulkUpdateResourcePermissions = async ({
       }
     }
 
-    if (deleteQueries.length > 0) {
-      await db.deleteAclEntries({ $or: deleteQueries }, sessionOptions);
-    }
-
-    if (shouldEndSession && supportsTransactions) {
-      await localSession.commitTransaction();
-    }
+    /**
+     * Grants (bulk upsert) and revokes (bulk delete) commit atomically: `withTransaction`
+     * re-asserts the tenant GUC and hands its executor to both ACL methods (conventions §4).
+     */
+    await withTransaction(async (tx) => {
+      if (bulkWrites.length > 0) {
+        await db.bulkWriteAclEntries(bulkWrites, undefined, tx);
+      }
+      if (deleteQueries.length > 0) {
+        await db.deleteAclEntries({ $or: deleteQueries }, undefined, tx);
+      }
+    });
 
     return results;
   } catch (error) {
-    if (shouldEndSession && supportsTransactions) {
-      try {
-        await localSession.abortTransaction();
-      } catch (transactionError) {
-        /** best-effort abort; may fail if commit already succeeded */
-        logger.error(
-          `[PermissionService.bulkUpdateResourcePermissions] Error aborting transaction:`,
-          transactionError,
-        );
-      }
-    }
     logger.error(`[PermissionService.bulkUpdateResourcePermissions] Error: ${error.message}`);
     throw error;
-  } finally {
-    if (shouldEndSession && localSession) {
-      localSession.endSession();
-    }
   }
 };
 
@@ -921,14 +865,14 @@ const bulkUpdateResourcePermissions = async ({
  * Remove all permissions for a resource (cleanup when resource is deleted)
  * @param {Object} params - Parameters for removing all permissions
  * @param {string} params.resourceType - Type of resource (e.g., 'agent', 'prompt')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @returns {Promise<Object>} Result of the deletion operation
  */
 const removeAllPermissions = async ({ resourceType, resourceId }) => {
   try {
     validateResourceType(resourceType);
 
-    if (!resourceId || !mongoose.Types.ObjectId.isValid(resourceId)) {
+    if (!resourceId || !isValidId(resourceId)) {
       throw new Error(`Invalid resource ID: ${resourceId}`);
     }
 

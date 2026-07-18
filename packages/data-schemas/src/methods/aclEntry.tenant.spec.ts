@@ -1,10 +1,12 @@
-import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
 import { PrincipalType, PrincipalModel, PermissionBits } from 'librechat-data-provider';
-import type { IAclEntry } from '..';
+
+import type { TestDb } from '~/testing';
+
+import { runAsSystem, tenantStorage } from '~/config/tenantContext';
+import { createTestDb, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
 import { createAclEntryMethods } from './aclEntry';
-import { createModels } from '../models';
-import { tenantStorage } from '../config/tenantContext';
+import { aclEntries } from '~/db/schema';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -17,42 +19,48 @@ const TENANT_A = 'tenant-aaaaaaaaaaaaaaaaaaaa';
 const TENANT_B = 'tenant-bbbbbbbbbbbbbbbbbbbb';
 const RESOURCE_TYPE = 'agent';
 
-let mongoServer: MongoMemoryServer;
-let AclEntry: mongoose.Model<IAclEntry>;
+let t: TestDb;
 let methods: ReturnType<typeof createAclEntryMethods>;
 
 function runAs<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
   return tenantStorage.run({ tenantId }, fn);
 }
 
-async function seedAcl(tenantId: string, doc: Record<string, unknown>): Promise<void> {
+/** Inserts an ACL row under the given tenant context so RLS stamps the row's `tenant_id`. */
+async function seedAcl(
+  tenantId: string,
+  doc: Partial<typeof aclEntries.$inferInsert> & {
+    principalType: string;
+    resourceType: string;
+    resourceId: string;
+    permBits: number;
+  },
+): Promise<void> {
   await runAs(tenantId, async () => {
-    await new AclEntry(doc).save();
+    await t.db.insert(aclEntries).values({ id: newId(), tenantId: getInsertTenantId(), ...doc });
   });
 }
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  createModels(mongoose);
-  AclEntry = mongoose.models.AclEntry as mongoose.Model<IAclEntry>;
-  methods = createAclEntryMethods(mongoose);
+  t = await createTestDb();
+  setDbForTests(t.app);
+  methods = createAclEntryMethods();
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await AclEntry.deleteMany({});
+  await truncateAllTables(t);
 });
 
-describe('AclEntry resource lookups are scoped to the active tenant', () => {
-  it('findAccessibleResources returns only the current tenant resources', async () => {
-    const principalId = new mongoose.Types.ObjectId();
-    const resourceA = new mongoose.Types.ObjectId();
-    const resourceB = new mongoose.Types.ObjectId();
+describe('AclEntry resource lookups are scoped to the active tenant (RLS)', () => {
+  it('findAccessibleResources returns only the current-tenant resources', async () => {
+    const principalId = newId();
+    const resourceA = newId();
+    const resourceB = newId();
 
     await seedAcl(TENANT_A, {
       principalType: PrincipalType.USER,
@@ -76,17 +84,23 @@ describe('AclEntry resource lookups are scoped to the active tenant', () => {
     const aResources = await runAs(TENANT_A, () =>
       methods.findAccessibleResources(principals, RESOURCE_TYPE, PermissionBits.VIEW),
     );
-    expect(aResources.map(String)).toEqual([String(resourceA)]);
+    expect(aResources.map(String)).toEqual([resourceA]);
 
     const bResources = await runAs(TENANT_B, () =>
       methods.findAccessibleResources(principals, RESOURCE_TYPE, PermissionBits.VIEW),
     );
-    expect(bResources.map(String)).toEqual([String(resourceB)]);
+    expect(bResources.map(String)).toEqual([resourceB]);
+
+    /** System context sees across tenants. */
+    const allResources = await runAsSystem(() =>
+      methods.findAccessibleResources(principals, RESOURCE_TYPE, PermissionBits.VIEW),
+    );
+    expect(allResources.map(String).sort()).toEqual([resourceA, resourceB].sort());
   });
 
-  it('findPublicResourceIds returns only the current tenant public resources', async () => {
-    const publicA = new mongoose.Types.ObjectId();
-    const publicB = new mongoose.Types.ObjectId();
+  it('findPublicResourceIds returns only the current-tenant public resources', async () => {
+    const publicA = newId();
+    const publicB = newId();
 
     await seedAcl(TENANT_A, {
       principalType: PrincipalType.PUBLIC,
@@ -104,11 +118,52 @@ describe('AclEntry resource lookups are scoped to the active tenant', () => {
     const aPublic = await runAs(TENANT_A, () =>
       methods.findPublicResourceIds(RESOURCE_TYPE, PermissionBits.VIEW),
     );
-    expect(aPublic.map(String)).toEqual([String(publicA)]);
+    expect(aPublic.map(String)).toEqual([publicA]);
 
     const bPublic = await runAs(TENANT_B, () =>
       methods.findPublicResourceIds(RESOURCE_TYPE, PermissionBits.VIEW),
     );
-    expect(bPublic.map(String)).toEqual([String(publicB)]);
+    expect(bPublic.map(String)).toEqual([publicB]);
+  });
+
+  it('getSoleOwnedResourceIds is scoped to the active tenant', async () => {
+    const principalId = newId();
+    const resourceA = newId();
+    const resourceB = newId();
+    const ownerBits = PermissionBits.VIEW | PermissionBits.DELETE;
+
+    await seedAcl(TENANT_A, {
+      principalType: PrincipalType.USER,
+      principalModel: PrincipalModel.USER,
+      principalId,
+      resourceType: RESOURCE_TYPE,
+      resourceId: resourceA,
+      permBits: ownerBits,
+    });
+    await seedAcl(TENANT_B, {
+      principalType: PrincipalType.USER,
+      principalModel: PrincipalModel.USER,
+      principalId,
+      resourceType: RESOURCE_TYPE,
+      resourceId: resourceB,
+      permBits: ownerBits,
+    });
+
+    const aOwned = await runAs(TENANT_A, () =>
+      methods.getSoleOwnedResourceIds(principalId, RESOURCE_TYPE),
+    );
+    expect(aOwned.map(String)).toEqual([resourceA]);
+  });
+
+  it('the raw (unwrapped) pool is fail-closed: sees no rows under the __NONE__ GUC default', async () => {
+    await seedAcl(TENANT_A, {
+      principalType: PrincipalType.PUBLIC,
+      resourceType: RESOURCE_TYPE,
+      resourceId: newId(),
+      permBits: PermissionBits.VIEW,
+    });
+
+    const { rows } = await t.rawPool.query('SELECT count(*)::int AS n FROM acl_entries');
+    expect(rows[0].n).toBe(0);
   });
 });

@@ -1,6 +1,5 @@
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import { logger } from '@librechat/data-schemas';
-import { CacheKeys } from 'librechat-data-provider';
 import {
   AUTH_USER_DOC_CACHE_TTL_MS,
   buildAuthUserDocCacheKey,
@@ -10,7 +9,6 @@ import {
   invalidateCachedAuthUserDoc,
   setCachedAuthUserDoc,
 } from './userDocCache';
-import { cacheConfig } from '~/cache/cacheConfig';
 
 jest.mock('@librechat/data-schemas', () => ({
   logger: {
@@ -22,11 +20,6 @@ const ORIGINAL_ENV = {
   AUTH_USER_CACHE_MODE: process.env.AUTH_USER_CACHE_MODE,
 };
 
-const ORIGINAL_CACHE_CONFIG = {
-  USE_REDIS: cacheConfig.USE_REDIS,
-  FORCED_IN_MEMORY_CACHE_NAMESPACES: [...cacheConfig.FORCED_IN_MEMORY_CACHE_NAMESPACES],
-};
-
 function restoreEnv() {
   for (const [key, value] of Object.entries(ORIGINAL_ENV)) {
     if (value === undefined) {
@@ -35,10 +28,6 @@ function restoreEnv() {
       process.env[key] = value;
     }
   }
-  cacheConfig.USE_REDIS = ORIGINAL_CACHE_CONFIG.USE_REDIS;
-  cacheConfig.FORCED_IN_MEMORY_CACHE_NAMESPACES = [
-    ...ORIGINAL_CACHE_CONFIG.FORCED_IN_MEMORY_CACHE_NAMESPACES,
-  ];
 }
 
 function makeStore() {
@@ -64,25 +53,17 @@ describe('auth user document cache helpers', () => {
     restoreEnv();
   });
 
-  it('only enables user request burst caching when Redis backs the auth user namespace', () => {
+  it('enables user request burst caching only when AUTH_USER_CACHE_MODE is on', () => {
     process.env.AUTH_USER_CACHE_MODE = 'on';
-    cacheConfig.USE_REDIS = false;
-    expect(getAuthUserDocCacheMode()).toBe('off');
-    expect(logger.warn).toHaveBeenCalledWith(
-      '[authUserDocCache] User request burst caching requires Redis; disabling auth user cache',
-    );
-
-    cacheConfig.USE_REDIS = true;
-    cacheConfig.FORCED_IN_MEMORY_CACHE_NAMESPACES = [CacheKeys.AUTH_USER_DOC];
-    expect(getAuthUserDocCacheMode()).toBe('off');
-
-    cacheConfig.FORCED_IN_MEMORY_CACHE_NAMESPACES = [CacheKeys.APP_CONFIG];
     expect(getAuthUserDocCacheMode()).toBe('on');
 
     process.env.AUTH_USER_CACHE_MODE = 'shadow';
     expect(getAuthUserDocCacheMode()).toBe('off');
 
     process.env.AUTH_USER_CACHE_MODE = 'invalid';
+    expect(getAuthUserDocCacheMode()).toBe('off');
+
+    delete process.env.AUTH_USER_CACHE_MODE;
     expect(getAuthUserDocCacheMode()).toBe('off');
   });
 
@@ -116,7 +97,7 @@ describe('auth user document cache helpers', () => {
   it('sanitizes sensitive fields and remembers cache keys by user id', async () => {
     const store = makeStore();
     const cacheKey = 'auth-user-doc:v1:key';
-    const userId = new Types.ObjectId();
+    const userId = uuidv7();
 
     await setCachedAuthUserDoc(store, cacheKey, {
       _id: userId,
@@ -161,7 +142,7 @@ describe('auth user document cache helpers', () => {
 
   it('deduplicates reverse-index keys and caps the remembered set', async () => {
     const store = makeStore();
-    const objectId = new Types.ObjectId();
+    const objectId = uuidv7();
     const userId = objectId.toString();
     const indexKey = buildAuthUserDocReverseIndexKey(userId);
     store.values.set(

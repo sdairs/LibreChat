@@ -5,7 +5,7 @@ import type { MCPOptions, MCPServerUserInput } from '../mcp';
  * Core structure shared between API and database layers
  */
 export interface IMCPServerDB {
-  _id?: string; // MongoDB ObjectId (used for ACL/permissions)
+  _id?: string; // resource id (used for ACL/permissions)
   serverName: string;
   config: MCPOptions;
   author?: string | null;

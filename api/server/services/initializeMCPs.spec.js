@@ -11,11 +11,6 @@
  * users tried to create MCP servers via the UI.
  */
 
-// Mock dependencies before imports
-jest.mock('mongoose', () => ({
-  connection: { readyState: 1 },
-}));
-
 jest.mock('@librechat/data-schemas', () => ({
   logger: {
     debug: jest.fn(),
@@ -79,7 +74,6 @@ describe('initializeMCPs', () => {
 
       expect(mockCreateMCPServersRegistry).toHaveBeenCalledTimes(1);
       expect(mockCreateMCPServersRegistry).toHaveBeenCalledWith(
-        expect.anything(), // mongoose
         ['localhost'],
         undefined,
         expect.any(Function), // per-request allowlist resolver
@@ -96,7 +90,6 @@ describe('initializeMCPs', () => {
       await initializeMCPs();
 
       expect(mockCreateMCPServersRegistry).toHaveBeenCalledWith(
-        expect.anything(),
         allowedDomains,
         undefined,
         expect.any(Function),
@@ -112,7 +105,6 @@ describe('initializeMCPs', () => {
       await initializeMCPs();
 
       expect(mockCreateMCPServersRegistry).toHaveBeenCalledWith(
-        expect.anything(),
         undefined,
         undefined,
         expect.any(Function),
@@ -127,7 +119,7 @@ describe('initializeMCPs', () => {
 
       await initializeMCPs();
 
-      const resolver = mockCreateMCPServersRegistry.mock.calls[0][3];
+      const resolver = mockCreateMCPServersRegistry.mock.calls[0][2];
       expect(typeof resolver).toBe('function');
 
       // The resolver resolves the request's merged allowlists — not the boot YAML base.

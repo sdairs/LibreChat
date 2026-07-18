@@ -1,10 +1,18 @@
 import { nanoid } from 'nanoid';
-import { Constants, ContentTypes, FileSources } from 'librechat-data-provider';
-import type { FilterQuery, Model } from 'mongoose';
-import type { SchemaWithMeiliMethods } from '~/models/plugins/mongoMeili';
+import { and, asc, desc, eq, gt, inArray, lt, sql } from 'drizzle-orm';
+import { Constants, ContentTypes, FileSources, ResourceType } from 'librechat-data-provider';
+
+import type { AnyPgColumn } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
 import type * as t from '~/types';
-import { activeExpirationFilter } from '~/utils/retention';
+
+import { searchConversationsIndex } from '~/clickhouse';
+import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
+import { aclEntries, conversations, files, messages, sharedLinks } from '~/db/schema';
 import logger from '~/config/winston';
+
+/** UUID v4/v7 matcher — guards `file_id` lookups (jsonb refs may carry non-uuid ids). */
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 class ShareServiceError extends Error {
   code: string;
@@ -13,6 +21,127 @@ class ShareServiceError extends Error {
     this.name = 'ShareServiceError';
     this.code = code;
   }
+}
+
+/** Active-link predicate: no expiry, or the expiry is still in the future. */
+const activeExpiration = (): SQL =>
+  sql`(${sharedLinks.expiredAt} IS NULL OR ${sharedLinks.expiredAt} > now())`;
+
+/** Sortable columns for the shared-links list cursor. */
+const SHARE_SORT_COLUMNS: Record<string, AnyPgColumn> = {
+  createdAt: sharedLinks.createdAt,
+  updatedAt: sharedLinks.updatedAt,
+};
+
+/**
+ * Boundary cast: a PG row is mapped to the lean-doc shape and
+ * presented as the frozen client-contract type (plain object with string ids at runtime).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/** Columns hydrated from `messages` for shared-link rendering (excludes `_id`/`user`, §2c). */
+const hydrateColumns = {
+  id: messages.id,
+  messageId: messages.messageId,
+  parentMessageId: messages.parentMessageId,
+  conversationId: messages.conversationId,
+  sender: messages.sender,
+  text: messages.text,
+  content: messages.content,
+  iconUrl: messages.iconUrl,
+  model: messages.model,
+  isCreatedByUser: messages.isCreatedByUser,
+  createdAt: messages.createdAt,
+  updatedAt: messages.updatedAt,
+  tokenCount: messages.tokenCount,
+  unfinished: messages.unfinished,
+  error: messages.error,
+  finishReason: messages.finishReason,
+  manualSkills: messages.manualSkills,
+  alwaysAppliedSkills: messages.alwaysAppliedSkills,
+  quotes: messages.quotes,
+  files: messages.files,
+  attachments: messages.attachments,
+} as const;
+
+type HydratedRow = Pick<
+  typeof messages.$inferSelect,
+  | 'id'
+  | 'messageId'
+  | 'parentMessageId'
+  | 'conversationId'
+  | 'sender'
+  | 'text'
+  | 'content'
+  | 'iconUrl'
+  | 'model'
+  | 'isCreatedByUser'
+  | 'createdAt'
+  | 'updatedAt'
+  | 'tokenCount'
+  | 'unfinished'
+  | 'error'
+  | 'finishReason'
+  | 'manualSkills'
+  | 'alwaysAppliedSkills'
+  | 'quotes'
+  | 'files'
+  | 'attachments'
+>;
+
+/** Maps a hydrated `messages` row to the lean `IMessage` shape the anonymizers consume. */
+function toHydratedMessage(row: HydratedRow): t.IMessage {
+  return toLean<t.IMessage>(
+    stripNulls({
+      messageId: row.messageId,
+      parentMessageId: row.parentMessageId,
+      conversationId: row.conversationId,
+      sender: row.sender,
+      text: row.text,
+      content: row.content as t.IMessage['content'],
+      iconURL: row.iconUrl,
+      model: row.model,
+      isCreatedByUser: row.isCreatedByUser,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      tokenCount: row.tokenCount,
+      unfinished: row.unfinished,
+      error: row.error,
+      finish_reason: row.finishReason,
+      manualSkills: row.manualSkills,
+      alwaysAppliedSkills: row.alwaysAppliedSkills,
+      quotes: row.quotes,
+      files: row.files as t.IMessage['files'],
+      attachments: row.attachments as t.IMessage['attachments'],
+    }),
+  );
+}
+
+/** Loads a conversation's messages for a user, ordered oldest-first (the stored share order). */
+async function loadConversationMessages(
+  user: string,
+  conversationId: string,
+): Promise<HydratedRow[]> {
+  return getDb()
+    .select(hydrateColumns)
+    .from(messages)
+    .where(and(eq(messages.conversationId, conversationId), eq(messages.userId, user)))
+    .orderBy(asc(messages.createdAt));
+}
+
+/** Hydrates the messages referenced by a shared link's `message_ids` (internal PKs), oldest-first. */
+async function loadMessagesByIds(messageIds: string[]): Promise<t.IMessage[]> {
+  if (!messageIds.length) {
+    return [];
+  }
+  const rows = await getDb()
+    .select(hydrateColumns)
+    .from(messages)
+    .where(inArray(messages.id, messageIds))
+    .orderBy(asc(messages.createdAt));
+  return rows.map(toHydratedMessage);
 }
 
 function memoizedAnonymizeId(prefix: string) {
@@ -29,18 +158,6 @@ const anonymizeConvoId = memoizedAnonymizeId('convo');
 const anonymizeAssistantId = memoizedAnonymizeId('a');
 const anonymizeMessageId = (id: string) =>
   id === Constants.NO_PARENT ? id : memoizedAnonymizeId('msg')(id);
-
-function anonymizeConvo(conversation: Partial<t.IConversation> & Partial<t.ISharedLink>) {
-  if (!conversation) {
-    return null;
-  }
-
-  const newConvo = { ...conversation };
-  if (newConvo.assistant_id) {
-    newConvo.assistant_id = anonymizeAssistantId(newConvo.assistant_id);
-  }
-  return newConvo;
-}
 
 /**
  * Storage- and identity-internal fields that must never be exposed through a
@@ -161,8 +278,7 @@ function collectSteerFileIds(content: unknown, target: Set<string>): void {
  * read live from the file record so snapshots stay small and never go stale.
  */
 async function buildFileSnapshots(
-  mongoose: typeof import('mongoose'),
-  messages: t.IMessage[],
+  messagesList: t.IMessage[],
   ownerId?: string,
 ): Promise<t.SharedFileSnapshot[]> {
   if (!ownerId) {
@@ -170,37 +286,53 @@ async function buildFileSnapshots(
   }
 
   const fileIds = new Set<string>();
-  for (const message of messages) {
+  for (const message of messagesList) {
     collectFileIds(message.files, fileIds);
     collectFileIds(message.attachments, fileIds);
     collectSteerFileIds(message.content, fileIds);
   }
 
-  if (fileIds.size === 0) {
+  const validIds = [...fileIds].filter((id) => UUID_REGEX.test(id));
+  if (validIds.length === 0) {
     return [];
   }
 
-  const File = mongoose.models.File as Model<t.IMongoFile>;
-  const files = await File.find({ file_id: { $in: Array.from(fileIds) }, user: ownerId }).lean();
+  const rows = await getDb()
+    .select({
+      fileId: files.fileId,
+      source: files.source,
+      storageKey: files.storageKey,
+      filepath: files.filepath,
+      type: files.type,
+      filename: files.filename,
+      bytes: files.bytes,
+      width: files.width,
+      height: files.height,
+      model: files.model,
+      previewRevision: files.previewRevision,
+      tenantId: files.tenantId,
+    })
+    .from(files)
+    .where(and(inArray(files.fileId, validIds), eq(files.userId, ownerId)));
 
   const snapshots: t.SharedFileSnapshot[] = [];
-  for (const file of files) {
+  for (const file of rows) {
     const source = file.source ?? FileSources.local;
     if (!SNAPSHOT_STREAMABLE_SOURCES.has(source)) {
       continue;
     }
     snapshots.push({
-      file_id: file.file_id,
+      file_id: file.fileId,
       source,
-      storageKey: file.storageKey,
+      storageKey: file.storageKey ?? undefined,
       filepath: file.filepath,
       type: file.type,
       filename: file.filename,
       bytes: file.bytes,
-      width: file.width,
-      height: file.height,
-      model: file.model,
-      previewRevision: file.previewRevision,
+      width: file.width ?? undefined,
+      height: file.height ?? undefined,
+      model: file.model ?? undefined,
+      previewRevision: file.previewRevision ?? undefined,
       tenantId: file.tenantId,
     });
   }
@@ -300,11 +432,10 @@ function anonymizeSharedModel(model?: string): string | undefined {
 
 /**
  * Build the public, anonymized view of shared messages. An allowlist of
- * render-relevant fields keeps internal message fields (endpoint,
- * conversationSignature, clientId, plugin(s), metadata, etc.) out of the
- * payload, while user files and tool-call attachments are sanitized field by
- * field so render data (uploaded files, `toolCallId`, search results, generated
- * outputs) is preserved without leaking storage internals.
+ * render-relevant fields keeps internal message fields (endpoint, plugin(s),
+ * metadata, etc.) out of the payload, while user files and tool-call attachments
+ * are sanitized field by field so render data (uploaded files, `toolCallId`,
+ * search results, generated outputs) is preserved without leaking storage internals.
  */
 function anonymizeMessages(
   messages: t.IMessage[],
@@ -458,8 +589,8 @@ function getMessagesUpToTarget(messages: t.IMessage[], targetMessageId: string):
   return Array.from(results);
 }
 
-/** Factory function that takes mongoose instance and returns the methods */
-export function createShareMethods(mongoose: typeof import('mongoose')): {
+/** Factory function that returns the Postgres-backed share methods */
+export function createShareMethods(): {
   getSharedLink: (user: string, conversationId: string) => Promise<t.GetShareLinkResult>;
   getSharedLinks: (
     user: string,
@@ -504,6 +635,12 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     user: string,
     conversationId: string,
   ) => Promise<t.DeleteAllSharesResult & { deletedIds: string[] }>;
+  getSharedLinkConversationId: (user: string, shareId: string) => Promise<string | null>;
+  getSharedLinkOwner: (id: string) => Promise<string | null>;
+  getSharedLinkById: (id: string) => Promise<{ _id: string; expiredAt?: Date } | null>;
+  deleteSharedLinkById: (id: string) => Promise<void>;
+  getSharedLinkForAccess: (shareId: string) => Promise<{ _id: string; tenantId: string } | null>;
+  setSharedLinkAclExpiration: (resourceId: string, expiredAt: Date | null) => Promise<void>;
 } {
   /**
    * Get shared messages for a share link
@@ -514,27 +651,37 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     options?: { snapshotFiles?: boolean },
   ): Promise<t.SharedMessagesResult | null> {
     try {
-      const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const query = shareObjectId
-        ? SharedLink.findOne({ _id: shareObjectId, ...activeExpirationFilter<t.ISharedLink>() })
-        : SharedLink.findOne({ shareId, ...activeExpirationFilter<t.ISharedLink>() });
+      const db = getDb();
+      const cond = shareObjectId
+        ? and(eq(sharedLinks.id, shareObjectId), activeExpiration())
+        : and(eq(sharedLinks.shareId, shareId), activeExpiration());
 
-      const share = (await query
-        .populate({
-          path: 'messages',
-          select: '-_id -__v -user',
+      const [share] = await db
+        .select({
+          id: sharedLinks.id,
+          conversationId: sharedLinks.conversationId,
+          title: sharedLinks.title,
+          userId: sharedLinks.userId,
+          shareId: sharedLinks.shareId,
+          targetMessageId: sharedLinks.targetMessageId,
+          snapshotFiles: sharedLinks.snapshotFiles,
+          fileSnapshots: sharedLinks.fileSnapshots,
+          messageIds: sharedLinks.messageIds,
+          createdAt: sharedLinks.createdAt,
+          updatedAt: sharedLinks.updatedAt,
         })
-        .select('-__v')
-        .lean()) as (t.ISharedLink & { messages: t.IMessage[] }) | null;
+        .from(sharedLinks)
+        .where(cond)
+        .limit(1);
 
       if (!share?.conversationId) {
         return null;
       }
 
       /** Filtered messages based on targetMessageId if present (branch-specific sharing) */
-      let messagesToShare: t.IMessage[] = share.messages;
+      let messagesToShare = await loadMessagesByIds(share.messageIds);
       if (share.targetMessageId) {
-        messagesToShare = getMessagesUpToTarget(share.messages, share.targetMessageId);
+        messagesToShare = getMessagesUpToTarget(messagesToShare, share.targetMessageId);
       }
 
       const newConvoId = anonymizeConvoId(share.conversationId);
@@ -542,25 +689,25 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
 
       /**
        * Files are included only when the admin feature is enabled (options) AND the
-       * link's own choice wasn't opted out (`snapshotFiles === false`). When
-       * excluded, files/attachments are stripped from the payload so nothing leaks
-       * through the owner's original paths. Legacy links (no per-link choice and no
-       * snapshot yet) are backfilled here so their first view rewrites correctly.
+       * link's own choice wasn't opted out (`snapshotFiles === false`). Legacy links
+       * (no snapshot yet, `file_snapshots IS NULL`) are backfilled here so their first
+       * view rewrites correctly.
        */
       const adminEnabled = options?.snapshotFiles !== false;
       const perLinkEnabled = share.snapshotFiles !== false;
       const includeFiles = adminEnabled && perLinkEnabled;
-      let fileSnapshots = share.fileSnapshots;
-      if (includeFiles && fileSnapshots === undefined && share._id) {
-        fileSnapshots = await buildFileSnapshots(mongoose, messagesToShare, share.user);
-        await SharedLink.updateOne({ _id: share._id }, { $set: { fileSnapshots } });
+      let fileSnapshots = (share.fileSnapshots as t.SharedFileSnapshot[] | null) ?? undefined;
+      if (includeFiles && fileSnapshots === undefined && share.id) {
+        fileSnapshots = await buildFileSnapshots(messagesToShare, share.userId ?? undefined);
+        await db.update(sharedLinks).set({ fileSnapshots }).where(eq(sharedLinks.id, share.id));
       }
       const snapshotIds = includeFiles
         ? new Set<string>((fileSnapshots ?? []).map((snapshot) => snapshot.file_id))
         : new Set<string>();
-      const result: t.SharedMessagesResult = {
+
+      return {
         shareId: resolvedShareId,
-        title: share.title,
+        title: share.title ?? undefined,
         createdAt: share.createdAt,
         updatedAt: share.updatedAt,
         conversationId: newConvoId,
@@ -572,8 +719,6 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
           includeFiles,
         ),
       };
-
-      return result;
     } catch (error) {
       logger.error('[getSharedMessages] Error getting share link', {
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -595,70 +740,57 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     search?: string,
   ): Promise<t.SharedLinksResult> {
     try {
-      const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const Conversation = mongoose.models.Conversation as SchemaWithMeiliMethods;
-      const query: FilterQuery<t.ISharedLink> = {
-        user,
-        ...activeExpirationFilter<t.ISharedLink>(),
-      };
+      const sortColumn = SHARE_SORT_COLUMNS[sortBy] ?? sharedLinks.createdAt;
+      const conds: SQL[] = [eq(sharedLinks.userId, user), activeExpiration()];
 
       if (pageParam) {
-        if (sortDirection === 'desc') {
-          query[sortBy] = { $lt: pageParam };
-        } else {
-          query[sortBy] = { $gt: pageParam };
-        }
+        conds.push(
+          sortDirection === 'desc' ? lt(sortColumn, pageParam) : gt(sortColumn, pageParam),
+        );
       }
 
       if (search && search.trim()) {
         try {
-          const searchResults = await Conversation.meiliSearch(search, {
-            filter: `user = "${user}"`,
-          });
-
-          if (!searchResults?.hits?.length) {
-            return {
-              links: [],
-              nextCursor: undefined,
-              hasNextPage: false,
-            };
+          const conversationIds = await searchConversationsIndex(search, { user });
+          if (!conversationIds.length) {
+            return { links: [], nextCursor: undefined, hasNextPage: false };
           }
-
-          const conversationIds = searchResults.hits.map((hit) => hit.conversationId);
-          query['conversationId'] = { $in: conversationIds };
+          conds.push(inArray(sharedLinks.conversationId, conversationIds));
         } catch (searchError) {
-          logger.error('[getSharedLinks] Meilisearch error', {
+          logger.error('[getSharedLinks] Error during search', {
             error: searchError instanceof Error ? searchError.message : 'Unknown error',
             user,
           });
-          return {
-            links: [],
-            nextCursor: undefined,
-            hasNextPage: false,
-          };
+          return { links: [], nextCursor: undefined, hasNextPage: false };
         }
       }
 
-      const sort: Record<string, 1 | -1> = {};
-      sort[sortBy] = sortDirection === 'desc' ? -1 : 1;
+      const rows = await getDb()
+        .select({
+          shareId: sharedLinks.shareId,
+          title: sharedLinks.title,
+          createdAt: sharedLinks.createdAt,
+          updatedAt: sharedLinks.updatedAt,
+          conversationId: sharedLinks.conversationId,
+        })
+        .from(sharedLinks)
+        .where(and(...conds))
+        .orderBy(sortDirection === 'desc' ? desc(sortColumn) : asc(sortColumn))
+        .limit(pageSize + 1);
 
-      const sharedLinks = await SharedLink.find(query)
-        .sort(sort)
-        .limit(pageSize + 1)
-        .select('-__v -user')
-        .lean();
+      const hasNextPage = rows.length > pageSize;
+      const links = rows.slice(0, pageSize);
 
-      const hasNextPage = sharedLinks.length > pageSize;
-      const links = sharedLinks.slice(0, pageSize);
-
-      const nextCursor = hasNextPage
-        ? (links[links.length - 1][sortBy as keyof t.ISharedLink] as Date)
-        : undefined;
+      const last = links[links.length - 1];
+      let nextCursor: Date | undefined;
+      if (hasNextPage && last) {
+        nextCursor = sortBy === 'updatedAt' ? last.updatedAt : last.createdAt;
+      }
 
       return {
         links: links.map((link) => ({
           shareId: link.shareId || '',
-          title: link?.title || 'Untitled',
+          title: link.title || 'Untitled',
           createdAt: link.createdAt || new Date(),
           conversationId: link.conversationId,
         })),
@@ -680,15 +812,21 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
   async function deleteAllSharedLinks(
     user: string,
   ): Promise<t.DeleteAllSharesResult & { deletedIds: string[] }> {
+    // `shared_links.user_id` is a uuid column, so a non-uuid owner id can own no rows.
+    // Feeding one to the `= $1` predicate fails the server-side uuid cast (SQLSTATE 22P02)
+    // rather than matching nothing, so short-circuit to an empty result instead of throwing.
+    if (!user || !UUID_REGEX.test(user)) {
+      return { message: 'All shared links deleted successfully', deletedCount: 0, deletedIds: [] };
+    }
     try {
-      const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const links = await SharedLink.find({ user }).select('_id').lean();
-      const ids = links.map((l) => l._id.toString());
-      const result = await SharedLink.deleteMany({ user });
+      const deleted = await getDb()
+        .delete(sharedLinks)
+        .where(eq(sharedLinks.userId, user))
+        .returning({ id: sharedLinks.id });
       return {
         message: 'All shared links deleted successfully',
-        deletedCount: result.deletedCount,
-        deletedIds: ids,
+        deletedCount: deleted.length,
+        deletedIds: deleted.map((row) => row.id),
       };
     } catch (error) {
       logger.error('[deleteAllSharedLinks] Error deleting shared links', {
@@ -711,14 +849,14 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     }
 
     try {
-      const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const links = await SharedLink.find({ user, conversationId }).select('_id').lean();
-      const ids = links.map((l) => l._id.toString());
-      const result = await SharedLink.deleteMany({ user, conversationId });
+      const deleted = await getDb()
+        .delete(sharedLinks)
+        .where(and(eq(sharedLinks.userId, user), eq(sharedLinks.conversationId, conversationId)))
+        .returning({ id: sharedLinks.id });
       return {
         message: 'Shared links deleted successfully',
-        deletedCount: result.deletedCount,
-        deletedIds: ids,
+        deletedCount: deleted.length,
+        deletedIds: deleted.map((row) => row.id),
       };
     } catch (error) {
       logger.error('[deleteConvoSharedLink] Error deleting shared links', {
@@ -744,21 +882,21 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
       throw new ShareServiceError('Missing required parameters', 'INVALID_PARAMS');
     }
     try {
-      const Message = mongoose.models.Message as SchemaWithMeiliMethods;
-      const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const Conversation = mongoose.models.Conversation as SchemaWithMeiliMethods;
+      const db = getDb();
 
-      const [existingShare, conversationMessages] = await Promise.all([
-        SharedLink.findOne({
-          conversationId,
-          user,
-          ...activeExpirationFilter<t.ISharedLink>(),
-          ...(targetMessageId && { targetMessageId }),
-        })
-          .select('-_id -__v -user')
-          .lean() as Promise<t.ISharedLink | null>,
-        Message.find({ conversationId, user }).sort({ createdAt: 1 }).lean(),
-      ]);
+      const existConds: SQL[] = [
+        eq(sharedLinks.conversationId, conversationId),
+        eq(sharedLinks.userId, user),
+        activeExpiration(),
+      ];
+      if (targetMessageId) {
+        existConds.push(eq(sharedLinks.targetMessageId, targetMessageId));
+      }
+      const [existingShare] = await db
+        .select({ id: sharedLinks.id })
+        .from(sharedLinks)
+        .where(and(...existConds))
+        .limit(1);
 
       if (existingShare) {
         logger.error('[createSharedLink] Share already exists', {
@@ -769,9 +907,13 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
         throw new ShareServiceError('Share already exists', 'SHARE_EXISTS');
       }
 
-      const conversation = (await Conversation.findOne({ conversationId, user }).lean()) as {
-        title?: string;
-      } | null;
+      const [conversation] = await db
+        .select({ title: conversations.title })
+        .from(conversations)
+        .where(
+          and(eq(conversations.conversationId, conversationId), eq(conversations.userId, user)),
+        )
+        .limit(1);
 
       // Check if user owns the conversation
       if (!conversation) {
@@ -781,38 +923,42 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
         );
       }
 
+      const messageRows = await loadConversationMessages(user, conversationId);
       // Check if there are any messages to share
-      if (!conversationMessages || conversationMessages.length === 0) {
+      if (messageRows.length === 0) {
         throw new ShareServiceError('No messages to share', 'NO_MESSAGES');
       }
 
       const title = conversation.title || 'Untitled';
+      const messageIds = messageRows.map((row) => row.id);
+      const hydratedMessages = messageRows.map(toHydratedMessage);
 
-      const messagesForSnapshot = conversationMessages as unknown as t.IMessage[];
       const fileSnapshots = snapshotFiles
         ? await buildFileSnapshots(
-            mongoose,
             targetMessageId
-              ? getMessagesUpToTarget(messagesForSnapshot, targetMessageId)
-              : messagesForSnapshot,
+              ? getMessagesUpToTarget(hydratedMessages, targetMessageId)
+              : hydratedMessages,
             user,
           )
         : [];
 
       const shareId = nanoid();
-      const created = await SharedLink.create({
+      const id = newId();
+      await db.insert(sharedLinks).values({
+        id,
         shareId,
         conversationId,
-        messages: conversationMessages,
+        userId: user,
         title,
-        user,
+        messageIds,
         snapshotFiles,
-        ...(targetMessageId && { targetMessageId }),
-        ...(expiredAt && { expiredAt }),
-        ...(snapshotFiles && { fileSnapshots }),
+        ...(targetMessageId ? { targetMessageId } : {}),
+        ...(expiredAt ? { expiredAt } : {}),
+        ...(snapshotFiles ? { fileSnapshots } : {}),
+        tenantId: getInsertTenantId(),
       });
 
-      return { _id: created._id.toString(), shareId, conversationId, targetMessageId };
+      return { _id: id, shareId, conversationId, targetMessageId };
     } catch (error) {
       if (error instanceof ShareServiceError) {
         throw error;
@@ -839,30 +985,33 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     }
 
     try {
-      const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const share = (await SharedLink.findOne({
-        conversationId,
-        user,
-        ...activeExpirationFilter<t.ISharedLink>(),
-      })
-        .select('shareId targetMessageId snapshotFiles _id')
-        .sort({ updatedAt: -1 })
-        .lean()) as {
-        shareId?: string;
-        targetMessageId?: string;
-        snapshotFiles?: boolean;
-        _id?: import('mongoose').Types.ObjectId;
-      } | null;
+      const [share] = await getDb()
+        .select({
+          id: sharedLinks.id,
+          shareId: sharedLinks.shareId,
+          targetMessageId: sharedLinks.targetMessageId,
+          snapshotFiles: sharedLinks.snapshotFiles,
+        })
+        .from(sharedLinks)
+        .where(
+          and(
+            eq(sharedLinks.conversationId, conversationId),
+            eq(sharedLinks.userId, user),
+            activeExpiration(),
+          ),
+        )
+        .orderBy(desc(sharedLinks.updatedAt))
+        .limit(1);
 
       if (!share) {
         return { shareId: null, success: false };
       }
 
       return {
-        _id: share._id?.toString(),
+        _id: share.id,
         shareId: share.shareId || null,
-        targetMessageId: share.targetMessageId,
-        snapshotFiles: share.snapshotFiles,
+        targetMessageId: share.targetMessageId ?? undefined,
+        snapshotFiles: share.snapshotFiles ?? undefined,
         success: true,
       };
     } catch (error) {
@@ -890,69 +1039,73 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     }
 
     try {
-      const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const Message = mongoose.models.Message as SchemaWithMeiliMethods;
-      const share = (await SharedLink.findOne({ shareId, user })
-        .select('-_id -__v -user')
-        .lean()) as t.ISharedLink | null;
+      const db = getDb();
+      const [share] = await db
+        .select({
+          conversationId: sharedLinks.conversationId,
+          targetMessageId: sharedLinks.targetMessageId,
+        })
+        .from(sharedLinks)
+        .where(and(eq(sharedLinks.shareId, shareId), eq(sharedLinks.userId, user)))
+        .limit(1);
 
       if (!share) {
         throw new ShareServiceError('Share not found', 'SHARE_NOT_FOUND');
       }
 
-      const updatedMessages = await Message.find({ conversationId: share.conversationId, user })
-        .sort({ createdAt: 1 })
-        .lean();
+      const messageRows = await loadConversationMessages(user, share.conversationId);
+      const messageIds = messageRows.map((row) => row.id);
+      const hydratedMessages = messageRows.map(toHydratedMessage);
 
       const newShareId = nanoid();
       const hasNewExpiration = expiredAt instanceof Date;
-      const resolvedTargetMessageId = targetMessageId ?? share.targetMessageId;
-      const messagesForSnapshot = updatedMessages as unknown as t.IMessage[];
+      const resolvedTargetMessageId = targetMessageId ?? share.targetMessageId ?? undefined;
       const fileSnapshots = snapshotFiles
         ? await buildFileSnapshots(
-            mongoose,
             resolvedTargetMessageId
-              ? getMessagesUpToTarget(messagesForSnapshot, resolvedTargetMessageId)
-              : messagesForSnapshot,
+              ? getMessagesUpToTarget(hydratedMessages, resolvedTargetMessageId)
+              : hydratedMessages,
             user,
           )
         : [];
+
+      const set: Partial<typeof sharedLinks.$inferInsert> = {
+        messageIds,
+        shareId: newShareId,
+        snapshotFiles,
+      };
+      if (resolvedTargetMessageId) {
+        set.targetMessageId = resolvedTargetMessageId;
+      }
+      if (hasNewExpiration) {
+        set.expiredAt = expiredAt;
+      } else if (expiredAt === null) {
+        // Clear a stale expiration (Mongo `$unset: { expiredAt }`).
+        set.expiredAt = null;
+      }
       // Clear any prior snapshot when snapshotting is off so a disabled-feature
       // update can't keep serving stale file ids that the update dropped.
-      const unset = {
-        ...(expiredAt === null ? { expiredAt: 1 } : {}),
-        ...(snapshotFiles ? {} : { fileSnapshots: 1 }),
-      };
-      const update = {
-        $set: {
-          messages: updatedMessages,
-          user,
-          shareId: newShareId,
-          snapshotFiles,
-          ...(resolvedTargetMessageId && { targetMessageId: resolvedTargetMessageId }),
-          ...(hasNewExpiration && { expiredAt }),
-          ...(snapshotFiles && { fileSnapshots }),
-        },
-        ...(Object.keys(unset).length > 0 ? { $unset: unset } : {}),
-      };
+      set.fileSnapshots = snapshotFiles ? fileSnapshots : null;
 
-      const updatedShare = (await SharedLink.findOneAndUpdate({ shareId, user }, update, {
-        new: true,
-        upsert: false,
-        runValidators: true,
-      }).lean()) as t.ISharedLink | null;
+      const [updatedShare] = await db
+        .update(sharedLinks)
+        .set(set)
+        .where(and(eq(sharedLinks.shareId, shareId), eq(sharedLinks.userId, user)))
+        .returning({
+          id: sharedLinks.id,
+          conversationId: sharedLinks.conversationId,
+          targetMessageId: sharedLinks.targetMessageId,
+        });
 
       if (!updatedShare) {
         throw new ShareServiceError('Share update failed', 'SHARE_UPDATE_ERROR');
       }
 
-      anonymizeConvo(updatedShare);
-
       return {
-        _id: updatedShare._id?.toString(),
+        _id: updatedShare.id,
         shareId: newShareId,
         conversationId: updatedShare.conversationId,
-        targetMessageId: updatedShare.targetMessageId,
+        targetMessageId: updatedShare.targetMessageId ?? undefined,
       };
     } catch (error) {
       logger.error('[updateSharedLink] Error updating shared link', {
@@ -979,15 +1132,17 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     }
 
     try {
-      const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const result = await SharedLink.findOneAndDelete({ shareId, user }).lean();
+      const [deleted] = await getDb()
+        .delete(sharedLinks)
+        .where(and(eq(sharedLinks.shareId, shareId), eq(sharedLinks.userId, user)))
+        .returning({ id: sharedLinks.id });
 
-      if (!result) {
+      if (!deleted) {
         return null;
       }
 
       return {
-        _id: result._id?.toString(),
+        _id: deleted.id,
         success: true,
         shareId,
         message: 'Share deleted successfully',
@@ -1014,21 +1169,23 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     shareId: string,
     fileId: string,
   ): Promise<{ file: t.SharedFileSnapshot | null; hasSnapshots: boolean; optedOut: boolean }> {
-    const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-    const share = (await SharedLink.findOne({
-      shareId,
-      ...activeExpirationFilter<t.ISharedLink>(),
-    })
-      .select('fileSnapshots snapshotFiles')
-      .lean()) as Pick<t.ISharedLink, 'fileSnapshots' | 'snapshotFiles'> | null;
+    const [share] = await getDb()
+      .select({
+        fileSnapshots: sharedLinks.fileSnapshots,
+        snapshotFiles: sharedLinks.snapshotFiles,
+      })
+      .from(sharedLinks)
+      .where(and(eq(sharedLinks.shareId, shareId), activeExpiration()))
+      .limit(1);
 
     if (!share) {
       return { file: null, hasSnapshots: false, optedOut: false };
     }
 
-    const hasSnapshots = share.fileSnapshots !== undefined;
+    const snapshots = share.fileSnapshots as t.SharedFileSnapshot[] | null;
+    const hasSnapshots = snapshots != null;
     const optedOut = share.snapshotFiles === false;
-    const file = share.fileSnapshots?.find((snapshot) => snapshot.file_id === fileId) ?? null;
+    const file = snapshots?.find((snapshot) => snapshot.file_id === fileId) ?? null;
     return { file, hasSnapshots, optedOut };
   }
 
@@ -1042,25 +1199,28 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     fileId?: string,
   ): Promise<t.SharedFileSnapshot | t.SharedFileSnapshot[] | null> {
     try {
-      const SharedLink = mongoose.models.SharedLink as Model<t.ISharedLink>;
-      const share = (await SharedLink.findOne({
-        shareId,
-        ...activeExpirationFilter<t.ISharedLink>(),
-      })
-        .populate({ path: 'messages', select: '-_id -__v -user' })
-        .lean()) as (t.ISharedLink & { messages: t.IMessage[] }) | null;
+      const db = getDb();
+      const [share] = await db
+        .select({
+          userId: sharedLinks.userId,
+          targetMessageId: sharedLinks.targetMessageId,
+          messageIds: sharedLinks.messageIds,
+        })
+        .from(sharedLinks)
+        .where(and(eq(sharedLinks.shareId, shareId), activeExpiration()))
+        .limit(1);
 
       if (!share) {
         return null;
       }
 
-      let messages: t.IMessage[] = share.messages ?? [];
+      let messagesList = await loadMessagesByIds(share.messageIds);
       if (share.targetMessageId) {
-        messages = getMessagesUpToTarget(messages, share.targetMessageId);
+        messagesList = getMessagesUpToTarget(messagesList, share.targetMessageId);
       }
 
-      const fileSnapshots = await buildFileSnapshots(mongoose, messages, share.user);
-      await SharedLink.updateOne({ shareId }, { $set: { fileSnapshots } });
+      const fileSnapshots = await buildFileSnapshots(messagesList, share.userId ?? undefined);
+      await db.update(sharedLinks).set({ fileSnapshots }).where(eq(sharedLinks.shareId, shareId));
 
       if (fileId) {
         return fileSnapshots.find((snapshot) => snapshot.file_id === fileId) ?? null;
@@ -1075,6 +1235,88 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     }
   }
 
+  /** Resolves the conversation id of an active shared link owned by `user` (route helper). */
+  async function getSharedLinkConversationId(
+    user: string,
+    shareId: string,
+  ): Promise<string | null> {
+    const [row] = await getDb()
+      .select({ conversationId: sharedLinks.conversationId })
+      .from(sharedLinks)
+      .where(and(eq(sharedLinks.shareId, shareId), eq(sharedLinks.userId, user)))
+      .limit(1);
+    return row?.conversationId ?? null;
+  }
+
+  /** Resolves the owner user id of a shared link by its internal id (ACL resource id). */
+  async function getSharedLinkOwner(id: string): Promise<string | null> {
+    const [row] = await getDb()
+      .select({ userId: sharedLinks.userId })
+      .from(sharedLinks)
+      .where(eq(sharedLinks.id, id))
+      .limit(1);
+    return row?.userId ?? null;
+  }
+
+  /**
+   * Resolves a shared link by its internal id for the ACL self-heal path
+   * (`ensureLinkPermissions`). Returns the id plus the link's own expiration so the
+   * OWNER grant can inherit it; `expiredAt` is omitted when the link never expires.
+   */
+  async function getSharedLinkById(id: string): Promise<{ _id: string; expiredAt?: Date } | null> {
+    const [row] = await getDb()
+      .select({ id: sharedLinks.id, expiredAt: sharedLinks.expiredAt })
+      .from(sharedLinks)
+      .where(eq(sharedLinks.id, id))
+      .limit(1);
+    if (!row) {
+      return null;
+    }
+    return row.expiredAt ? { _id: row.id, expiredAt: row.expiredAt } : { _id: row.id };
+  }
+
+  /** Deletes a shared link by its internal id (grant-failure cleanup after creation). */
+  async function deleteSharedLinkById(id: string): Promise<void> {
+    await getDb().delete(sharedLinks).where(eq(sharedLinks.id, id));
+  }
+
+  /**
+   * Resolves an active shared link by its (globally unique, secret) shareId for the
+   * access middleware. Returns the internal id (the ACL resource id) and the link's
+   * tenant so the caller can run the permission check under the share's own tenant.
+   * Respects the active-expiration filter; expired links resolve to `null`.
+   */
+  async function getSharedLinkForAccess(
+    shareId: string,
+  ): Promise<{ _id: string; tenantId: string } | null> {
+    const [row] = await getDb()
+      .select({ id: sharedLinks.id, tenantId: sharedLinks.tenantId })
+      .from(sharedLinks)
+      .where(and(eq(sharedLinks.shareId, shareId), activeExpiration()))
+      .limit(1);
+    return row ? { _id: row.id, tenantId: row.tenantId } : null;
+  }
+
+  /**
+   * Propagates a shared link's expiration onto every ACL grant tied to it (owner + public),
+   * so the permission check's active-expiration filter tracks the link. A `null` clears the
+   * expiration (`SET expired_at = NULL`), mirroring the previous Mongo `$unset`.
+   */
+  async function setSharedLinkAclExpiration(
+    resourceId: string,
+    expiredAt: Date | null,
+  ): Promise<void> {
+    await getDb()
+      .update(aclEntries)
+      .set({ expiredAt })
+      .where(
+        and(
+          eq(aclEntries.resourceType, ResourceType.SHARED_LINK),
+          eq(aclEntries.resourceId, resourceId),
+        ),
+      );
+  }
+
   // Return all methods
   return {
     getSharedLink,
@@ -1087,6 +1329,12 @@ export function createShareMethods(mongoose: typeof import('mongoose')): {
     backfillSharedLinkFiles,
     deleteAllSharedLinks,
     deleteConvoSharedLink,
+    getSharedLinkConversationId,
+    getSharedLinkOwner,
+    getSharedLinkById,
+    deleteSharedLinkById,
+    getSharedLinkForAccess,
+    setSharedLinkAclExpiration,
   };
 }
 

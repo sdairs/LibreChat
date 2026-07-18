@@ -1,10 +1,8 @@
 const crypto = require('crypto');
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
 const cookieParser = require('cookie-parser');
 const { getBasePath, PENDING_STALE_MS } = require('@librechat/api');
-const { MongoMemoryServer } = require('mongodb-memory-server');
 
 function generateTestCsrfToken(flowId) {
   return crypto
@@ -167,16 +165,10 @@ jest.mock('~/server/services/Tools/mcp', () => ({
 
 describe('MCP Routes', () => {
   let app;
-  let mongoServer;
   let mcpRouter;
   let currentUser;
 
-  beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    await mongoose.connect(mongoServer.getUri());
-
-    require('~/db/models');
-
+  beforeAll(() => {
     mcpRouter = require('../mcp');
 
     app = express();
@@ -189,11 +181,6 @@ describe('MCP Routes', () => {
     });
 
     app.use('/api/mcp', mcpRouter);
-  });
-
-  afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
   });
 
   beforeEach(() => {

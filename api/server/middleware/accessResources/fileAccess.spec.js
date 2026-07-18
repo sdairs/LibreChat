@@ -1,58 +1,46 @@
-const mongoose = require('mongoose');
-const { tenantStorage } = require('@librechat/data-schemas');
-const { ResourceType, PrincipalType, PrincipalModel } = require('librechat-data-provider');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests, runAsSystem, tenantStorage } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
+const { ResourceType, PrincipalType } = require('librechat-data-provider');
 const { fileAccess } = require('./fileAccess');
-const { User, Role, AclEntry } = require('~/db/models');
-const { createAgent, createFile } = require('~/models');
+const { createAgent, createFile, grantPermission } = require('~/models');
+
+const newId = () => uuidv7();
 
 describe('fileAccess middleware', () => {
-  let mongoServer;
+  let t;
   let req, res, next;
-  let testUser, otherUser, thirdUser;
+  let testUserId, otherUserId, thirdUserId;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
+    t = await createTestDb();
+    setDbForTests(t.app);
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await mongoose.connection.dropDatabase();
+    await truncateAllTables(t);
 
-    // Create test role
-    await Role.create({
-      name: 'test-role',
-      permissions: {
-        AGENTS: {
-          USE: true,
-          CREATE: true,
-          SHARE: true,
-        },
-      },
-    });
-
-    // Create test users
-    testUser = await User.create({
+    // Create test users (real FK-backed rows — files.user_id / agents.author are real FKs).
+    testUserId = await seedUser(t.db, {
       email: 'test@example.com',
       name: 'Test User',
       username: 'testuser',
       role: 'test-role',
     });
 
-    otherUser = await User.create({
+    otherUserId = await seedUser(t.db, {
       email: 'other@example.com',
       name: 'Other User',
       username: 'otheruser',
       role: 'test-role',
     });
 
-    thirdUser = await User.create({
+    thirdUserId = await seedUser(t.db, {
       email: 'third@example.com',
       name: 'Third User',
       username: 'thirduser',
@@ -61,7 +49,7 @@ describe('fileAccess middleware', () => {
 
     // Setup request/response objects
     req = {
-      user: { id: testUser._id.toString(), role: testUser.role },
+      user: { id: testUserId, role: 'test-role' },
       params: {},
     };
     res = {
@@ -76,16 +64,17 @@ describe('fileAccess middleware', () => {
   describe('basic file access', () => {
     test('should allow access when user owns the file', async () => {
       // Create a file owned by testUser
+      const fileId = newId();
       await createFile({
-        user: testUser._id.toString(),
-        file_id: 'file_owned_by_user',
+        user: testUserId,
+        file_id: fileId,
         filepath: '/test/file.txt',
         filename: 'file.txt',
         type: 'text/plain',
-        size: 100,
+        bytes: 100,
       });
 
-      req.params.file_id = 'file_owned_by_user';
+      req.params.file_id = fileId;
       await fileAccess(req, res, next);
 
       expect(next).toHaveBeenCalled();
@@ -96,16 +85,17 @@ describe('fileAccess middleware', () => {
 
     test('should deny access when user does not own the file and no agent access', async () => {
       // Create a file owned by otherUser
+      const fileId = newId();
       await createFile({
-        user: otherUser._id.toString(),
-        file_id: 'file_owned_by_other',
+        user: otherUserId,
+        file_id: fileId,
         filepath: '/test/file.txt',
         filename: 'file.txt',
         type: 'text/plain',
-        size: 100,
+        bytes: 100,
       });
 
-      req.params.file_id = 'file_owned_by_other';
+      req.params.file_id = fileId;
       await fileAccess(req, res, next);
 
       expect(next).not.toHaveBeenCalled();
@@ -117,21 +107,25 @@ describe('fileAccess middleware', () => {
     });
 
     test('should deny access when tenant does not match even if user owns the file', async () => {
+      // A tenant-scoped file is invisible to a different tenant under RLS. Read it under
+      // `runAsSystem` (RLS inert) so the middleware's own tenant guard is the subject and still
+      // denies the mismatched tenant (conventions §8).
+      const fileId = newId();
       await tenantStorage.run({ tenantId: 'tenant-a' }, async () =>
         createFile({
-          user: testUser._id.toString(),
-          file_id: 'file_owned_by_user_other_tenant',
+          user: testUserId,
+          file_id: fileId,
           filepath: '/test/file.txt',
           filename: 'file.txt',
           type: 'text/plain',
-          size: 100,
+          bytes: 100,
           tenantId: 'tenant-a',
         }),
       );
 
       req.user.tenantId = 'tenant-b';
-      req.params.file_id = 'file_owned_by_user_other_tenant';
-      await fileAccess(req, res, next);
+      req.params.file_id = fileId;
+      await runAsSystem(() => fileAccess(req, res, next));
 
       expect(next).not.toHaveBeenCalled();
       expect(res.status).toHaveBeenCalledWith(403);
@@ -142,26 +136,27 @@ describe('fileAccess middleware', () => {
     });
 
     test('should allow tenant-scoped users to access owned legacy files without tenantId', async () => {
+      const fileId = newId();
       await createFile({
-        user: testUser._id.toString(),
-        file_id: 'legacy_file_owned_by_user',
+        user: testUserId,
+        file_id: fileId,
         filepath: '/test/legacy.txt',
         filename: 'legacy.txt',
         type: 'text/plain',
-        size: 100,
+        bytes: 100,
       });
 
       req.user.tenantId = 'tenant-b';
-      req.params.file_id = 'legacy_file_owned_by_user';
+      req.params.file_id = fileId;
       await fileAccess(req, res, next);
 
       expect(next).toHaveBeenCalled();
-      expect(req.fileAccess.file.file_id).toBe('legacy_file_owned_by_user');
+      expect(req.fileAccess.file.file_id).toBe(fileId);
       expect(res.status).not.toHaveBeenCalled();
     });
 
     test('should return 404 when file does not exist', async () => {
-      req.params.file_id = 'non_existent_file';
+      req.params.file_id = newId();
       await fileAccess(req, res, next);
 
       expect(next).not.toHaveBeenCalled();
@@ -186,7 +181,7 @@ describe('fileAccess middleware', () => {
 
     test('should return 401 when user is not authenticated', async () => {
       req.user = null;
-      req.params.file_id = 'some_file';
+      req.params.file_id = newId();
 
       await fileAccess(req, res, next);
 
@@ -200,15 +195,18 @@ describe('fileAccess middleware', () => {
   });
 
   describe('agent-based file access', () => {
+    let sharedFileId;
+
     beforeEach(async () => {
       // Create a file owned by otherUser (not testUser)
+      sharedFileId = newId();
       await createFile({
-        user: otherUser._id.toString(),
-        file_id: 'shared_file_via_agent',
+        user: otherUserId,
+        file_id: sharedFileId,
         filepath: '/test/shared.txt',
         filename: 'shared.txt',
         type: 'text/plain',
-        size: 100,
+        bytes: 100,
       });
     });
 
@@ -218,15 +216,15 @@ describe('fileAccess middleware', () => {
         name: 'Test Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: testUser._id,
+        author: testUserId,
         tool_resources: {
           file_search: {
-            file_ids: ['shared_file_via_agent'],
+            file_ids: [sharedFileId],
           },
         },
       });
 
-      req.params.file_id = 'shared_file_via_agent';
+      req.params.file_id = sharedFileId;
       await fileAccess(req, res, next);
 
       expect(next).toHaveBeenCalled();
@@ -240,26 +238,25 @@ describe('fileAccess middleware', () => {
         name: 'Shared Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
         tool_resources: {
           execute_code: {
-            file_ids: ['shared_file_via_agent'],
+            file_ids: [sharedFileId],
           },
         },
       });
 
       // Grant VIEW permission to testUser
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 1, // VIEW permission
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        1, // VIEW permission
+        otherUserId,
+      );
 
-      req.params.file_id = 'shared_file_via_agent';
+      req.params.file_id = sharedFileId;
       await fileAccess(req, res, next);
 
       expect(next).toHaveBeenCalled();
@@ -267,14 +264,17 @@ describe('fileAccess middleware', () => {
     });
 
     test('should deny cross-tenant access even when user has VIEW permission on agent with file', async () => {
+      // Tenant-scoped file plus a cross-tenant VIEW grant. Under `runAsSystem` the file is visible,
+      // so the middleware's tenant guard (not RLS) is what denies the mismatched tenant.
+      const crossTenantFileId = newId();
       await tenantStorage.run({ tenantId: 'tenant-a' }, async () =>
         createFile({
-          user: otherUser._id.toString(),
-          file_id: 'cross_tenant_shared_file',
+          user: otherUserId,
+          file_id: crossTenantFileId,
           filepath: '/test/cross-tenant.txt',
           filename: 'cross-tenant.txt',
           type: 'text/plain',
-          size: 100,
+          bytes: 100,
           tenantId: 'tenant-a',
         }),
       );
@@ -284,27 +284,26 @@ describe('fileAccess middleware', () => {
         name: 'Cross Tenant Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
         tool_resources: {
           execute_code: {
-            file_ids: ['cross_tenant_shared_file'],
+            file_ids: [crossTenantFileId],
           },
         },
       });
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 1,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        1,
+        otherUserId,
+      );
 
       req.user.tenantId = 'tenant-b';
-      req.params.file_id = 'cross_tenant_shared_file';
-      await fileAccess(req, res, next);
+      req.params.file_id = crossTenantFileId;
+      await runAsSystem(() => fileAccess(req, res, next));
 
       expect(next).not.toHaveBeenCalled();
       expect(res.status).toHaveBeenCalledWith(403);
@@ -316,25 +315,24 @@ describe('fileAccess middleware', () => {
         name: 'OCR Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
         tool_resources: {
           ocr: {
-            file_ids: ['shared_file_via_agent'],
+            file_ids: [sharedFileId],
           },
         },
       });
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 1,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        1,
+        otherUserId,
+      );
 
-      req.params.file_id = 'shared_file_via_agent';
+      req.params.file_id = sharedFileId;
       await fileAccess(req, res, next);
 
       expect(next).toHaveBeenCalled();
@@ -347,25 +345,24 @@ describe('fileAccess middleware', () => {
         name: 'Image Edit Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
         tool_resources: {
           image_edit: {
-            file_ids: ['shared_file_via_agent'],
+            file_ids: [sharedFileId],
           },
         },
       });
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 1,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent._id,
+        1,
+        otherUserId,
+      );
 
-      req.params.file_id = 'shared_file_via_agent';
+      req.params.file_id = sharedFileId;
       await fileAccess(req, res, next);
 
       expect(next).toHaveBeenCalled();
@@ -379,26 +376,25 @@ describe('fileAccess middleware', () => {
         name: 'Private Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
         tool_resources: {
           file_search: {
-            file_ids: ['shared_file_via_agent'],
+            file_ids: [sharedFileId],
           },
         },
       });
 
       // Create ACL entry for otherUser only (owner)
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: otherUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        permBits: 15, // All permissions
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        otherUserId,
+        ResourceType.AGENT,
+        agent._id,
+        15, // All permissions
+        otherUserId,
+      );
 
-      req.params.file_id = 'shared_file_via_agent';
+      req.params.file_id = sharedFileId;
       await fileAccess(req, res, next);
 
       expect(next).not.toHaveBeenCalled();
@@ -415,13 +411,14 @@ describe('fileAccess middleware', () => {
 
     test('should check ALL agents with file, not just first one', async () => {
       // Create a file owned by someone else
+      const fileId = newId();
       await createFile({
-        user: thirdUser._id.toString(),
-        file_id: 'multi_agent_file',
+        user: thirdUserId,
+        file_id: fileId,
         filepath: '/test/multi.txt',
         filename: 'multi.txt',
         type: 'text/plain',
-        size: 100,
+        bytes: 100,
       });
 
       // Create first agent (owned by otherUser, no access for testUser)
@@ -430,24 +427,23 @@ describe('fileAccess middleware', () => {
         name: 'No Access Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
         tool_resources: {
           file_search: {
-            file_ids: ['multi_agent_file'],
+            file_ids: [fileId],
           },
         },
       });
 
       // Create ACL for agent1 - only otherUser has access
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: otherUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent1._id,
-        permBits: 15,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        otherUserId,
+        ResourceType.AGENT,
+        agent1._id,
+        15,
+        otherUserId,
+      );
 
       // Create second agent (owned by the file owner, and testUser has VIEW access)
       const agent2 = await createAgent({
@@ -455,26 +451,25 @@ describe('fileAccess middleware', () => {
         name: 'Accessible Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: thirdUser._id,
+        author: thirdUserId,
         tool_resources: {
           file_search: {
-            file_ids: ['multi_agent_file'],
+            file_ids: [fileId],
           },
         },
       });
 
       // Grant testUser VIEW access to agent2
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent2._id,
-        permBits: 1, // VIEW permission
-        grantedBy: thirdUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent2._id,
+        1, // VIEW permission
+        thirdUserId,
+      );
 
-      req.params.file_id = 'multi_agent_file';
+      req.params.file_id = fileId;
       await fileAccess(req, res, next);
 
       /**
@@ -488,13 +483,14 @@ describe('fileAccess middleware', () => {
 
     test('should find file in any agent tool_resources type', async () => {
       // Create a file
+      const fileId = newId();
       await createFile({
-        user: otherUser._id.toString(),
-        file_id: 'multi_tool_file',
+        user: otherUserId,
+        file_id: fileId,
         filepath: '/test/tool.txt',
         filename: 'tool.txt',
         type: 'text/plain',
-        size: 100,
+        bytes: 100,
       });
 
       // Agent 1: file in file_search (no access for testUser)
@@ -503,10 +499,10 @@ describe('fileAccess middleware', () => {
         name: 'File Search Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
         tool_resources: {
           file_search: {
-            file_ids: ['multi_tool_file'],
+            file_ids: [fileId],
           },
         },
       });
@@ -517,23 +513,22 @@ describe('fileAccess middleware', () => {
         name: 'Execute Code Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: otherUser._id,
+        author: otherUserId,
         tool_resources: {
           execute_code: {
-            file_ids: ['multi_tool_file'],
+            file_ids: [fileId],
           },
         },
       });
 
-      await AclEntry.create({
-        principalType: PrincipalType.USER,
-        principalId: testUser._id,
-        principalModel: PrincipalModel.USER,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent2._id,
-        permBits: 1,
-        grantedBy: otherUser._id,
-      });
+      await grantPermission(
+        PrincipalType.USER,
+        testUserId,
+        ResourceType.AGENT,
+        agent2._id,
+        1,
+        otherUserId,
+      );
 
       // Agent 3: same file in ocr on the requesting user's own agent
       await createAgent({
@@ -541,15 +536,15 @@ describe('fileAccess middleware', () => {
         name: 'OCR Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: testUser._id,
+        author: testUserId,
         tool_resources: {
           ocr: {
-            file_ids: ['multi_tool_file'],
+            file_ids: [fileId],
           },
         },
       });
 
-      req.params.file_id = 'multi_tool_file';
+      req.params.file_id = fileId;
       await fileAccess(req, res, next);
 
       /**
@@ -563,13 +558,14 @@ describe('fileAccess middleware', () => {
 
   describe('edge cases', () => {
     test('should handle agent with empty tool_resources', async () => {
+      const fileId = newId();
       await createFile({
-        user: otherUser._id.toString(),
-        file_id: 'orphan_file',
+        user: otherUserId,
+        file_id: fileId,
         filepath: '/test/orphan.txt',
         filename: 'orphan.txt',
         type: 'text/plain',
-        size: 100,
+        bytes: 100,
       });
 
       // Create agent with no files in tool_resources
@@ -578,72 +574,25 @@ describe('fileAccess middleware', () => {
         name: 'Empty Resources Agent',
         provider: 'openai',
         model: 'gpt-4',
-        author: testUser._id,
+        author: testUserId,
         tool_resources: {},
       });
 
-      req.params.file_id = 'orphan_file';
+      req.params.file_id = fileId;
       await fileAccess(req, res, next);
 
       expect(next).not.toHaveBeenCalled();
       expect(res.status).toHaveBeenCalledWith(403);
     });
 
-    test('should handle agent with null tool_resources', async () => {
-      await createFile({
-        user: otherUser._id.toString(),
-        file_id: 'another_orphan_file',
-        filepath: '/test/orphan2.txt',
-        filename: 'orphan2.txt',
-        type: 'text/plain',
-        size: 100,
-      });
-
-      // Create agent with null tool_resources
-      await createAgent({
-        id: `agent_null_${Date.now()}`,
-        name: 'Null Resources Agent',
-        provider: 'openai',
-        model: 'gpt-4',
-        author: testUser._id,
-        tool_resources: null,
-      });
-
-      req.params.file_id = 'another_orphan_file';
-      await fileAccess(req, res, next);
-
-      expect(next).not.toHaveBeenCalled();
-      expect(res.status).toHaveBeenCalledWith(403);
-    });
-
-    test('should deny agent-based access when file has no owner', async () => {
-      await mongoose.models.File.collection.insertOne({
-        file_id: 'ownerless_file',
-        filepath: '/test/ownerless.txt',
-        filename: 'ownerless.txt',
-        type: 'text/plain',
-        bytes: 100,
-        object: 'file',
-      });
-
-      await createAgent({
-        id: `agent_ownerless_${Date.now()}`,
-        name: 'Ownerless File Agent',
-        provider: 'openai',
-        model: 'gpt-4',
-        author: testUser._id,
-        tool_resources: {
-          file_search: {
-            file_ids: ['ownerless_file'],
-          },
-        },
-      });
-
-      req.params.file_id = 'ownerless_file';
-      await fileAccess(req, res, next);
-
-      expect(next).not.toHaveBeenCalled();
-      expect(res.status).toHaveBeenCalledWith(403);
-    });
+    /**
+     * Two Mongo-era edge cases are unrepresentable under PG and are covered structurally instead:
+     *   1. "agent with null tool_resources" — `agents.tool_resources` is `jsonb NOT NULL DEFAULT '{}'`
+     *      (p2-schema §2d), so a null bag cannot exist; the empty-`{}` case above exercises the same
+     *      no-matching-file deny path.
+     *   2. "file with no owner" — `files.user_id` is `NOT NULL REFERENCES users(id)` (§1.7/§2d), so an
+     *      ownerless file row cannot exist; the middleware's `if (!fileOwnerId)` guard in
+     *      `checkAgentBasedFileAccess` is now dead-defensive with no reachable input to assert against.
+     */
   });
 });

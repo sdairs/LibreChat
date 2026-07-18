@@ -1,7 +1,6 @@
 import { escapeRegExp } from '@librechat/data-schemas';
 import { SystemCategories } from 'librechat-data-provider';
 import type { IPromptGroupDocument as IPromptGroup } from '@librechat/data-schemas';
-import type { Types } from 'mongoose';
 import type { PromptGroupsListResponse } from '~/types';
 
 /**
@@ -66,14 +65,15 @@ export function createEmptyPromptGroupsResponse({
  */
 export function markPublicPromptGroups(
   promptGroups: IPromptGroup[],
-  publiclyAccessibleIds: Types.ObjectId[],
+  publiclyAccessibleIds: string[],
 ): IPromptGroup[] {
   if (!promptGroups.length) {
     return [];
   }
 
+  const publicIdSet = new Set(publiclyAccessibleIds.map((id) => String(id)));
   return promptGroups.map((group) => {
-    const isPublic = publiclyAccessibleIds.some((id) => id.equals(group._id?.toString()));
+    const isPublic = publicIdSet.has(String(group._id));
     return isPublic ? ({ ...group, isPublic: true } as IPromptGroup) : group;
   });
 }
@@ -123,12 +123,12 @@ export async function filterAccessibleIdsBySharedLogic({
   publicPromptGroupIds,
   ownedPromptGroupIds,
 }: {
-  accessibleIds: Types.ObjectId[];
+  accessibleIds: string[];
   searchShared: boolean;
   searchSharedOnly: boolean;
-  publicPromptGroupIds?: Types.ObjectId[];
-  ownedPromptGroupIds?: Types.ObjectId[];
-}): Promise<Types.ObjectId[]> {
+  publicPromptGroupIds?: string[];
+  ownedPromptGroupIds?: string[];
+}): Promise<string[]> {
   const ownedIdStrings = new Set((ownedPromptGroupIds || []).map((id) => id.toString()));
 
   if (!searchShared) {

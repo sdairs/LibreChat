@@ -3,18 +3,13 @@ process.env.TENANT_ISOLATION_STRICT = 'true';
 const express = require('express');
 const request = require('supertest');
 const JSZip = require('jszip');
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
-const { tenantStorage } = require('@librechat/data-schemas');
-const {
-  SystemRoles,
-  ResourceType,
-  AccessRoleIds,
-  PrincipalType,
-  PermissionBits,
-} = require('librechat-data-provider');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests, tenantStorage } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
+const { SystemRoles, ResourceType, AccessRoleIds, PrincipalType } = require('librechat-data-provider');
 
 const TEST_TENANT = 'tenant-skills-strict';
+const OTHER_TENANT = 'tenant-skills-other';
 
 jest.mock('~/server/services/Config', () => ({
   getCachedTools: jest.fn().mockResolvedValue({}),
@@ -49,19 +44,11 @@ jest.mock('~/server/utils/getFileStrategy', () => ({
   getFileStrategy: jest.fn().mockReturnValue('local'),
 }));
 
+// Keep every DAL method real (PG-backed, RLS-enforced); only `getRoleByName` is a permissive jest fn.
 jest.mock('~/models', () => {
-  const mongoose = require('mongoose');
-  const { createMethods } = require('@librechat/data-schemas');
-  const methods = createMethods(mongoose, {
-    removeAllPermissions: async ({ resourceType, resourceId }) => {
-      const AclEntry = mongoose.models.AclEntry;
-      if (AclEntry) {
-        await AclEntry.deleteMany({ resourceType, resourceId });
-      }
-    },
-  });
+  const actual = jest.requireActual('~/models');
   return {
-    ...methods,
+    ...actual,
     getRoleByName: jest.fn(),
   };
 });
@@ -83,15 +70,12 @@ jest.mock('~/server/middleware', () => {
   };
 });
 
+const db = require('~/models');
+
 let app;
-let mongoServer;
-let Skill;
-let SkillFile;
-let AclEntry;
-let AccessRole;
-let User;
+let t;
 let testUsers;
-let testRoles;
+let ownerRoleId;
 let currentTestUser;
 let currentRequestTenantId;
 
@@ -100,9 +84,8 @@ function setTestUser(user) {
 }
 
 function toRequestUser(user) {
-  const raw = user.toObject ? user.toObject() : user;
   return {
-    ...raw,
+    ...user,
     id: user._id.toString(),
     _id: user._id,
     name: user.name,
@@ -111,22 +94,14 @@ function toRequestUser(user) {
   };
 }
 
-async function runInTenant(fn) {
-  return tenantStorage.run({ tenantId: TEST_TENANT }, fn);
+/** Runs a callback inside the given tenant's AsyncLocalStorage context (drives RLS + insert tenant). */
+async function runInTenant(tenantId, fn) {
+  return tenantStorage.run({ tenantId }, fn);
 }
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-
-  const dbModels = require('~/db/models');
-  Skill = dbModels.Skill;
-  SkillFile = dbModels.SkillFile;
-  AclEntry = dbModels.AclEntry;
-  AccessRole = dbModels.AccessRole;
-  User = dbModels.User;
-
-  await runInTenant(setupTestData);
+  t = await createTestDb();
+  setDbForTests(t.app);
 
   app = express();
   app.use(express.json());
@@ -140,50 +115,42 @@ beforeAll(async () => {
     next();
   });
 
-  currentTestUser = testUsers.owner;
   app.use('/api/skills', require('./skills'));
 });
 
-afterEach(async () => {
-  await runInTenant(async () => {
-    await Skill.deleteMany({});
-    await SkillFile.deleteMany({});
-    await AclEntry.deleteMany({});
-  });
+afterAll(async () => {
+  setDbForTests(undefined);
+  await t.drop();
+});
+
+beforeEach(async () => {
+  await truncateAllTables(t);
+  // Roles and users are seeded inside the tenant context so their `tenant_id` matches TEST_TENANT
+  // (the RLS policy is strict equality — platform-scoped `''` rows are invisible under a tenant).
+  await runInTenant(TEST_TENANT, setupTestData);
   currentTestUser = testUsers.owner;
   currentRequestTenantId = undefined;
 });
 
-afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
-  delete process.env.TENANT_ISOLATION_STRICT;
-  jest.clearAllMocks();
+afterEach(() => {
+  currentTestUser = testUsers.owner;
+  currentRequestTenantId = undefined;
 });
 
 async function setupTestData() {
-  testRoles = {
-    owner: await AccessRole.create({
-      accessRoleId: AccessRoleIds.SKILL_OWNER,
-      name: 'Owner',
-      resourceType: ResourceType.SKILL,
-      permBits:
-        PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
-      tenantId: TEST_TENANT,
-    }),
-  };
+  await db.seedDefaultRoles();
+  ownerRoleId = (await db.findRoleByIdentifier(AccessRoleIds.SKILL_OWNER))._id;
 
   testUsers = {
-    owner: await User.create({
+    owner: {
+      _id: await seedUser(t.db, { name: 'Strict Skill Owner', email: 'strict-skill-owner@test.com' }),
       name: 'Strict Skill Owner',
-      email: 'strict-skill-owner@test.com',
       role: SystemRoles.USER,
       tenantId: TEST_TENANT,
-    }),
+    },
   };
 
-  const { getRoleByName } = require('~/models');
-  getRoleByName.mockImplementation((roleName) => {
+  db.getRoleByName.mockImplementation((roleName) => {
     if (roleName === SystemRoles.USER || roleName === SystemRoles.ADMIN) {
       return {
         permissions: {
@@ -236,18 +203,15 @@ describe('Skill multipart routes under strict tenant isolation', () => {
     expect(res.body.tenantId).toBe(TEST_TENANT);
     expect(res.body._importSummary.filesSucceeded).toBe(1);
 
-    const { skill, acl, file } = await runInTenant(async () => {
-      const skill = await Skill.findOne({ name: 'strict-import' }).lean();
-      const acl = await AclEntry.findOne({
-        resourceType: ResourceType.SKILL,
-        resourceId: skill._id,
-        principalType: PrincipalType.USER,
-        principalId: testUsers.owner._id,
-      }).lean();
-      const file = await SkillFile.findOne({
-        skillId: skill._id,
-        relativePath: 'scripts/run.sh',
-      }).lean();
+    const skillId = res.body._id;
+    const { skill, acl, file } = await runInTenant(TEST_TENANT, async () => {
+      const skill = await db.getSkillById(skillId);
+      const acl = (await db.findEntriesByResource(ResourceType.SKILL, skillId)).find(
+        (e) =>
+          e.principalType === PrincipalType.USER &&
+          String(e.principalId) === testUsers.owner._id,
+      );
+      const file = await db.getSkillFileByPath(skillId, 'scripts/run.sh');
       return { skill, acl, file };
     });
 
@@ -255,7 +219,7 @@ describe('Skill multipart routes under strict tenant isolation', () => {
     expect(acl).toEqual(
       expect.objectContaining({
         tenantId: TEST_TENANT,
-        roleId: testRoles.owner._id,
+        roleId: ownerRoleId,
       }),
     );
     expect(file).toEqual(
@@ -264,12 +228,16 @@ describe('Skill multipart routes under strict tenant isolation', () => {
         relativePath: 'scripts/run.sh',
       }),
     );
+
+    // RLS isolation: the row is invisible from a different tenant's context.
+    const crossTenant = await runInTenant(OTHER_TENANT, () => db.getSkillById(skillId));
+    expect(crossTenant).toBeNull();
   });
 
   it('imports using the resolved request tenant when user tenant differs', async () => {
     currentRequestTenantId = TEST_TENANT;
     setTestUser({
-      ...testUsers.owner.toObject(),
+      ...testUsers.owner,
       tenantId: 'stale-user-tenant',
     });
 
@@ -283,9 +251,7 @@ describe('Skill multipart routes under strict tenant isolation', () => {
     expect(res.status).toBe(201);
     expect(res.body.tenantId).toBe(TEST_TENANT);
 
-    const savedSkill = await runInTenant(async () =>
-      Skill.findOne({ name: 'request-tenant' }).lean(),
-    );
+    const savedSkill = await runInTenant(TEST_TENANT, () => db.getSkillById(res.body._id));
     expect(savedSkill).toEqual(
       expect.objectContaining({
         tenantId: TEST_TENANT,
@@ -295,7 +261,7 @@ describe('Skill multipart routes under strict tenant isolation', () => {
 
   it('rejects multipart import in strict mode when the request has no tenant', async () => {
     setTestUser({
-      _id: new mongoose.Types.ObjectId(),
+      _id: uuidv7(),
       name: 'No Tenant',
       role: SystemRoles.USER,
     });
@@ -326,11 +292,8 @@ describe('Skill multipart routes under strict tenant isolation', () => {
     expect(res.status).toBe(200);
     expect(res.body.tenantId).toBe(TEST_TENANT);
 
-    const savedFile = await runInTenant(async () =>
-      SkillFile.findOne({
-        skillId: created.body._id,
-        relativePath: 'scripts/manual.sh',
-      }).lean(),
+    const savedFile = await runInTenant(TEST_TENANT, () =>
+      db.getSkillFileByPath(created.body._id, 'scripts/manual.sh'),
     );
     expect(savedFile).toEqual(
       expect.objectContaining({
@@ -346,7 +309,7 @@ describe('Skill multipart routes under strict tenant isolation', () => {
 
     currentRequestTenantId = TEST_TENANT;
     setTestUser({
-      ...testUsers.owner.toObject(),
+      ...testUsers.owner,
       tenantId: 'stale-user-tenant',
     });
 
@@ -361,11 +324,8 @@ describe('Skill multipart routes under strict tenant isolation', () => {
     expect(res.status).toBe(200);
     expect(res.body.tenantId).toBe(TEST_TENANT);
 
-    const savedFile = await runInTenant(async () =>
-      SkillFile.findOne({
-        skillId: created.body._id,
-        relativePath: 'scripts/request-tenant.sh',
-      }).lean(),
+    const savedFile = await runInTenant(TEST_TENANT, () =>
+      db.getSkillFileByPath(created.body._id, 'scripts/request-tenant.sh'),
     );
     expect(savedFile).toEqual(
       expect.objectContaining({

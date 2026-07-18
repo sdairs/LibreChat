@@ -2,21 +2,13 @@ const { Keyv } = require('keyv');
 const uap = require('ua-parser-js');
 const { logger } = require('@librechat/data-schemas');
 const { ViolationTypes } = require('librechat-data-provider');
-const { isEnabled, keyvMongo, removePorts } = require('@librechat/api');
+const { isEnabled, KeyvPostgres, removePorts } = require('@librechat/api');
 const { getLogStores } = require('~/cache');
 const denyRequest = require('./denyRequest');
 const { findUser } = require('~/models');
 
-const banCache = new Keyv({ store: keyvMongo, namespace: ViolationTypes.BAN, ttl: 0 });
+const banCache = new Keyv({ store: new KeyvPostgres(), namespace: ViolationTypes.BAN, ttl: 0 });
 const message = 'Your account has been temporarily banned due to violations of our service.';
-
-/** @returns {string} Cache key for ban lookups, prefixed for Redis or raw for MongoDB */
-const getBanCacheKey = (prefix, value, useRedis) => {
-  if (!value) {
-    return '';
-  }
-  return useRedis ? `ban_cache:${prefix}:${value}` : value;
-};
 
 /**
  * Respond to the request if the user is banned.
@@ -71,9 +63,8 @@ const checkBan = async (req, res, next = () => {}) => {
       return next();
     }
 
-    const useRedis = isEnabled(process.env.USE_REDIS);
-    const ipKey = getBanCacheKey('ip', req.ip, useRedis);
-    const userKey = getBanCacheKey('user', userId, useRedis);
+    const ipKey = req.ip || '';
+    const userKey = userId || '';
 
     const [cachedIPBan, cachedUserBan] = await Promise.all([
       ipKey ? banCache.get(ipKey) : undefined,

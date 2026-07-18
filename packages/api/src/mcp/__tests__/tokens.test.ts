@@ -1,4 +1,3 @@
-import { Types } from 'mongoose';
 import { decryptV2 } from '@librechat/data-schemas';
 import type { TokenMethods, IToken } from '@librechat/data-schemas';
 import { MCPTokenStorage } from '~/mcp/oauth/tokens';
@@ -108,7 +107,7 @@ describe('MCPTokenStorage', () => {
       ]);
 
       const mockToken: IToken = {
-        userId: new Types.ObjectId(userId),
+        userId,
         type: 'mcp_oauth_client',
         identifier: `${identifier}:client`,
         token: 'encrypted-token',
@@ -139,7 +138,7 @@ describe('MCPTokenStorage', () => {
       };
 
       const mockToken: IToken = {
-        userId: new Types.ObjectId(userId),
+        userId,
         type: 'mcp_oauth_client',
         identifier: `${identifier}:client`,
         token: 'encrypted-token',
@@ -170,7 +169,7 @@ describe('MCPTokenStorage', () => {
       };
 
       const mockToken: IToken = {
-        userId: new Types.ObjectId(userId),
+        userId,
         type: 'mcp_oauth_client',
         identifier: `${identifier}:client`,
         token: 'encrypted-token',

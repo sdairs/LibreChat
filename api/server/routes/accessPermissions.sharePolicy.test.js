@@ -2,6 +2,7 @@ jest.mock('~/models', () => ({
   getRoleByName: jest.fn(),
   findMCPServerByObjectId: jest.fn(),
   getSkillById: jest.fn(),
+  getSharedLinkOwner: jest.fn(),
 }));
 
 jest.mock('~/server/middleware', () => ({
@@ -30,7 +31,6 @@ jest.mock('~/server/controllers/PermissionsController', () => ({
 
 const express = require('express');
 const request = require('supertest');
-const mongoose = require('mongoose');
 const {
   SystemRoles,
   ResourceType,
@@ -45,12 +45,10 @@ const { updateResourcePermissions } = require('~/server/controllers/PermissionsC
 const { hasCapability } = require('~/server/middleware/roles/capabilities');
 const { canAccessResource } = require('~/server/middleware');
 const accessPermissionsRouter = require('./accessPermissions');
-const { getRoleByName } = require('~/models');
+const { getRoleByName, getSharedLinkOwner } = require('~/models');
 
 describe('Access permissions share policy', () => {
   let app;
-  const mockSharedLinkFindById = jest.fn();
-  const originalSharedLinkModel = mongoose.models.SharedLink;
 
   const resourceId = '507f1f77bcf86cd799439011';
   const sharePolicyCases = [
@@ -131,18 +129,11 @@ describe('Access permissions share policy', () => {
   };
 
   const mockSharedLinkOwner = (ownerId = 'owner-user') => {
-    mockSharedLinkFindById.mockReturnValue({
-      lean: jest.fn().mockResolvedValue({ user: ownerId }),
-    });
+    getSharedLinkOwner.mockResolvedValue(ownerId);
   };
 
   beforeEach(() => {
     jest.clearAllMocks();
-    if (mongoose.models.SharedLink) {
-      mongoose.models.SharedLink.findById = mockSharedLinkFindById;
-    } else {
-      mongoose.models.SharedLink = { findById: mockSharedLinkFindById };
-    }
     hasCapability.mockResolvedValue(false);
 
     app = express();
@@ -152,14 +143,6 @@ describe('Access permissions share policy', () => {
       next();
     });
     app.use('/api/permissions', accessPermissionsRouter);
-  });
-
-  afterAll(() => {
-    if (originalSharedLinkModel) {
-      mongoose.models.SharedLink = originalSharedLinkModel;
-    } else {
-      delete mongoose.models.SharedLink;
-    }
   });
 
   it.each(sharePolicyCases)(
@@ -277,7 +260,7 @@ describe('Access permissions share policy', () => {
     expect(response.status).toBe(400);
     expect(response.body.message).toBe('Shared link owner permissions cannot be changed');
     expect(updateResourcePermissions).not.toHaveBeenCalled();
-    expect(mockSharedLinkFindById).not.toHaveBeenCalled();
+    expect(getSharedLinkOwner).not.toHaveBeenCalled();
   });
 
   it('blocks removing the canonical shared-link owner', async () => {

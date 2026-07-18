@@ -8,6 +8,9 @@ export default {
     '^@src/(.*)$': '<rootDir>/src/$1',
     '^~/(.*)$': '<rootDir>/src/$1',
   },
+  // Boots one embedded-postgres cluster (~700ms) for the whole run and migrates a template DB.
+  globalSetup: '<rootDir>/src/testing/setup.ts',
+  globalTeardown: '<rootDir>/src/testing/teardown.ts',
   // coverageThreshold: {
   //   global: {
   //     statements: 58,

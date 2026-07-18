@@ -1,10 +1,14 @@
-import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { eq } from 'drizzle-orm';
 import { PermissionTypes, Permissions } from 'librechat-data-provider';
-import type { IRole } from '..';
+
+import type { IRole } from '~/types';
+import type { TestDb } from '~/testing';
+
+import { createTestDb, truncateAllTables } from '~/testing';
+import { tenantStorage } from '~/config/tenantContext';
+import { getDb, getInsertTenantId, setDbForTests } from '~/db';
 import { createRoleMethods } from './role';
-import { createModels } from '../models';
-import { tenantStorage } from '../config/tenantContext';
+import { roles } from '~/db/schema';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -36,8 +40,7 @@ const TENANT_A = 'tenant-aaaaaaaaaaaaaaaaaaaa';
 const TENANT_B = 'tenant-bbbbbbbbbbbbbbbbbbbb';
 const ROLE_NAME = 'EDITOR';
 
-let mongoServer: MongoMemoryServer;
-let Role: mongoose.Model<IRole>;
+let t: TestDb;
 let cache: ReturnType<typeof createMapCache>;
 let getRoleByName: ReturnType<typeof createRoleMethods>['getRoleByName'];
 
@@ -53,29 +56,30 @@ function usePromptsPermission(role: IRole | null | undefined): boolean | undefin
 
 async function seedRole(tenantId: string, useValue: boolean): Promise<void> {
   await runAs(tenantId, async () => {
-    await new Role({
-      name: ROLE_NAME,
-      permissions: { [PermissionTypes.PROMPTS]: { [Permissions.USE]: useValue } },
-    }).save();
+    await getDb()
+      .insert(roles)
+      .values({
+        name: ROLE_NAME,
+        permissions: { [PermissionTypes.PROMPTS]: { [Permissions.USE]: useValue } },
+        tenantId: getInsertTenantId(),
+      });
   });
 }
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  createModels(mongoose);
-  Role = mongoose.models.Role as mongoose.Model<IRole>;
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await Role.deleteMany({});
+  await truncateAllTables(t);
   cache = createMapCache();
-  const methods = createRoleMethods(mongoose, { getCache: () => cache });
+  const methods = createRoleMethods({ getCache: () => cache });
   getRoleByName = methods.getRoleByName;
 });
 
@@ -113,29 +117,31 @@ describe('getRoleByName cache is scoped to the active tenant', () => {
     const first = await runAs(TENANT_A, () => getRoleByName(ROLE_NAME));
     expect(usePromptsPermission(first)).toBe(true);
 
-    const findOneSpy = jest.spyOn(Role, 'findOne');
+    // Mutate the underlying row: a cache hit must return the original (stale) value.
+    await runAs(TENANT_A, () =>
+      getDb()
+        .update(roles)
+        .set({ permissions: { [PermissionTypes.PROMPTS]: { [Permissions.USE]: false } } })
+        .where(eq(roles.name, ROLE_NAME)),
+    );
+
     const second = await runAs(TENANT_A, () => getRoleByName(ROLE_NAME));
     expect(usePromptsPermission(second)).toBe(true);
-    expect(findOneSpy).not.toHaveBeenCalled();
-    findOneSpy.mockRestore();
   });
 
   it('uses the unscoped key when no tenant context is active (single-tenant)', async () => {
-    const previousDefault = process.env.DEFAULT_TENANT_ID;
-    delete process.env.DEFAULT_TENANT_ID;
-    try {
-      await seedRole(TENANT_A, true);
+    // A base role (no tenant context → tenant_id '') is visible to a context-less read.
+    await getDb()
+      .insert(roles)
+      .values({
+        name: ROLE_NAME,
+        permissions: { [PermissionTypes.PROMPTS]: { [Permissions.USE]: true } },
+        tenantId: getInsertTenantId(),
+      });
 
-      const role = await getRoleByName(ROLE_NAME);
-      expect(usePromptsPermission(role)).toBe(true);
-      expect(cache.store.has(ROLE_NAME)).toBe(true);
-      expect(cache.store.has(`${ROLE_NAME}:${TENANT_A}`)).toBe(false);
-    } finally {
-      if (previousDefault === undefined) {
-        delete process.env.DEFAULT_TENANT_ID;
-      } else {
-        process.env.DEFAULT_TENANT_ID = previousDefault;
-      }
-    }
+    const role = await getRoleByName(ROLE_NAME);
+    expect(usePromptsPermission(role)).toBe(true);
+    expect(cache.store.has(ROLE_NAME)).toBe(true);
+    expect(cache.store.has(`${ROLE_NAME}:${TENANT_A}`)).toBe(false);
   });
 });

@@ -2,7 +2,7 @@ const { isEnabled } = require('@librechat/api');
 const { Time, CacheKeys } = require('librechat-data-provider');
 const getLogStores = require('./getLogStores');
 
-const { USE_REDIS, LIMIT_CONCURRENT_MESSAGES } = process.env ?? {};
+const { LIMIT_CONCURRENT_MESSAGES } = process.env ?? {};
 
 /**
  * Clear or decrement pending requests from the cache.
@@ -36,7 +36,7 @@ const clearPendingReq = async ({ userId, cache: _cache }) => {
     return;
   }
 
-  const key = `${isEnabled(USE_REDIS) ? namespace : ''}:${userId ?? ''}`;
+  const key = `:${userId ?? ''}`;
   const currentReq = +((await cache.get(key)) ?? 0);
 
   if (currentReq && currentReq >= 1) {

@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 import { EventEmitter } from 'events';
 import { MAX_AUDIT_EXPORT_ROWS, MAX_AUDIT_VERIFY_ROWS } from '@librechat/data-schemas';
 import type {
@@ -16,17 +16,18 @@ jest.mock('@librechat/data-schemas', () => ({
   logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() },
 }));
 
-const validObjectId = new Types.ObjectId().toString();
+/** An audit entry id is its 1-based per-chain `seq` (see the ClickHouse audit log). */
+const validAuditId = '1';
 
 function mockEntry(overrides: Partial<AdminAuditLogEntry> = {}): AdminAuditLogEntry {
   return {
-    id: new Types.ObjectId().toString(),
+    id: validAuditId,
     schemaVersion: 1,
     category: 'grant',
     action: 'grant.assigned',
     outcome: 'success',
     severity: 'warning',
-    actor: { type: 'user', id: new Types.ObjectId().toString(), name: 'Alice Admin' },
+    actor: { type: 'user', id: new ObjectId().toString(), name: 'Alice Admin' },
     target: { type: 'role', id: 'ADMIN', name: 'ADMIN' },
     metadata: { capability: 'manage:users' },
     context: { ip: '10.0.0.1', requestId: 'req-1' },
@@ -54,14 +55,14 @@ function createReqRes(
   overrides: {
     params?: Record<string, string>;
     query?: Record<string, string | string[]>;
-    user?: { _id?: Types.ObjectId; id?: string; role?: string; tenantId?: string } | undefined;
+    user?: { _id?: ObjectId; id?: string; role?: string; tenantId?: string } | undefined;
   } = {},
 ) {
   const req = {
     params: overrides.params ?? {},
     query: overrides.query ?? {},
     body: {},
-    user: 'user' in overrides ? overrides.user : { _id: new Types.ObjectId(), role: 'admin' },
+    user: 'user' in overrides ? overrides.user : { _id: new ObjectId(), role: 'admin' },
   } as unknown as ServerRequest;
 
   const emitter = new EventEmitter();
@@ -97,7 +98,7 @@ interface CsvCaptureContext {
 function createCsvContext(
   overrides: {
     query?: Record<string, string | string[]>;
-    user?: { _id?: Types.ObjectId; id?: string; role?: string; tenantId?: string } | undefined;
+    user?: { _id?: ObjectId; id?: string; role?: string; tenantId?: string } | undefined;
     writeReturns?: boolean;
   } = {},
 ): CsvCaptureContext {
@@ -124,7 +125,7 @@ function createCsvContext(
     params: {},
     query: overrides.query ?? {},
     body: {},
-    user: 'user' in overrides ? overrides.user : { _id: new Types.ObjectId(), role: 'admin' },
+    user: 'user' in overrides ? overrides.user : { _id: new ObjectId(), role: 'admin' },
     removeListener: reqEmitter.removeListener.bind(reqEmitter),
   }) as unknown as ServerRequest;
 
@@ -291,7 +292,7 @@ describe('createAdminAuditLogHandlers', () => {
         params: {},
         query: { tenantId: 'forged-tenant' },
         body: {},
-        user: { _id: new Types.ObjectId(), role: 'admin', tenantId: 'real-tenant' },
+        user: { _id: new ObjectId(), role: 'admin', tenantId: 'real-tenant' },
       } as unknown as ServerRequest;
       const json = jest.fn();
       const res = { status: jest.fn().mockReturnValue({ json }), json } as unknown as Response;
@@ -313,12 +314,12 @@ describe('createAdminAuditLogHandlers', () => {
   describe('getAuditLogEntry', () => {
     it('returns 401 when unauthenticated', async () => {
       const handlers = createAdminAuditLogHandlers(createDeps());
-      const { req, res, status } = createReqRes({ user: undefined, params: { id: validObjectId } });
+      const { req, res, status } = createReqRes({ user: undefined, params: { id: validAuditId } });
       await handlers.getAuditLogEntry(req, res);
       expect(status).toHaveBeenCalledWith(401);
     });
 
-    it('returns 400 for a non-ObjectId id', async () => {
+    it('returns 400 for a non-numeric id', async () => {
       const handlers = createAdminAuditLogHandlers(createDeps());
       const { req, res, status } = createReqRes({ params: { id: 'nope' } });
       await handlers.getAuditLogEntry(req, res);
@@ -327,7 +328,7 @@ describe('createAdminAuditLogHandlers', () => {
 
     it('returns 404 when not found', async () => {
       const handlers = createAdminAuditLogHandlers(createDeps());
-      const { req, res, status } = createReqRes({ params: { id: validObjectId } });
+      const { req, res, status } = createReqRes({ params: { id: validAuditId } });
       await handlers.getAuditLogEntry(req, res);
       expect(status).toHaveBeenCalledWith(404);
     });
@@ -336,7 +337,7 @@ describe('createAdminAuditLogHandlers', () => {
       const entry = mockEntry();
       const deps = createDeps({ findAuditLogEntry: jest.fn().mockResolvedValue(entry) });
       const handlers = createAdminAuditLogHandlers(deps);
-      const { req, res, status, json } = createReqRes({ params: { id: validObjectId } });
+      const { req, res, status, json } = createReqRes({ params: { id: validAuditId } });
       await handlers.getAuditLogEntry(req, res);
       expect(status).toHaveBeenCalledWith(200);
       expect(json).toHaveBeenCalledWith({ entry });
@@ -356,7 +357,7 @@ describe('createAdminAuditLogHandlers', () => {
       const deps = createDeps({ verifyAuditChain: jest.fn().mockResolvedValue(verification) });
       const handlers = createAdminAuditLogHandlers(deps);
       const { req, res, status, json } = createReqRes({
-        user: { _id: new Types.ObjectId(), role: 'admin', tenantId: 'real-tenant' },
+        user: { _id: new ObjectId(), role: 'admin', tenantId: 'real-tenant' },
       });
       await handlers.verifyAuditLog(req, res);
       expect((deps.verifyAuditChain as jest.Mock).mock.calls[0][0]).toBe('real-tenant');

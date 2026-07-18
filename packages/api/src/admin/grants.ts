@@ -14,7 +14,6 @@ import type {
   SystemCapability,
 } from '@librechat/data-schemas';
 import type { Response } from 'express';
-import type { Types } from 'mongoose';
 import type { ResolvedPrincipal } from '~/types/principal';
 import type { ServerRequest } from '~/types/http';
 import { parsePagination } from './pagination';
@@ -39,23 +38,23 @@ export interface AdminGrantsDeps {
   }) => Promise<number>;
   getCapabilitiesForPrincipal: (params: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
+    principalId: string;
     tenantId?: string;
   }) => Promise<ISystemGrant[]>;
   getCapabilitiesForPrincipals: (params: {
-    principals: Array<{ principalType: PrincipalType; principalId: string | Types.ObjectId }>;
+    principals: Array<{ principalType: PrincipalType; principalId: string }>;
     tenantId?: string;
   }) => Promise<ISystemGrant[]>;
   grantCapability: (params: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
+    principalId: string;
     capability: SystemCapability;
     tenantId?: string;
-    grantedBy?: string | Types.ObjectId;
+    grantedBy?: string;
   }) => Promise<{ grant: ISystemGrant | null; created: boolean }>;
   revokeCapability: (params: {
     principalType: PrincipalType;
-    principalId: string | Types.ObjectId;
+    principalId: string;
     capability: SystemCapability;
     tenantId?: string;
   }) => Promise<{ deletedCount: number }>;
@@ -296,8 +295,7 @@ export function createAdminGrantsHandlers(deps: AdminGrantsDeps): {
       const { tenantId } = user;
       const principals = await resolvePrincipals(user);
       const filteredPrincipals = principals.filter(
-        (p): p is ResolvedPrincipal & { principalId: string | Types.ObjectId } =>
-          p.principalId != null,
+        (p): p is ResolvedPrincipal & { principalId: string } => p.principalId != null,
       );
 
       if (!filteredPrincipals.length) {

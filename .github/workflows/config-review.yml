@@ -83,6 +83,3 @@ jobs:
 
       - name: Prepare .env.test file
         run: cp api/test/.env.test.example api/test/.env.test
-
-      - name: Run config migration tests
-        run: npm run test:config

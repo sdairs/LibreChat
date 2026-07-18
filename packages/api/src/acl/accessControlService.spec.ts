@@ -1,10 +1,11 @@
-import mongoose, { Types, Model } from 'mongoose';
-import { createModels, createMethods, RoleBits } from '@librechat/data-schemas';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { v7 as uuidv7 } from 'uuid';
+import { setDbForTests, createMethods, RoleBits } from '@librechat/data-schemas';
 import { ResourceType, AccessRoleIds, PrincipalType } from 'librechat-data-provider';
+import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
 import { AccessControlService } from './accessControlService';
 
-// Mock the logger
+// Mock only the logger; every other export (setDbForTests, createMethods, …) stays real so the
+// injected test DB and the method code share one module instance (p2-conventions §7).
 jest.mock('@librechat/data-schemas', () => ({
   ...jest.requireActual('@librechat/data-schemas'),
   logger: {
@@ -15,8 +16,14 @@ jest.mock('@librechat/data-schemas', () => ({
   },
 }));
 
-let mongoServer: MongoMemoryServer;
-let AclEntry: Model<unknown>;
+const newId = (): string => uuidv7();
+
+// The published `./testing` subpath ships no `.d.ts` (db types are excluded from the dist surface),
+// so `createTestDb`'s handle loses the opaque `DbTestHandle` brand that `setDbForTests` expects.
+// Bridge the two views with one widening assertion (dist-types gap — reported for the harness agent).
+const injectTestDb = setDbForTests as (handle: unknown) => void;
+
+let t: Awaited<ReturnType<typeof createTestDb>>;
 let service: AccessControlService;
 let dbMethods: ReturnType<typeof createMethods>;
 
@@ -24,23 +31,16 @@ let dbMethods: ReturnType<typeof createMethods>;
 const mockGetUserPrincipals = jest.fn();
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const mongoUri = mongoServer.getUri();
-  await mongoose.connect(mongoUri);
+  t = await createTestDb();
+  injectTestDb(t.app);
 
-  // Initialize all models
-  createModels(mongoose);
-
-  AclEntry = mongoose.models.AclEntry;
-
-  // Create methods and seed default roles
-  dbMethods = createMethods(mongoose);
-  await dbMethods.seedDefaultRoles();
+  // Default-role seeding happens per-test after truncation (see beforeEach).
+  dbMethods = createMethods();
 
   // Create service instance
-  service = new AccessControlService(mongoose);
+  service = new AccessControlService();
 
-  // Mock getUserPrincipals in the dbMethods
+  // Mock getUserPrincipals in the service's dbMethods
   const originalMethods = service['_dbMethods'];
   service['_dbMethods'] = {
     ...originalMethods,
@@ -49,22 +49,28 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  injectTestDb(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  // Clear test data but keep seeded roles
-  await AclEntry.deleteMany({});
+  // Clean slate, then re-seed the default access roles the service resolves by id.
+  await truncateAllTables(t);
+  await dbMethods.seedDefaultRoles();
   mockGetUserPrincipals.mockReset();
 });
 
 describe('AccessControlService', () => {
   // Common test data
-  const userId = new Types.ObjectId();
-  const groupId = new Types.ObjectId();
-  const resourceId = new Types.ObjectId();
-  const grantedById = new Types.ObjectId();
+  const userId = newId();
+  const groupId = newId();
+  const resourceId = newId();
+  const grantedById = newId();
+
+  // `grantedBy` references a real users row (acl_entries.granted_by FK, SET NULL).
+  beforeEach(async () => {
+    await seedUser(t.db, { id: grantedById });
+  });
 
   describe('grantPermission', () => {
     describe('validation', () => {
@@ -306,21 +312,16 @@ describe('AccessControlService', () => {
         expect(updated!.permBits).toBe(RoleBits.EDITOR);
 
         // Verify there's only one entry
-        const entries = await AclEntry.find({
-          principalType: PrincipalType.USER,
-          principalId: userId,
-          resourceType: ResourceType.AGENT,
-          resourceId,
-        });
+        const entries = await dbMethods.findEntriesByResource(ResourceType.AGENT, resourceId);
         expect(entries).toHaveLength(1);
       });
     });
   });
 
   describe('findAccessibleResources', () => {
-    const resource1 = new Types.ObjectId();
-    const resource2 = new Types.ObjectId();
-    const resource3 = new Types.ObjectId();
+    const resource1 = newId();
+    const resource2 = newId();
+    const resource3 = newId();
 
     beforeEach(async () => {
       // User can view resource 1
@@ -475,9 +476,9 @@ describe('AccessControlService', () => {
   });
 
   describe('findPubliclyAccessibleResources', () => {
-    const publicResource1 = new Types.ObjectId();
-    const publicResource2 = new Types.ObjectId();
-    const privateResource = new Types.ObjectId();
+    const publicResource1 = newId();
+    const publicResource2 = newId();
+    const privateResource = newId();
 
     beforeEach(async () => {
       // Public can view resource 1
@@ -568,9 +569,9 @@ describe('AccessControlService', () => {
   });
 
   describe('getResourcePermissionsMap', () => {
-    const resource1 = new Types.ObjectId();
-    const resource2 = new Types.ObjectId();
-    const resource3 = new Types.ObjectId();
+    const resource1 = newId();
+    const resource2 = newId();
+    const resource3 = newId();
 
     beforeEach(async () => {
       // User has VIEW on resource1
@@ -693,7 +694,7 @@ describe('AccessControlService', () => {
   });
 
   describe('removeAllPermissions', () => {
-    const resourceToDelete = new Types.ObjectId();
+    const resourceToDelete = newId();
 
     beforeEach(async () => {
       // Grant multiple permissions to the resource
@@ -748,10 +749,9 @@ describe('AccessControlService', () => {
     describe('cleanup', () => {
       test('should delete all permissions for a resource', async () => {
         // Verify permissions exist
-        const beforeCount = await AclEntry.countDocuments({
-          resourceType: ResourceType.AGENT,
-          resourceId: resourceToDelete,
-        });
+        const beforeCount = (
+          await dbMethods.findEntriesByResource(ResourceType.AGENT, resourceToDelete)
+        ).length;
         expect(beforeCount).toBe(3);
 
         const result = await service.removeAllPermissions({
@@ -763,15 +763,14 @@ describe('AccessControlService', () => {
         expect(result.deletedCount).toBe(3);
 
         // Verify permissions are deleted
-        const afterCount = await AclEntry.countDocuments({
-          resourceType: ResourceType.AGENT,
-          resourceId: resourceToDelete,
-        });
+        const afterCount = (
+          await dbMethods.findEntriesByResource(ResourceType.AGENT, resourceToDelete)
+        ).length;
         expect(afterCount).toBe(0);
       });
 
       test('should return result even when no permissions existed', async () => {
-        const newResourceId = new Types.ObjectId();
+        const newResourceId = newId();
 
         const result = await service.removeAllPermissions({
           resourceType: ResourceType.AGENT,
@@ -783,7 +782,7 @@ describe('AccessControlService', () => {
       });
 
       test('should not affect other resources permissions', async () => {
-        const otherResource = new Types.ObjectId();
+        const otherResource = newId();
 
         // Grant permission to another resource
         await service.grantPermission({
@@ -801,18 +800,17 @@ describe('AccessControlService', () => {
         });
 
         // Verify other resource still has permissions
-        const otherResourcePerms = await AclEntry.countDocuments({
-          resourceType: ResourceType.AGENT,
-          resourceId: otherResource,
-        });
+        const otherResourcePerms = (
+          await dbMethods.findEntriesByResource(ResourceType.AGENT, otherResource)
+        ).length;
         expect(otherResourcePerms).toBe(1);
       });
     });
   });
 
   describe('hasPublicAccess', () => {
-    const publicResource = new Types.ObjectId();
-    const privateResource = new Types.ObjectId();
+    const publicResource = newId();
+    const privateResource = newId();
 
     beforeEach(async () => {
       await service.grantPermission({
@@ -856,7 +854,7 @@ describe('AccessControlService', () => {
     test('should return false for non-existent resource', async () => {
       const result = await service.hasPublicAccess({
         resourceType: ResourceType.AGENT,
-        resourceId: new Types.ObjectId(),
+        resourceId: newId(),
       });
       expect(result).toBe(false);
     });
@@ -871,8 +869,8 @@ describe('AccessControlService', () => {
   });
 
   describe('checkPermission', () => {
-    const testResource = new Types.ObjectId();
-    const groupResource = new Types.ObjectId();
+    const testResource = newId();
+    const groupResource = newId();
 
     beforeEach(async () => {
       // User has VIEW on testResource
@@ -1000,7 +998,7 @@ describe('AccessControlService', () => {
         const hasPermission = await service.checkPermission({
           userId: userId.toString(),
           resourceType: ResourceType.AGENT,
-          resourceId: new Types.ObjectId(),
+          resourceId: newId(),
           requiredPermission: 1,
         });
 
@@ -1030,7 +1028,7 @@ describe('AccessControlService', () => {
 
     describe('public access', () => {
       test('should check permission for public access', async () => {
-        const publicResource = new Types.ObjectId();
+        const publicResource = newId();
 
         await service.grantPermission({
           principalType: PrincipalType.PUBLIC,

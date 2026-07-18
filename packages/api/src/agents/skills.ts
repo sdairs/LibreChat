@@ -5,7 +5,6 @@ import { formatSkillCatalog, SkillToolDefinition } from '@librechat/agents';
 import type { LCToolRegistry, LCTool, InjectedMessage } from '@librechat/agents';
 import type { BaseMessage } from '@librechat/agents/langchain/messages';
 import type { Agent } from 'librechat-data-provider';
-import type { Types } from 'mongoose';
 import type { InitializeAgentDbMethods } from './initialize';
 import { registerCodeExecutionTools } from './tools';
 import { logAxiosError } from '~/utils';
@@ -127,9 +126,9 @@ export function isSkillPrimeMessage(msg: unknown): boolean {
  * is enforced uniformly.
  */
 export function scopeSkillIds(
-  accessibleSkillIds: Types.ObjectId[],
+  accessibleSkillIds: string[],
   agentSkills: string[] | null | undefined,
-): Types.ObjectId[] {
+): string[] {
   if (agentSkills == null) {
     return accessibleSkillIds;
   }
@@ -151,7 +150,7 @@ export interface ResolveModelSpecSkillIdsParams {
   /** Skill names configured on a model spec. */
   names: string[];
   /** Full VIEW-accessible skill IDs for this user before model-spec scoping. */
-  accessibleSkillIds: Types.ObjectId[];
+  accessibleSkillIds: string[];
   /** DB lookup: name → skill doc constrained to the user's accessible IDs. */
   getSkillByName?: InitializeAgentDbMethods['getSkillByName'];
 }
@@ -166,7 +165,7 @@ export async function resolveModelSpecSkillIds({
   names,
   accessibleSkillIds,
   getSkillByName,
-}: ResolveModelSpecSkillIdsParams): Promise<Types.ObjectId[]> {
+}: ResolveModelSpecSkillIdsParams): Promise<string[]> {
   if (!names.length || accessibleSkillIds.length === 0 || !getSkillByName) {
     return [];
   }
@@ -193,7 +192,7 @@ export async function resolveModelSpecSkillIds({
     boundedNames = uniqueNames.slice(0, MAX_MODEL_SPEC_SKILLS);
   }
 
-  const resolved: Array<Types.ObjectId | null> = [];
+  const resolved: Array<string | null> = [];
   for (const name of boundedNames) {
     try {
       const skill = await getSkillByName(name, accessibleSkillIds, {
@@ -217,7 +216,7 @@ export async function resolveModelSpecSkillIds({
   }
 
   const seenIds = new Set<string>();
-  return resolved.filter((id): id is Types.ObjectId => {
+  return resolved.filter((id): id is string => {
     if (!id) {
       return false;
     }
@@ -234,7 +233,7 @@ export interface ResolveAgentScopedSkillIdsParams {
   /** Agent being initialized. Reads `id`, `skills`, and `skills_enabled`. */
   agent: Pick<Agent, 'id' | 'skills' | 'skills_enabled'>;
   /** Full set of skill IDs the user can VIEW (pre-scoped by ACL). */
-  accessibleSkillIds: Types.ObjectId[];
+  accessibleSkillIds: string[];
   /** Admin capability: `AgentCapabilities.skills` on the agents endpoint. */
   skillsCapabilityEnabled: boolean;
   /** Per-conversation skills badge toggle (`req.body.ephemeralAgent.skills`). */
@@ -259,9 +258,7 @@ export interface ResolveAgentScopedSkillIdsParams {
  * would fall through to the "full catalog" branch of `scopeSkillIds`,
  * exposing the skill tool on runs where the author never opted in.
  */
-export function resolveAgentScopedSkillIds(
-  params: ResolveAgentScopedSkillIdsParams,
-): Types.ObjectId[] {
+export function resolveAgentScopedSkillIds(params: ResolveAgentScopedSkillIdsParams): string[] {
   const { agent, accessibleSkillIds, skillsCapabilityEnabled, ephemeralSkillsToggle } = params;
   if (!skillsCapabilityEnabled || accessibleSkillIds.length === 0) {
     return [];
@@ -291,7 +288,7 @@ export function resolveAgentScopedSkillIds(
 
 export interface ResolveSkillActiveParams {
   /** Skill being evaluated. Only `_id` and `author` matter for resolution. */
-  skill: { _id: Types.ObjectId | string; author: Types.ObjectId | string; deployment?: boolean };
+  skill: { _id: string; author: string; deployment?: boolean };
   /** Per-user overrides: `{ [skillId]: boolean }`. Missing entries use the default. */
   skillStates?: Record<string, boolean>;
   /** Current user ID. When absent, the function fails closed for all non-overridden skills. */
@@ -329,7 +326,7 @@ export interface InjectSkillCatalogParams {
   agent: Agent;
   toolDefinitions: LCTool[] | undefined;
   toolRegistry: LCToolRegistry | undefined;
-  accessibleSkillIds: Types.ObjectId[];
+  accessibleSkillIds: string[];
   contextWindowTokens: number;
   listSkillsByAccess: InitializeAgentDbMethods['listSkillsByAccess'];
   /** When true, registers bash_tool alongside skill + read_file. */
@@ -358,7 +355,7 @@ export interface InjectSkillCatalogResult {
    * skills are still excluded — explicit user opt-out shouldn't be
    * resolvable.
    */
-  activeSkillIds: Types.ObjectId[];
+  activeSkillIds: string[];
   /**
    * Names of skills the runtime can resolve, mirroring `activeSkillIds`.
    * Surfaced so host-side handlers (e.g. `read_file`) can decide whether a
@@ -632,13 +629,13 @@ export interface ResolveManualSkillsParams {
    */
   getSkillByName: (
     name: string,
-    accessibleIds: Types.ObjectId[],
+    accessibleIds: string[],
     options?: { preferUserInvocable?: boolean; preferModelInvocable?: boolean },
   ) => Promise<{
-    _id: Types.ObjectId;
+    _id: string;
     name: string;
     body: string;
-    author: Types.ObjectId | string;
+    author: string;
     deployment?: boolean;
     /**
      * Skill-declared tool allowlist, forwarded verbatim from the skill doc.
@@ -655,7 +652,7 @@ export interface ResolveManualSkillsParams {
     userInvocable?: boolean;
   } | null>;
   /** ACL-accessible skill IDs for this user (already scoped by `scopeSkillIds`). */
-  accessibleSkillIds: Types.ObjectId[];
+  accessibleSkillIds: string[];
   /** Current user ID — required for ownership-based active-state defaults. */
   userId?: string;
   /** Per-user skill active/inactive overrides. */
@@ -681,7 +678,7 @@ export interface ResolvedSkillPrime {
    * cause the model's reads to hit files from a different skill than the
    * body it sees).
    */
-  _id: Types.ObjectId;
+  _id: string;
   name: string;
   body: string;
   /**
@@ -850,15 +847,15 @@ export interface ResolveAlwaysApplySkillsParams {
    * the prime catalog.
    */
   listAlwaysApplySkills: (params: {
-    accessibleIds: Types.ObjectId[];
+    accessibleIds: string[];
     limit: number;
     cursor?: string | null;
   }) => Promise<{
     skills: Array<{
-      _id: Types.ObjectId;
+      _id: string;
       name: string;
       body: string;
-      author: Types.ObjectId | string;
+      author: string;
       allowedTools?: string[];
       deployment?: boolean;
     }>;
@@ -866,7 +863,7 @@ export interface ResolveAlwaysApplySkillsParams {
     after?: string | null;
   }>;
   /** ACL-accessible skill IDs for this user (already scoped by `scopeSkillIds`). */
-  accessibleSkillIds: Types.ObjectId[];
+  accessibleSkillIds: string[];
   /** Current user ID — required for ownership-based active-state defaults. */
   userId?: string;
   /** Per-user skill active/inactive overrides. */

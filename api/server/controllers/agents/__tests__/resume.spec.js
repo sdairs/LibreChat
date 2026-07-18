@@ -2,7 +2,7 @@
  * Integration tests for the HITL resume controller (POST /agents/chat/resume).
  *
  * Drives the real `ResumeAgentController` end-to-end over supertest with the SDK
- * run, durable checkpointer, Mongo, and concurrency cache mocked out. The pure
+ * run, durable checkpointer, Postgres, and concurrency cache mocked out. The pure
  * decision/liveness helpers (`isPendingActionStale`, `mapToolApprovalResolutions`,
  * `findUndecidedToolCalls`, `findDisallowedDecisions`, `buildAbortedResponseMetadata`,
  * `sanitizeMessageForTransmit`) run for real via `requireActual`, so the test
@@ -218,7 +218,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
     app.use((req, _res, next) => {
       req.user = { id: USER_ID, tenantId: TENANT_ID };
       req.config = {
-        endpoints: { agents: { checkpointer: { type: 'mongo' } } },
+        endpoints: { agents: { checkpointer: { type: 'postgres' } } },
         interfaceConfig: {},
       };
       next();
@@ -571,7 +571,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       // try/finally — a store error here must still release the slot or a retry of the
       // still-paused approval gets spuriously 429'd until the counter TTL expires.
       mockGenerationJobManager.getJob.mockResolvedValue(makeToolApprovalJob());
-      mockGenerationJobManager.approvals.resolve.mockRejectedValue(new Error('redis down'));
+      mockGenerationJobManager.approvals.resolve.mockRejectedValue(new Error('store error'));
       const res = await post(approveBody());
       expect(res.status).toBe(500);
       expect(mockDecrementPendingRequest).toHaveBeenCalledWith(USER_ID);
@@ -733,7 +733,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       expect(typeof finalEvent.title).toBe('string');
 
       expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID);
-      expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(CONVO_ID, { type: 'mongo' });
+      expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(CONVO_ID, { type: 'postgres' });
       expect(mockDecrementPendingRequest).toHaveBeenCalledWith(USER_ID);
       expect(mockDisposeClient).toHaveBeenCalledTimes(1);
     });
@@ -1097,7 +1097,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
 
       expect(mockGenerationJobManager.emitError).toHaveBeenCalledWith(CONVO_ID, 'boom');
       expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, 'boom');
-      expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(CONVO_ID, { type: 'mongo' });
+      expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(CONVO_ID, { type: 'postgres' });
       expect(mockDecrementPendingRequest).toHaveBeenCalledWith(USER_ID);
       expect(mockSaveMessage).not.toHaveBeenCalled();
     });

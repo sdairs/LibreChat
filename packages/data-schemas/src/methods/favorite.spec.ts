@@ -1,34 +1,49 @@
-import mongoose from 'mongoose';
-import { logger, createModels } from '..';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { eq } from 'drizzle-orm';
+
+import type { TestDb } from '~/testing';
+
 import { createToolFavoriteMethods, MAX_TOOL_FAVORITES } from './favorite';
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
+import { favorites } from '~/db/schema';
 
-logger.silent = true;
+jest.mock('~/config/winston', () => ({
+  error: jest.fn(),
+  warn: jest.fn(),
+  info: jest.fn(),
+  debug: jest.fn(),
+}));
 
-let ToolFavorite: mongoose.Model<unknown>;
+let t: TestDb;
 let methods: ReturnType<typeof createToolFavoriteMethods>;
-let mongoServer: MongoMemoryServer;
-
-const userA = new mongoose.Types.ObjectId().toString();
-const userB = new mongoose.Types.ObjectId().toString();
+let userA: string;
+let userB: string;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  createModels(mongoose);
-  ToolFavorite = mongoose.models.ToolFavorite;
-  await ToolFavorite.syncIndexes();
-  methods = createToolFavoriteMethods(mongoose);
+  t = await createTestDb();
+  setDbForTests(t.app);
+  methods = createToolFavoriteMethods();
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await ToolFavorite.deleteMany({});
+  await truncateAllTables(t);
+  userA = await seedUser(t.db);
+  userB = await seedUser(t.db);
 });
+
+/** Counts favorite rows for a user (bypassing the DAL). */
+async function countFavorites(uid: string): Promise<number> {
+  const rows = await t.db
+    .select({ id: favorites.id })
+    .from(favorites)
+    .where(eq(favorites.userId, uid));
+  return rows.length;
+}
 
 describe('addToolFavorite', () => {
   test('persists a favorite and getToolFavorites returns the lean projection', async () => {
@@ -51,7 +66,7 @@ describe('addToolFavorite', () => {
       itemId: 'dalle',
     });
     expect(second).toEqual({ ok: true, added: false });
-    expect(await ToolFavorite.countDocuments({ user: userA })).toBe(1);
+    expect(await countFavorites(userA)).toBe(1);
   });
 
   test('rejects an itemType outside the enum', async () => {
@@ -71,12 +86,16 @@ describe('addToolFavorite', () => {
   });
 
   test('throws a coded error at the cap, but re-adding an existing favorite still succeeds', async () => {
-    const docs = Array.from({ length: MAX_TOOL_FAVORITES }, (_, i) => ({
-      user: userA,
-      itemType: 'tool',
-      itemId: `tool-${i}`,
-    }));
-    await ToolFavorite.insertMany(docs);
+    const tenantId = getInsertTenantId();
+    await t.db.insert(favorites).values(
+      Array.from({ length: MAX_TOOL_FAVORITES }, (_, i) => ({
+        id: newId(),
+        userId: userA,
+        itemType: 'tool',
+        itemId: `tool-${i}`,
+        tenantId,
+      })),
+    );
 
     const rejection = methods.addToolFavorite({
       userId: userA,
@@ -104,7 +123,7 @@ describe('addToolFavorite', () => {
       methods.addToolFavorite(params),
     ]);
     expect(results.every((r) => r.ok)).toBe(true);
-    expect(await ToolFavorite.countDocuments({ user: userA })).toBe(1);
+    expect(await countFavorites(userA)).toBe(1);
   });
 });
 

@@ -1,6 +1,6 @@
 import path from 'path';
 import crypto from 'crypto';
-import { Types } from 'mongoose';
+import { NIL, v5 as uuidv5 } from 'uuid';
 import { logger, tenantStorage } from '@librechat/data-schemas';
 import {
   ResourceType,
@@ -26,7 +26,9 @@ import { DEFAULT_SKILL_IMPORT_LIMITS } from '../limits';
 import { parseSkillMarkdown } from '../parse';
 
 const GITHUB_API_BASE = 'https://api.github.com';
-const SYSTEM_AUTHOR_ID = new Types.ObjectId('000000000000000000000000');
+const SYSTEM_AUTHOR_ID = NIL;
+/** Fixed namespace for deriving deterministic synthetic author UUIDs (uuidv5). */
+const SKILL_SYNC_AUTHOR_NAMESPACE = 'b7d4f8e2-9c3a-5f61-8b2d-1a4e6c9f0d3b';
 const SYSTEM_AUTHOR_NAME = 'GitHub Sync';
 const PROVIDER: SkillSyncProvider = 'github';
 const LOCK_LEASE_MS = 30 * 60 * 1000;
@@ -83,18 +85,18 @@ type DiscoveredSkill = {
 };
 
 type UpsertRemoteSkillResult = {
-  skill: ISkill & { _id: Types.ObjectId };
+  skill: ISkill & { _id: string };
   created: boolean;
 };
 
 type PreparedRemoteSkill = {
-  existing: (ISkill & { _id: Types.ObjectId }) | null;
+  existing: (ISkill & { _id: string }) | null;
   update: UpdateSkillInput;
   createInput: CreateSkillInput;
 };
 
 type PreparedExistingRemoteSkill = PreparedRemoteSkill & {
-  existing: ISkill & { _id: Types.ObjectId };
+  existing: ISkill & { _id: string };
 };
 
 type PreparedDiscoveredSkill = {
@@ -114,13 +116,13 @@ type StoredSkillFileRef = {
   source: string;
   storageKey?: string;
   storageRegion?: string;
-  author?: Types.ObjectId | string;
+  author?: string;
   tenantId?: string;
 };
 
 type DeletedSyncedSkillJournal = {
-  skill: ISkill & { _id: Types.ObjectId };
-  files: Array<ISkillFile & { _id: Types.ObjectId }>;
+  skill: ISkill & { _id: string };
+  files: Array<ISkillFile & { _id: string }>;
 };
 
 type SyncSkillFilesJournal = {
@@ -169,28 +171,23 @@ export type GitHubSkillSyncDeps = {
     expectedVersion: number;
     update: UpdateSkillInput;
   }) => Promise<UpdateSkillResult>;
-  getSkillById: (id: string | Types.ObjectId) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
+  getSkillById: (id: string) => Promise<(ISkill & { _id: string }) | null>;
   findSkillBySourceIdentity: (params: {
     source: 'github' | 'notion';
     upstreamId: string;
     tenantId?: string;
-  }) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
+  }) => Promise<(ISkill & { _id: string }) | null>;
   listSkillsBySource: (params: {
     source: 'github' | 'notion';
     sourceId: string;
-  }) => Promise<Array<ISkill & { _id: Types.ObjectId }>>;
-  listSkillFiles: (
-    skillId: string | Types.ObjectId,
-  ) => Promise<Array<ISkillFile & { _id: Types.ObjectId }>>;
+  }) => Promise<Array<ISkill & { _id: string }>>;
+  listSkillFiles: (skillId: string) => Promise<Array<ISkillFile & { _id: string }>>;
   getSkillFileByPath: (
-    skillId: string | Types.ObjectId,
+    skillId: string,
     relativePath: string,
-  ) => Promise<(ISkillFile & { _id: Types.ObjectId }) | null>;
-  upsertSkillFile: (row: UpsertSkillFileInput) => Promise<ISkillFile & { _id: Types.ObjectId }>;
-  deleteSkillFile: (
-    skillId: string | Types.ObjectId,
-    relativePath: string,
-  ) => Promise<{ deleted: boolean }>;
+  ) => Promise<(ISkillFile & { _id: string }) | null>;
+  upsertSkillFile: (row: UpsertSkillFileInput) => Promise<ISkillFile & { _id: string }>;
+  deleteSkillFile: (skillId: string, relativePath: string) => Promise<{ deleted: boolean }>;
   deleteSkill: (id: string) => Promise<{ deleted: boolean }>;
   saveBuffer: (params: {
     userId: string;
@@ -205,16 +202,16 @@ export type GitHubSkillSyncDeps = {
     source: string;
     storageKey?: string;
     storageRegion?: string;
-    user?: Types.ObjectId | string;
+    user?: string;
     tenantId?: string;
   }) => Promise<void>;
   grantPermission: (params: {
     principalType: string;
-    principalId: string | Types.ObjectId | null;
+    principalId: string | null;
     resourceType: string;
-    resourceId: string | Types.ObjectId;
+    resourceId: string;
     accessRoleId: string;
-    grantedBy: string | Types.ObjectId;
+    grantedBy: string;
   }) => Promise<unknown>;
   fetchFn?: FetchFn;
   lockOwner?: string;
@@ -275,7 +272,7 @@ function makeUpstreamId(source: SkillSyncGitHubSourceConfig, rootPath: string): 
   return `${source.id}:${rootPath}`;
 }
 
-function makeSourceAuthorId(source: SkillSyncGitHubSourceConfig): Types.ObjectId {
+function makeSourceAuthorId(source: SkillSyncGitHubSourceConfig): string {
   // Fold the tenant into the synthetic author so the same source mirrored into
   // different tenants gets distinct author ids (clearer audits, no cross-tenant
   // author collisions). The tenant suffix is omitted when absent so single-tenant
@@ -283,8 +280,7 @@ function makeSourceAuthorId(source: SkillSyncGitHubSourceConfig): Types.ObjectId
   const seed = source.tenantId
     ? `${PROVIDER}:${source.id}:${source.tenantId}`
     : `${PROVIDER}:${source.id}`;
-  const digest = crypto.createHash('sha256').update(seed).digest('hex').slice(0, 24);
-  return new Types.ObjectId(digest);
+  return uuidv5(seed, SKILL_SYNC_AUTHOR_NAMESPACE);
 }
 
 function toSkillName(value: string): string {
@@ -790,10 +786,7 @@ function makeStatusKey(sourceId: string, tenantId?: string): string {
   return `${tenantId ?? ''}:${sourceId}`;
 }
 
-async function ensurePublicViewer(
-  deps: GitHubSkillSyncDeps,
-  skillId: Types.ObjectId,
-): Promise<void> {
+async function ensurePublicViewer(deps: GitHubSkillSyncDeps, skillId: string): Promise<void> {
   await deps.grantPermission({
     principalType: PrincipalType.PUBLIC,
     principalId: null,
@@ -957,7 +950,7 @@ async function cleanupFile(deps: GitHubSkillSyncDeps, file: StoredSkillFileRef):
 
 function toStoredFileRef(params: {
   saved: SaveBufferResult;
-  author: Types.ObjectId;
+  author: string;
   tenantId?: string;
 }): StoredSkillFileRef {
   return {
@@ -970,7 +963,7 @@ function toStoredFileRef(params: {
   };
 }
 
-function toSkillFileInput(file: ISkillFile & { _id: Types.ObjectId }): UpsertSkillFileInput {
+function toSkillFileInput(file: ISkillFile & { _id: string }): UpsertSkillFileInput {
   return {
     skillId: file.skillId,
     relativePath: file.relativePath,
@@ -989,7 +982,7 @@ function toSkillFileInput(file: ISkillFile & { _id: Types.ObjectId }): UpsertSki
   };
 }
 
-function toCreateSkillInput(skill: ISkill & { _id: Types.ObjectId }): CreateSkillInput {
+function toCreateSkillInput(skill: ISkill & { _id: string }): CreateSkillInput {
   return {
     name: skill.name,
     displayTitle: skill.displayTitle,
@@ -1006,9 +999,7 @@ function toCreateSkillInput(skill: ISkill & { _id: Types.ObjectId }): CreateSkil
   };
 }
 
-function toStoredFileRefFromSkillFile(
-  file: ISkillFile & { _id: Types.ObjectId },
-): StoredSkillFileRef {
+function toStoredFileRefFromSkillFile(file: ISkillFile & { _id: string }): StoredSkillFileRef {
   return {
     filepath: file.filepath,
     source: file.source,
@@ -1043,8 +1034,8 @@ async function cleanupStoredFiles(params: {
 
 async function restoreExistingSkillFiles(params: {
   deps: GitHubSkillSyncDeps;
-  skill: ISkill & { _id: Types.ObjectId };
-  previousFiles: Array<ISkillFile & { _id: Types.ObjectId }>;
+  skill: ISkill & { _id: string };
+  previousFiles: Array<ISkillFile & { _id: string }>;
   savedFiles: StoredSkillFileRef[];
 }): Promise<void> {
   const { deps, skill, previousFiles, savedFiles } = params;
@@ -1069,7 +1060,7 @@ async function restoreExistingSkillFiles(params: {
 
 async function deleteSyncedSkillForRestore(
   deps: GitHubSkillSyncDeps,
-  skill: ISkill & { _id: Types.ObjectId },
+  skill: ISkill & { _id: string },
 ): Promise<{ deletedFileCount: number; deletedSkill: DeletedSyncedSkillJournal }> {
   const files = await deps.listSkillFiles(skill._id);
   await deps.deleteSkill(skill._id.toString());
@@ -1124,9 +1115,9 @@ function hasRemoteSkillDefinitionChanged(update: UpdateSkillInput, existing: ISk
 function findMovedSourceSkill(params: {
   source: SkillSyncGitHubSourceConfig;
   prepared: PreparedRemoteSkill;
-  existingSyncedSkills: Array<ISkill & { _id: Types.ObjectId }>;
+  existingSyncedSkills: Array<ISkill & { _id: string }>;
   excludedUpstreamIds: Set<string>;
-}): (ISkill & { _id: Types.ObjectId }) | null {
+}): (ISkill & { _id: string }) | null {
   const sourceTenantId = params.source.tenantId ?? undefined;
   const sourceAuthor = params.prepared.createInput.author.toString();
   const name = params.prepared.createInput.name;
@@ -1151,7 +1142,7 @@ function findMovedSourceSkill(params: {
 function hasNameConflictingStaleSkill(params: {
   source: SkillSyncGitHubSourceConfig;
   prepared: PreparedDiscoveredSkill;
-  existingSyncedSkills: Array<ISkill & { _id: Types.ObjectId }>;
+  existingSyncedSkills: Array<ISkill & { _id: string }>;
   discoveredUpstreamIds: Set<string>;
 }): boolean {
   return Boolean(
@@ -1167,7 +1158,7 @@ function hasNameConflictingStaleSkill(params: {
 function orderPreparedSkillsForSafeStaleDeletes(params: {
   source: SkillSyncGitHubSourceConfig;
   preparedSkills: PreparedDiscoveredSkill[];
-  existingSyncedSkills: Array<ISkill & { _id: Types.ObjectId }>;
+  existingSyncedSkills: Array<ISkill & { _id: string }>;
   discoveredUpstreamIds: Set<string>;
 }): PreparedDiscoveredSkill[] {
   const regular: PreparedDiscoveredSkill[] = [];
@@ -1224,11 +1215,11 @@ async function deleteNameConflictingStaleSkill(params: {
   deps: GitHubSkillSyncDeps;
   source: SkillSyncGitHubSourceConfig;
   prepared: PreparedRemoteSkill;
-  existingSyncedSkills: Array<ISkill & { _id: Types.ObjectId }>;
+  existingSyncedSkills: Array<ISkill & { _id: string }>;
   discoveredUpstreamIds: Set<string>;
   assertNotCancelled: AssertNotCancelled;
 }): Promise<{
-  remainingSkills: Array<ISkill & { _id: Types.ObjectId }>;
+  remainingSkills: Array<ISkill & { _id: string }>;
   deletedSkillCount: number;
   deletedFileCount: number;
   deletedSkill?: DeletedSyncedSkillJournal;
@@ -1268,7 +1259,7 @@ async function syncSkillFiles(params: {
   deps: GitHubSkillSyncDeps;
   token: string;
   source: SkillSyncGitHubSourceConfig;
-  skill: ISkill & { _id: Types.ObjectId };
+  skill: ISkill & { _id: string };
   discovered: DiscoveredSkill;
   commitSha: string;
   fetchFn: FetchFn;
@@ -1364,7 +1355,7 @@ async function syncSkillFiles(params: {
 
 async function deleteSyncedSkill(
   deps: GitHubSkillSyncDeps,
-  skill: ISkill & { _id: Types.ObjectId },
+  skill: ISkill & { _id: string },
 ): Promise<number> {
   const files = await deps.listSkillFiles(skill._id);
   let deletedFiles = 0;
@@ -1446,7 +1437,7 @@ async function syncSource(params: {
     assertConfiguredPathsExist(treeEntries, source);
     const discoveredSkills = discoverSkills(treeEntries, source);
     const seenUpstreamIds = new Set<string>();
-    let existingSyncedSkills: Array<ISkill & { _id: Types.ObjectId }> | null = null;
+    let existingSyncedSkills: Array<ISkill & { _id: string }> | null = null;
     const getExistingSyncedSkills = async () => {
       if (!existingSyncedSkills) {
         existingSyncedSkills = await deps.listSkillsBySource({
@@ -1689,7 +1680,7 @@ async function syncSource(params: {
 
 /**
  * Runs a source sync inside its tenant's async context when `tenantId` is set,
- * so the tenant-isolation mongoose hooks scope every skill/file/ACL read and
+ * so tenant-isolation (RLS) scopes every skill/file/ACL read and
  * write to that tenant (required under strict isolation). Storage writes also
  * receive the tenant explicitly via `skill.tenantId`. Without a configured
  * tenant the sync runs in the ambient context, preserving single-tenant behavior.

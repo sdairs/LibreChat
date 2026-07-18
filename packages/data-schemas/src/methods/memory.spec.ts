@@ -1,8 +1,11 @@
-import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import type { IMemoryEntry } from '~/types';
+import { eq } from 'drizzle-orm';
+
+import type { TestDb } from '~/testing';
+
 import { createMemoryMethods, type MemoryMethods } from './memory';
-import { createModels } from '~/models';
+import { createTestDb, seedUser, truncateAllTables } from '~/testing';
+import { getInsertTenantId, newId, setDbForTests } from '~/db';
+import { memories } from '~/db/schema';
 
 jest.mock('~/config/winston', () => ({
   error: jest.fn(),
@@ -11,31 +14,39 @@ jest.mock('~/config/winston', () => ({
   debug: jest.fn(),
 }));
 
-let mongoServer: InstanceType<typeof MongoMemoryServer>;
-let MemoryEntry: mongoose.Model<IMemoryEntry>;
+let t: TestDb;
 let methods: MemoryMethods;
+let userId: string;
+let otherUserId: string;
 
-const userId = new mongoose.Types.ObjectId();
-const otherUserId = new mongoose.Types.ObjectId();
 const agentId = 'agent_partition_a';
 const otherAgentId = 'agent_partition_b';
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  createModels(mongoose);
-  MemoryEntry = mongoose.models.MemoryEntry as mongoose.Model<IMemoryEntry>;
-  methods = createMemoryMethods(mongoose);
-  await mongoose.connect(mongoServer.getUri());
+  t = await createTestDb();
+  setDbForTests(t.app);
+  methods = createMemoryMethods();
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await MemoryEntry.deleteMany({});
+  await truncateAllTables(t);
+  userId = await seedUser(t.db);
+  otherUserId = await seedUser(t.db);
 });
+
+/** Counts every memory row for a user across partitions (bypassing the DAL). */
+async function countMemories(uid: string): Promise<number> {
+  const rows = await t.db
+    .select({ id: memories.id })
+    .from(memories)
+    .where(eq(memories.userId, uid));
+  return rows.length;
+}
 
 describe('memory partitions', () => {
   it('writes to the shared personal pool when agentId is omitted', async () => {
@@ -67,7 +78,7 @@ describe('memory partitions', () => {
     expect(personal.map((m) => m.value)).toEqual(['personal']);
     expect(partitionA.map((m) => m.value)).toEqual(['agent a']);
     expect(partitionB.map((m) => m.value)).toEqual(['agent b']);
-    expect(await MemoryEntry.countDocuments({ userId })).toBe(3);
+    expect(await countMemories(userId)).toBe(3);
   });
 
   it('upserts within a partition instead of duplicating', async () => {
@@ -80,19 +91,20 @@ describe('memory partitions', () => {
   });
 
   it('treats legacy entries without an agentId field as the personal pool', async () => {
-    await MemoryEntry.collection.insertOne({
+    await t.db.insert(memories).values({
+      id: newId(),
       userId,
       key: 'legacy',
       value: 'pre-partition entry',
       tokenCount: 4,
-      updated_at: new Date(),
+      tenantId: getInsertTenantId(),
     });
 
     const personal = await methods.getUserMemories({ userId });
     expect(personal.map((m) => m.key)).toEqual(['legacy']);
 
     await methods.setMemory({ userId, key: 'legacy', value: 'updated', tokenCount: 4 });
-    expect(await MemoryEntry.countDocuments({ userId })).toBe(1);
+    expect(await countMemories(userId)).toBe(1);
     expect((await methods.getUserMemories({ userId }))[0].value).toBe('updated');
   });
 
@@ -151,6 +163,6 @@ describe('memory partitions', () => {
 
     const deleted = await methods.deleteAllUserMemories(userId);
     expect(deleted).toBe(2);
-    expect(await MemoryEntry.countDocuments({ userId: otherUserId })).toBe(1);
+    expect(await countMemories(otherUserId)).toBe(1);
   });
 });

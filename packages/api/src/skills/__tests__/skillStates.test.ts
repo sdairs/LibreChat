@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { v7 as uuidv7 } from 'uuid';
 import {
   MAX_KEY_LENGTH,
   MAX_RAW_PAYLOAD,
@@ -90,8 +90,8 @@ describe('loadSkillStates', () => {
 describe('validateSkillStatesPayload', () => {
   it('accepts a valid ObjectId-keyed boolean map', () => {
     const payload = {
-      [new Types.ObjectId().toString()]: true,
-      [new Types.ObjectId().toString()]: false,
+      [uuidv7().toString()]: true,
+      [uuidv7().toString()]: false,
     };
     expect(validateSkillStatesPayload(payload)).toBeNull();
   });
@@ -110,7 +110,7 @@ describe('validateSkillStatesPayload', () => {
   it('rejects payloads that exceed the raw sanity bound', () => {
     const payload: Record<string, boolean> = {};
     for (let i = 0; i < MAX_RAW_PAYLOAD + 1; i += 1) {
-      payload[new Types.ObjectId().toString()] = true;
+      payload[uuidv7().toString()] = true;
     }
     const error = validateSkillStatesPayload(payload);
     expect(error?.code).toBe('SKILL_STATES_PAYLOAD_TOO_LARGE');
@@ -120,7 +120,7 @@ describe('validateSkillStatesPayload', () => {
   it('does not reject a payload at the strict 200-cap (enforcement happens post-prune)', () => {
     const payload: Record<string, boolean> = {};
     for (let i = 0; i < MAX_SKILL_STATES + 1; i += 1) {
-      payload[new Types.ObjectId().toString()] = true;
+      payload[uuidv7().toString()] = true;
     }
     expect(validateSkillStatesPayload(payload)).toBeNull();
   });
@@ -134,14 +134,14 @@ describe('validateSkillStatesPayload', () => {
     expect(validateSkillStatesPayload({ [long]: true })?.message).toMatch(/non-empty string/);
   });
 
-  it('rejects keys that are not valid ObjectIds', () => {
-    expect(validateSkillStatesPayload({ 'not-an-objectid': true })?.message).toMatch(
-      /valid ObjectId/,
+  it('rejects keys that are not valid skill ids', () => {
+    expect(validateSkillStatesPayload({ 'not-a-skill-id': true })?.message).toMatch(
+      /valid skill id/,
     );
   });
 
   it('rejects non-boolean values', () => {
-    const id = new Types.ObjectId().toString();
+    const id = uuidv7().toString();
     expect(validateSkillStatesPayload({ [id]: 'true' })?.message).toMatch(/boolean/);
     expect(validateSkillStatesPayload({ [id]: 1 })?.message).toMatch(/boolean/);
     expect(validateSkillStatesPayload({ [id]: null })?.message).toMatch(/boolean/);
@@ -149,7 +149,7 @@ describe('validateSkillStatesPayload', () => {
 });
 
 describe('pruneOrphanSkillStates', () => {
-  const makeId = () => new Types.ObjectId().toString();
+  const makeId = () => uuidv7().toString();
 
   it('drops entries for skills that do not exist', async () => {
     const kept = makeId();
@@ -230,8 +230,8 @@ describe('pruneOrphanSkillStates', () => {
     await pending;
   });
 
-  it('accepts Types.ObjectId instances in the accessible list', async () => {
-    const id = new Types.ObjectId();
+  it('accepts string instances in the accessible list', async () => {
+    const id = uuidv7();
     const pruned = await pruneOrphanSkillStates(
       { [id.toString()]: true },
       {

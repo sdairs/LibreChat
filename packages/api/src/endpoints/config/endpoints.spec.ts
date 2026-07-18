@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 import {
   AuthType,
   AgentCapabilities,
@@ -264,7 +264,7 @@ describe('createEndpointsConfigService', () => {
     });
 
     it('exposes custom endpoints from group-scoped overrides for grouped users', async () => {
-      const groupId = new Types.ObjectId('6a0aea2172e2d59d4658c9d2');
+      const groupId = new ObjectId('6a0aea2172e2d59d4658c9d2');
       const getUserPrincipals = jest.fn().mockResolvedValue([
         { principalType: PrincipalType.ROLE, principalId: 'USER' },
         { principalType: PrincipalType.USER, principalId: 'u1' },

@@ -34,13 +34,7 @@ import type {
   EventHandler,
 } from '@librechat/agents';
 import { hydrateMissingIndexTokenCounts } from '~/utils';
-import { ioredisClient, keyvRedisClient } from '~/cache';
 import { createRun } from '~/agents';
-
-afterAll(async () => {
-  await ioredisClient?.quit().catch(() => {});
-  await keyvRedisClient?.disconnect().catch(() => {});
-});
 
 // ---------------------------------------------------------------------------
 // Shared test infrastructure

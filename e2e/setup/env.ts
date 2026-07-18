@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import path from 'path';
 
 const DEFAULT_BASE_URL = 'http://localhost:3080';
-const DEFAULT_MONGO_URI = 'mongodb://127.0.0.1:27017/LibreChat-e2e';
 const DEFAULT_RUNTIME_ENV_PATH = path.resolve(__dirname, '../specs/.test-results/runtime-env.json');
 const GENERATED_CREDS_KEY = crypto.randomBytes(32).toString('hex');
 const GENERATED_CREDS_IV = crypto.randomBytes(16).toString('hex');
@@ -62,12 +61,6 @@ function getPassthroughEnv(): Record<string, string> {
     }
   }
 
-  for (const [key, value] of Object.entries(process.env)) {
-    if (key.startsWith('MONGOMS_') && value != null) {
-      env[key] = value;
-    }
-  }
-
   return env;
 }
 
@@ -80,11 +73,9 @@ export function getBaseE2EEnv(): Record<string, string> {
     NODE_ENV: 'CI',
     HOST: process.env.E2E_HOST ?? host,
     PORT: process.env.E2E_PORT ?? port,
-    MONGO_URI: process.env.MONGO_URI ?? DEFAULT_MONGO_URI,
     DOMAIN_CLIENT: process.env.E2E_DOMAIN_CLIENT ?? baseURL,
     DOMAIN_SERVER: process.env.E2E_DOMAIN_SERVER ?? baseURL,
     E2E_RUNTIME_ENV_PATH: getRuntimeEnvPath(),
-    E2E_USE_MEMORY_MONGO: process.env.E2E_USE_MEMORY_MONGO ?? 'auto',
     NO_INDEX: process.env.NO_INDEX ?? 'true',
     OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? 'user_provided',
     CREDS_KEY: process.env.CREDS_KEY ?? GENERATED_CREDS_KEY,

@@ -1,13 +1,11 @@
-import { Document, Types } from 'mongoose';
 import type { MCPServerDB } from 'librechat-data-provider';
 
 /**
- * Mongoose document interface for MCP Server
- * Extends API interface with Mongoose-specific database fields
+ * Persisted MCP Server document shape. Extends the API interface with the
+ * database-only fields (uuid `_id`, `author`, `tenantId`).
  */
-export interface MCPServerDocument
-  extends Omit<MCPServerDB, 'author' | '_id'>,
-    Document<Types.ObjectId> {
-  author: Types.ObjectId; // ObjectId reference in DB (vs string in API)
+export interface MCPServerDocument extends Omit<MCPServerDB, 'author' | '_id'> {
+  _id: string;
+  author: string;
   tenantId?: string;
 }

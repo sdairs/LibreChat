@@ -1,7 +1,8 @@
-import { Document, Types } from 'mongoose';
+import type { SortSpec } from './db';
 
-export interface IToken extends Document {
-  userId: Types.ObjectId;
+export interface IToken {
+  _id: string;
+  userId: string;
   email?: string;
   type?: string;
   identifier?: string;
@@ -13,7 +14,8 @@ export interface IToken extends Document {
 }
 
 export interface TokenCreateData {
-  userId: Types.ObjectId | string;
+  /** Owning user id. Absent for invite tokens, which are minted before the user exists. */
+  userId?: string | null;
   email?: string;
   type?: string;
   identifier?: string;
@@ -23,7 +25,7 @@ export interface TokenCreateData {
 }
 
 export interface TokenQuery {
-  userId?: Types.ObjectId | string;
+  userId?: string;
   token?: string;
   email?: string | null;
   type?: string | null;
@@ -42,4 +44,11 @@ export interface TokenUpdateData {
 
 export interface TokenDeleteResult {
   deletedCount?: number;
+}
+
+export interface TokenQueryOptions {
+  sort?: SortSpec;
+  /** Accepted for call-site parity; field selection is not applied by the DAL read. */
+  projection?: Record<string, number>;
+  lean?: boolean;
 }

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import {
   Constants,
   EToolResources,
@@ -6,19 +7,42 @@ import {
   actionDelimiter,
   isActionTool,
 } from 'librechat-data-provider';
+
+import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
+import type { SQL } from 'drizzle-orm';
 import type { AgentToolResources } from 'librechat-data-provider';
-import type { FilterQuery, Model, Types } from 'mongoose';
-import type { IAgent, IAclEntry } from '~/types';
+import type { IAgent, QueryFilter } from '~/types';
+
+import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
+import { agents, aclEntries, users } from '~/db/schema';
 import { filterExistingSkillIds } from './skill';
 import logger from '~/config/winston';
 
 const { mcp_delimiter } = Constants;
 
+type AgentRow = typeof agents.$inferSelect;
+type AgentInsert = typeof agents.$inferInsert;
+
+/**
+ * Boundary cast: a mapped PG row (plain object with string ids) is
+ * presented as the frozen client-contract type.
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
+
+/** A UUID string — used to guard `uuid` columns against invalid-cast errors before querying. */
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: string): boolean {
+  return UUID_REGEX.test(value);
+}
+
 /**
  * Mirrors `TOOL_RESOURCE_KEYS` in `@librechat/api` — the subset of
  * `EToolResources` that actually carries `file_ids` on an agent document.
  * `code_interpreter` is excluded (it belongs to the Assistants API, not
- * `AgentToolResources`) to avoid emitting dead MongoDB clauses.
+ * `AgentToolResources`).
  */
 const TOOL_RESOURCE_KEYS: ReadonlyArray<keyof AgentToolResources> = [
   EToolResources.execute_code,
@@ -28,19 +52,176 @@ const TOOL_RESOURCE_KEYS: ReadonlyArray<keyof AgentToolResources> = [
   EToolResources.ocr,
 ];
 
-export interface AgentDeps {
-  /** Removes all ACL permissions for a resource. Injected from PermissionService. */
-  removeAllPermissions: (params: { resourceType: string; resourceId: unknown }) => Promise<void>;
-  /** Gets actions. Created by createActionMethods. */
-  getActions: (
-    searchParams: FilterQuery<unknown>,
-    includeSensitive?: boolean,
-  ) => Promise<unknown[]>;
-  /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
-  getSoleOwnedResourceIds: (
-    userObjectId: Types.ObjectId,
-    resourceTypes: string | string[],
-  ) => Promise<Types.ObjectId[]>;
+/**
+ * Client-contract field → column-value setter. Each setter carries its own cast so the
+ * contract↔column partition stays type-safe without `any`. Identity/ref/timestamp keys
+ * (`id`, `_id`, `author`, `versions`, …) are handled explicitly by callers, never here.
+ */
+const COLUMN_SETTERS: Record<string, (c: Partial<AgentInsert>, v: unknown) => void> = {
+  name: (c, v) => {
+    c.name = v as string | null;
+  },
+  description: (c, v) => {
+    c.description = v as string | null;
+  },
+  instructions: (c, v) => {
+    c.instructions = v as string | null;
+  },
+  avatar: (c, v) => {
+    c.avatar = v;
+  },
+  provider: (c, v) => {
+    c.provider = v as string;
+  },
+  model: (c, v) => {
+    c.model = v as string;
+  },
+  model_parameters: (c, v) => {
+    c.modelParameters = v;
+  },
+  artifacts: (c, v) => {
+    c.artifacts = v as string | null;
+  },
+  access_level: (c, v) => {
+    c.accessLevel = v as number | null;
+  },
+  recursion_limit: (c, v) => {
+    c.recursionLimit = v as number | null;
+  },
+  tools: (c, v) => {
+    c.tools = v as string[] | null;
+  },
+  skills: (c, v) => {
+    c.skills = v as string[] | null;
+  },
+  skills_enabled: (c, v) => {
+    c.skillsEnabled = v as boolean | null;
+  },
+  tool_kwargs: (c, v) => {
+    c.toolKwargs = v;
+  },
+  actions: (c, v) => {
+    c.actions = v as string[] | null;
+  },
+  authorName: (c, v) => {
+    c.authorName = v as string | null;
+  },
+  hide_sequential_outputs: (c, v) => {
+    c.hideSequentialOutputs = v as boolean | null;
+  },
+  end_after_tools: (c, v) => {
+    c.endAfterTools = v as boolean | null;
+  },
+  stateful_code_sessions: (c, v) => {
+    c.statefulCodeSessions = v as boolean | null;
+  },
+  agent_ids: (c, v) => {
+    c.agentIds = v as string[] | null;
+  },
+  edges: (c, v) => {
+    c.edges = v;
+  },
+  conversation_starters: (c, v) => {
+    c.conversationStarters = v as string[];
+  },
+  tool_resources: (c, v) => {
+    c.toolResources = v;
+  },
+  category: (c, v) => {
+    c.category = v as string;
+  },
+  support_contact: (c, v) => {
+    c.supportContact = v;
+  },
+  is_promoted: (c, v) => {
+    c.isPromoted = v as boolean;
+  },
+  mcpServerNames: (c, v) => {
+    c.mcpServerNames = v as string[];
+  },
+  tool_options: (c, v) => {
+    c.toolOptions = v;
+  },
+  subagents: (c, v) => {
+    c.subagents = v;
+  },
+  memory_scope: (c, v) => {
+    c.memoryScope = v as string | null;
+  },
+};
+
+/** Version snapshots and comparison ignore identity/ref/timestamp fields (Mongo parity). */
+const VERSION_META = new Set(['_id', 'id', '__v', 'author', 'versions', 'tenantId']);
+
+/** Maps the known contract keys of a payload to `agents` column values (unknown keys ignored). */
+function mapContractToColumns(data: Record<string, unknown>): Partial<AgentInsert> {
+  const columns: Partial<AgentInsert> = {};
+  for (const [key, value] of Object.entries(data)) {
+    const setter = COLUMN_SETTERS[key];
+    if (setter) {
+      setter(columns, value);
+    }
+  }
+  return columns;
+}
+
+/** Maps an `agents` row to the lean, Mongo-parity document object (`_id`/`id` split, `null`s dropped). */
+function agentDocFields(row: AgentRow): Record<string, unknown> {
+  return stripNulls({
+    _id: row.id,
+    id: row.agentId,
+    name: row.name,
+    description: row.description,
+    instructions: row.instructions,
+    avatar: row.avatar,
+    provider: row.provider,
+    model: row.model,
+    model_parameters: row.modelParameters,
+    artifacts: row.artifacts,
+    access_level: row.accessLevel,
+    recursion_limit: row.recursionLimit,
+    tools: row.tools,
+    skills: row.skills,
+    skills_enabled: row.skillsEnabled,
+    tool_kwargs: row.toolKwargs,
+    actions: row.actions,
+    author: row.author,
+    authorName: row.authorName,
+    hide_sequential_outputs: row.hideSequentialOutputs,
+    end_after_tools: row.endAfterTools,
+    stateful_code_sessions: row.statefulCodeSessions,
+    agent_ids: row.agentIds ?? [],
+    edges: row.edges,
+    conversation_starters: row.conversationStarters,
+    tool_resources: row.toolResources,
+    versions: row.versions,
+    category: row.category,
+    support_contact: row.supportContact,
+    is_promoted: row.isPromoted,
+    mcpServerNames: row.mcpServerNames,
+    tool_options: row.toolOptions,
+    subagents: row.subagents,
+    memory_scope: row.memoryScope,
+    tenantId: row.tenantId,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  });
+}
+
+/** Maps an `agents` row to the lean, Mongo-parity `IAgent` document. */
+function toAgentDoc(row: AgentRow): IAgent {
+  return toLean<IAgent>(agentDocFields(row));
+}
+
+/** Derives the version-snapshot base from mapped doc fields (drops identity/ref/versions keys). */
+function toVersionData(fields: Record<string, unknown>): Record<string, unknown> {
+  const versionData: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (!VERSION_META.has(key)) {
+      versionData[key] = value;
+    }
+  }
+  return versionData;
 }
 
 /**
@@ -247,27 +428,190 @@ async function generateActionMetadataHash(
   return hashHex;
 }
 
-export function createAgentMethods(
-  mongoose: typeof import('mongoose'),
-  deps: AgentDeps,
-): {
-  getAgent: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent | null>;
-  getAgentVersions: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent['versions'] | null>;
+/** Extracts an id list from a `{$in: [...]}` filter clause or a bare scalar. */
+function idListOf(value: unknown): string[] {
+  if (value != null && typeof value === 'object' && '$in' in value) {
+    const list = (value as { $in: unknown }).$in;
+    return Array.isArray(list) ? list.map((v) => String(v)) : [];
+  }
+  return [String(value)];
+}
+
+/** True for a `{$in: [...]}` clause. */
+function hasInClause(value: unknown): boolean {
+  return value != null && typeof value === 'object' && '$in' in value;
+}
+
+/** Builds a single WHERE condition for one `agents` filter key (unsupported keys → `null`). */
+function agentCondition(key: string, value: unknown): SQL | null {
+  if (key === '$or' && Array.isArray(value)) {
+    const clauses = value
+      .map((sub) => {
+        const subConds = agentConditions(sub as QueryFilter<IAgent>);
+        return subConds.length > 0 ? (and(...subConds) as SQL) : null;
+      })
+      .filter((c): c is SQL => c != null);
+    if (clauses.length === 0) {
+      return null;
+    }
+    return clauses.reduce((acc, c) => sql`${acc} OR ${c}`);
+  }
+
+  if (key === 'id') {
+    return hasInClause(value)
+      ? inArray(agents.agentId, idListOf(value))
+      : eq(agents.agentId, String(value));
+  }
+
+  if (key === '_id') {
+    const ids = idListOf(value).filter(isUuid);
+    if (hasInClause(value)) {
+      return inArray(agents.id, ids);
+    }
+    return ids.length > 0 ? eq(agents.id, ids[0]) : sql`false`;
+  }
+
+  if (key === 'author') {
+    const ids = idListOf(value).filter(isUuid);
+    if (hasInClause(value)) {
+      return inArray(agents.author, ids);
+    }
+    return ids.length > 0 ? eq(agents.author, ids[0]) : sql`false`;
+  }
+
+  if (key === 'category') {
+    return eq(agents.category, String(value));
+  }
+
+  if (key === 'name') {
+    return value instanceof RegExp
+      ? sql`${agents.name} ~* ${value.source}`
+      : eq(agents.name, String(value));
+  }
+
+  if (key === 'description') {
+    return value instanceof RegExp
+      ? sql`${agents.description} ~* ${value.source}`
+      : eq(agents.description, String(value));
+  }
+
+  if (key === 'is_promoted') {
+    if (value != null && typeof value === 'object' && '$ne' in value) {
+      return sql`${agents.isPromoted} IS DISTINCT FROM ${(value as { $ne: unknown }).$ne}`;
+    }
+    return eq(agents.isPromoted, value === true);
+  }
+
+  if (key === 'mcpServerNames') {
+    return sql`${String(value)} = ANY(${agents.mcpServerNames})`;
+  }
+
+  if (key.startsWith('tool_resources.') && key.endsWith('.file_ids')) {
+    const resource = key.slice('tool_resources.'.length, -'.file_ids'.length);
+    const path = sql`${agents.toolResources} #> array[${resource}, 'file_ids']::text[]`;
+    if (hasInClause(value)) {
+      const ids = idListOf(value);
+      return sql`${path} ?| ${textArray(ids)}`;
+    }
+    return sql`${path} @> ${JSON.stringify(String(value))}::jsonb`;
+  }
+
+  return null;
+}
+
+/** Builds the full WHERE condition list for an `agents` filter (empty when filter is absent). */
+function agentConditions(filter: QueryFilter<IAgent> | undefined | null): SQL[] {
+  if (!filter) {
+    return [];
+  }
+  const conds: SQL[] = [];
+  for (const [key, value] of Object.entries(filter)) {
+    const cond = agentCondition(key, value);
+    if (cond) {
+      conds.push(cond);
+    }
+  }
+  return conds;
+}
+
+/** Builds a bound `text[]` array literal (drizzle spreads a bare `${array}`, breaking `::text[]` casts). */
+function textArray(values: string[]): SQL {
+  if (values.length === 0) {
+    return sql`ARRAY[]::text[]`;
+  }
+  return sql`ARRAY[${sql.join(
+    values.map((v) => sql`${v}`),
+    sql`, `,
+  )}]::text[]`;
+}
+
+/** jsonb expression appending `fileId` to `tool_resources.<resource>.file_ids` if absent (path-initialised). */
+function appendFileIdExpr(resource: string, fileId: string): SQL {
+  const fileIdsPath = sql`array[${resource}, 'file_ids']::text[]`;
+  const base = sql`jsonb_set(
+    coalesce(${agents.toolResources}, '{}'::jsonb),
+    array[${resource}]::text[],
+    coalesce(${agents.toolResources} -> ${resource}, '{}'::jsonb) || jsonb_build_object(
+      'file_ids',
+      coalesce(${agents.toolResources} #> array[${resource}, 'file_ids']::text[], '[]'::jsonb)
+    ),
+    true
+  )`;
+  const value = sql`${JSON.stringify(fileId)}::jsonb`;
+  return sql`jsonb_set(${base}, ${fileIdsPath},
+    CASE WHEN (${base}) #> ${fileIdsPath} @> ${value}
+         THEN (${base}) #> ${fileIdsPath}
+         ELSE ((${base}) #> ${fileIdsPath}) || ${value}
+    END, true)`;
+}
+
+/** jsonb expression removing `fileIds` from `base`'s `<resource>.file_ids` path (no-op when path absent). */
+function removeFileIdsExpr(base: SQL, resource: string, fileIds: string[]): SQL {
+  const fileIdsPath = sql`array[${resource}, 'file_ids']::text[]`;
+  return sql`CASE WHEN (${base}) #> ${fileIdsPath} IS NULL THEN (${base})
+    ELSE jsonb_set((${base}), ${fileIdsPath},
+      coalesce(
+        (SELECT jsonb_agg(e.value)
+           FROM jsonb_array_elements_text((${base}) #> ${fileIdsPath}) e
+          WHERE e.value <> ALL(${textArray(fileIds)})),
+        '[]'::jsonb)
+    )
+  END`;
+}
+
+export interface AgentDeps {
+  /** Removes all ACL permissions for a resource. Injected from PermissionService. */
+  removeAllPermissions: (params: { resourceType: string; resourceId: unknown }) => Promise<void>;
+  /** Gets actions. Created by createActionMethods. */
+  getActions: (
+    searchParams: QueryFilter<unknown>,
+    includeSensitive?: boolean,
+  ) => Promise<unknown[]>;
+  /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
+  getSoleOwnedResourceIds: (
+    userObjectId: string,
+    resourceTypes: string | string[],
+  ) => Promise<string[]>;
+}
+
+export function createAgentMethods(deps: AgentDeps): {
+  getAgent: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent | null>;
+  getAgentVersions: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent['versions'] | null>;
   getAgentWithVersionCount: (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
   ) => Promise<(IAgent & { version: number }) | null>;
-  getAgents: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent[]>;
+  getAgents: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent[]>;
   createAgent: (agentData: Record<string, unknown>) => Promise<IAgent>;
   hasAgentWithMCPServerName: ({
     agentIds,
     serverName,
   }: {
-    agentIds: Types.ObjectId[];
+    agentIds: string[];
     serverName: string;
   }) => Promise<boolean>;
-  getMCPServerNamesByAgentIds: (agentIds: Types.ObjectId[]) => Promise<string[]>;
+  getMCPServerNamesByAgentIds: (agentIds: string[]) => Promise<string[]>;
   updateAgent: (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     updateData: Record<string, unknown>,
     options?: {
       updatingUserId?: string | null;
@@ -275,10 +619,10 @@ export function createAgentMethods(
       skipVersioning?: boolean;
     },
   ) => Promise<IAgent | null>;
-  deleteAgent: (searchParameter: FilterQuery<IAgent>) => Promise<IAgent | null>;
+  deleteAgent: (searchParameter: QueryFilter<IAgent>) => Promise<IAgent | null>;
   deleteUserAgents: (userId: string) => Promise<void>;
   revertAgentVersion: (
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     versionIndex: number,
   ) => Promise<IAgent>;
   countPromotedAgents: () => Promise<number>;
@@ -300,7 +644,7 @@ export function createAgentMethods(
     after,
     includeSkillConfig,
   }: {
-    accessibleIds?: Types.ObjectId[];
+    accessibleIds?: string[];
     otherParams?: Record<string, unknown>;
     limit?: number | null;
     after?: string | null;
@@ -334,9 +678,8 @@ export function createAgentMethods(
    * Create an agent with the provided data.
    */
   async function createAgent(agentData: Record<string, unknown>): Promise<IAgent> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
     if (Array.isArray(agentData.skills) && agentData.skills.length > 0) {
-      const prunedSkills = await filterExistingSkillIds(mongoose, agentData.skills as string[]);
+      const prunedSkills = await filterExistingSkillIds(agentData.skills as string[]);
       agentData.skills = prunedSkills;
       /** Fail closed when pruning empties a non-empty allowlist — empty +
        *  enabled means the full catalog, and hygiene must never widen scope. */
@@ -346,28 +689,36 @@ export function createAgentMethods(
     }
     const { author: _author, ...versionData } = agentData;
     const timestamp = new Date();
-    const initialAgentData = {
-      ...agentData,
-      versions: [
-        {
-          ...versionData,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        },
-      ],
+    const versionEntry = { ...versionData, createdAt: timestamp, updatedAt: timestamp };
+
+    const columns = mapContractToColumns(agentData);
+    const values: AgentInsert = {
+      ...columns,
+      id: newId(),
+      agentId: agentData.id as string,
+      provider: agentData.provider as string,
+      model: agentData.model as string,
+      author: String(agentData.author),
       category: (agentData.category as string) || 'general',
       mcpServerNames: extractMCPServerNames(agentData.tools as string[] | undefined),
+      versions: [versionEntry],
+      tenantId: getInsertTenantId(),
     };
 
-    return (await Agent.create(initialAgentData)).toObject() as IAgent;
+    const [row] = await getDb().insert(agents).values(values).returning();
+    return toAgentDoc(row);
   }
 
   /**
    * Get an agent document based on the provided search parameter.
    */
-  async function getAgent(searchParameter: FilterQuery<IAgent>): Promise<IAgent | null> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    return await Agent.findOne(searchParameter).lean<IAgent>();
+  async function getAgent(searchParameter: QueryFilter<IAgent>): Promise<IAgent | null> {
+    const rows = await getDb()
+      .select()
+      .from(agents)
+      .where(and(...agentConditions(searchParameter)))
+      .limit(1);
+    return rows.length ? toAgentDoc(rows[0]) : null;
   }
 
   /**
@@ -376,16 +727,17 @@ export function createAgentMethods(
    * when no agent matches the search parameter.
    */
   async function getAgentVersions(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
   ): Promise<IAgent['versions'] | null> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const result = await Agent.findOne(searchParameter, { versions: 1, _id: 0 }).lean<
-      Pick<IAgent, 'versions'>
-    >();
-    if (!result) {
+    const rows = await getDb()
+      .select({ versions: agents.versions })
+      .from(agents)
+      .where(and(...agentConditions(searchParameter)))
+      .limit(1);
+    if (!rows.length) {
       return null;
     }
-    return result.versions ?? [];
+    return (rows[0].versions ?? []) as IAgent['versions'];
   }
 
   /**
@@ -393,76 +745,89 @@ export function createAgentMethods(
    * Used when loading the editor so large version histories aren't transferred eagerly.
    */
   async function getAgentWithVersionCount(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
   ): Promise<(IAgent & { version: number }) | null> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const [agent] = await Agent.aggregate<IAgent & { version: number }>([
-      { $match: searchParameter },
-      { $addFields: { version: { $size: { $ifNull: ['$versions', []] } } } },
-      { $project: { versions: 0 } },
-    ]);
-    return agent ?? null;
+    const rows = await getDb()
+      .select()
+      .from(agents)
+      .where(and(...agentConditions(searchParameter)))
+      .limit(1);
+    if (!rows.length) {
+      return null;
+    }
+    const versionsArr = (rows[0].versions ?? []) as unknown[];
+    const doc = toAgentDoc(rows[0]) as IAgent & { version: number; versions?: unknown };
+    doc.version = versionsArr.length;
+    delete doc.versions;
+    return doc;
   }
 
   /**
    * Get multiple agent documents based on the provided search parameters.
    */
-  async function getAgents(searchParameter: FilterQuery<IAgent>): Promise<IAgent[]> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    return await Agent.find(searchParameter).lean<IAgent[]>();
+  async function getAgents(searchParameter: QueryFilter<IAgent>): Promise<IAgent[]> {
+    const rows = await getDb()
+      .select()
+      .from(agents)
+      .where(and(...agentConditions(searchParameter)));
+    return rows.map(toAgentDoc);
   }
 
   async function hasAgentWithMCPServerName({
     agentIds,
     serverName,
   }: {
-    agentIds: Types.ObjectId[];
+    agentIds: string[];
     serverName: string;
   }): Promise<boolean> {
     if (agentIds.length === 0) {
       return false;
     }
-
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const agent = await Agent.exists({
-      _id: { $in: agentIds },
-      mcpServerNames: serverName,
-    });
-
-    return agent !== null;
+    const ids = agentIds.map(String).filter(isUuid);
+    if (ids.length === 0) {
+      return false;
+    }
+    const rows = await getDb()
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(inArray(agents.id, ids), sql`${serverName} = ANY(${agents.mcpServerNames})`))
+      .limit(1);
+    return rows.length > 0;
   }
 
-  async function getMCPServerNamesByAgentIds(agentIds: Types.ObjectId[]): Promise<string[]> {
+  async function getMCPServerNamesByAgentIds(agentIds: string[]): Promise<string[]> {
     if (agentIds.length === 0) {
       return [];
     }
-
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const agents = await Agent.find(
-      {
-        _id: { $in: agentIds },
-        mcpServerNames: { $exists: true, $not: { $size: 0 } },
-      },
-      { mcpServerNames: 1 },
-    ).lean<Array<Pick<IAgent, 'mcpServerNames'>>>();
+    const ids = agentIds.map(String).filter(isUuid);
+    if (ids.length === 0) {
+      return [];
+    }
+    const rows = await getDb()
+      .select({ mcpServerNames: agents.mcpServerNames })
+      .from(agents)
+      .where(
+        and(
+          inArray(agents.id, ids),
+          sql`coalesce(array_length(${agents.mcpServerNames}, 1), 0) > 0`,
+        ),
+      );
 
     const serverNames = new Set<string>();
-    for (const agent of agents) {
-      for (const serverName of agent.mcpServerNames ?? []) {
+    for (const row of rows) {
+      for (const serverName of row.mcpServerNames ?? []) {
         serverNames.add(serverName);
       }
     }
-
     return Array.from(serverNames);
   }
 
   /**
-   * Update an agent with new data without overwriting existing properties,
-   * or create a new agent if it doesn't exist.
-   * When an agent is updated, a copy of the current state will be saved to the versions array.
+   * Update an agent with new data without overwriting existing properties.
+   * When an agent is updated, a copy of the current state is saved to the versions array.
    */
   async function updateAgent(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     updateData: Record<string, unknown>,
     options: {
       updatingUserId?: string | null;
@@ -470,35 +835,38 @@ export function createAgentMethods(
       skipVersioning?: boolean;
     } = {},
   ): Promise<IAgent | null> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
     const { updatingUserId = null, forceVersion = false, skipVersioning = false } = options;
-    const mongoOptions = { new: true, upsert: false };
 
-    const currentAgent = await Agent.findOne(searchParameter);
-    if (currentAgent) {
-      const {
-        __v,
-        _id,
-        id: __id,
-        versions,
-        author: _author,
-        ...versionData
-      } = currentAgent.toObject() as unknown as Record<string, unknown>;
-      const { $push, $pull, $addToSet, ...directUpdates } = updateData;
+    const push = updateData.$push as Record<string, unknown> | undefined;
+    const pull = updateData.$pull;
+    const addToSet = updateData.$addToSet as Record<string, unknown> | undefined;
+    const directUpdates: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(updateData)) {
+      if (key !== '$push' && key !== '$pull' && key !== '$addToSet') {
+        directUpdates[key] = value;
+      }
+    }
 
-      /** Self-heal: drop allowlist ids whose skill doc no longer exists.
-       *  A dangling id keeps the allowlist non-empty while scoping the
-       *  runtime catalog to an empty intersection — silently disabling
-       *  skills for the agent. When pruning empties a non-empty allowlist,
-       *  fail closed and disable skills: empty + enabled means the full
-       *  catalog, and hygiene must never widen scope. (An explicit user
-       *  `skills: []` submission skips this branch and keeps the
-       *  full-catalog semantics.) */
+    const conds = agentConditions(searchParameter);
+    const currentRows = await getDb()
+      .select()
+      .from(agents)
+      .where(and(...conds))
+      .limit(1);
+    const currentRow = currentRows[0];
+
+    let versionEntry: Record<string, unknown> | null = null;
+    let shouldCreateVersion = false;
+
+    if (currentRow) {
+      const fields = agentDocFields(currentRow);
+      const versionData = toVersionData(fields);
+      const currentActions = fields.actions as string[] | undefined;
+      const currentVersions = (currentRow.versions ?? []) as Record<string, unknown>[];
+
+      /** Self-heal: drop allowlist ids whose skill doc no longer exists; fail closed on empty. */
       if (Array.isArray(directUpdates.skills) && directUpdates.skills.length > 0) {
-        const prunedSkills = await filterExistingSkillIds(
-          mongoose,
-          directUpdates.skills as string[],
-        );
+        const prunedSkills = await filterExistingSkillIds(directUpdates.skills as string[]);
         directUpdates.skills = prunedSkills;
         updateData.skills = prunedSkills;
         if (prunedSkills.length === 0) {
@@ -508,31 +876,22 @@ export function createAgentMethods(
       }
 
       // Sync mcpServerNames when tools are updated
-      if ((directUpdates as Record<string, unknown>).tools !== undefined) {
-        const mcpServerNames = extractMCPServerNames(
-          (directUpdates as Record<string, unknown>).tools as string[],
-        );
-        (directUpdates as Record<string, unknown>).mcpServerNames = mcpServerNames;
+      if (directUpdates.tools !== undefined) {
+        const mcpServerNames = extractMCPServerNames(directUpdates.tools as string[]);
+        directUpdates.mcpServerNames = mcpServerNames;
         updateData.mcpServerNames = mcpServerNames;
       }
 
       let actionsHash: string | null = null;
-
-      // Generate actions hash if agent has actions
-      if (currentAgent.actions && currentAgent.actions.length > 0) {
-        const actionIds = currentAgent.actions
-          .map((action: string) => {
-            const parts = action.split(actionDelimiter);
-            return parts[1];
-          })
+      if (currentActions && currentActions.length > 0) {
+        const actionIds = currentActions
+          .map((action: string) => action.split(actionDelimiter)[1])
           .filter(Boolean);
-
         if (actionIds.length > 0) {
           try {
             const actions = await getActions({ action_id: { $in: actionIds } }, true);
-
             actionsHash = await generateActionMetadataHash(
-              currentAgent.actions,
+              currentActions,
               actions as Array<{ action_id: string; metadata: Record<string, unknown> | null }>,
             );
           } catch (error) {
@@ -541,54 +900,68 @@ export function createAgentMethods(
         }
       }
 
-      const shouldCreateVersion =
+      shouldCreateVersion =
         !skipVersioning &&
-        (forceVersion || Object.keys(directUpdates).length > 0 || $push || $pull || $addToSet);
+        (forceVersion || Object.keys(directUpdates).length > 0 || !!push || !!pull || !!addToSet);
 
       if (shouldCreateVersion) {
         const duplicateVersion = isDuplicateVersion(
           updateData,
           versionData,
-          versions as Record<string, unknown>[],
+          currentVersions,
           actionsHash,
         );
         if (duplicateVersion && !forceVersion) {
-          const agentObj = currentAgent.toObject() as IAgent & {
-            version?: number;
-            versions?: unknown[];
-          };
-          agentObj.version = (versions as unknown[]).length;
-          return agentObj;
+          const doc = toAgentDoc(currentRow) as IAgent & { version?: number };
+          doc.version = currentVersions.length;
+          return doc;
         }
       }
 
-      const versionEntry: Record<string, unknown> = {
-        ...versionData,
-        ...directUpdates,
-        updatedAt: new Date(),
-      };
-
+      versionEntry = { ...versionData, ...directUpdates, updatedAt: new Date() };
       if (actionsHash) {
         versionEntry.actionsHash = actionsHash;
       }
-
       if (updatingUserId) {
-        versionEntry.updatedBy = new mongoose.Types.ObjectId(updatingUserId);
-      }
-
-      if (shouldCreateVersion) {
-        updateData.$push = {
-          ...(($push as Record<string, unknown>) || {}),
-          versions: versionEntry,
-        };
+        versionEntry.updatedBy = updatingUserId;
       }
     }
 
-    return (await Agent.findOneAndUpdate(
-      searchParameter,
-      updateData,
-      mongoOptions,
-    ).lean()) as IAgent | null;
+    const setSource = mapContractToColumns(directUpdates) as PgUpdateSetSource<typeof agents>;
+
+    if (push && push.tools !== undefined) {
+      const values = pushValues(push.tools);
+      setSource.tools = sql`coalesce(${agents.tools}, '{}'::text[]) || ${textArray(values)}`;
+    }
+
+    if (addToSet && 'tools' in addToSet) {
+      const value = String(addToSet.tools);
+      setSource.tools = sql`CASE WHEN ${value} = ANY(coalesce(${agents.tools}, '{}'::text[]))
+        THEN coalesce(${agents.tools}, '{}'::text[])
+        ELSE coalesce(${agents.tools}, '{}'::text[]) || ${textArray([value])} END`;
+    }
+
+    if (addToSet) {
+      for (const [key, value] of Object.entries(addToSet)) {
+        if (key.startsWith('tool_resources.') && key.endsWith('.file_ids')) {
+          const resource = key.slice('tool_resources.'.length, -'.file_ids'.length);
+          setSource.toolResources = appendFileIdExpr(resource, String(value));
+        }
+      }
+    }
+
+    if (shouldCreateVersion && versionEntry) {
+      setSource.versions = sql`${agents.versions} || ${JSON.stringify([versionEntry])}::jsonb`;
+    }
+
+    setSource.updatedAt = new Date();
+
+    const updated = await getDb()
+      .update(agents)
+      .set(setSource)
+      .where(and(...conds))
+      .returning();
+    return updated.length ? toAgentDoc(updated[0]) : null;
   }
 
   /**
@@ -605,44 +978,25 @@ export function createAgentMethods(
     file_id: string;
     updatingUserId?: string;
   }): Promise<IAgent> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
     const searchParameter = { id: agent_id };
     const agent = await getAgent(searchParameter);
     if (!agent) {
       throw new Error('Agent not found for adding resource file');
     }
     const fileIdsPath = `tool_resources.${tool_resource}.file_ids`;
-    await Agent.updateOne(
-      {
-        id: agent_id,
-        [`${fileIdsPath}`]: { $exists: false },
-      },
-      {
-        $set: {
-          [`${fileIdsPath}`]: [],
-        },
-      },
+    const updatedAgent = await updateAgent(
+      searchParameter,
+      { $addToSet: { tools: tool_resource, [fileIdsPath]: file_id } },
+      { updatingUserId },
     );
-
-    const updateDataObj: Record<string, unknown> = {
-      $addToSet: {
-        tools: tool_resource,
-        [fileIdsPath]: file_id,
-      },
-    };
-
-    const updatedAgent = await updateAgent(searchParameter, updateDataObj, {
-      updatingUserId,
-    });
     if (updatedAgent) {
       return updatedAgent;
-    } else {
-      throw new Error('Agent not found for adding resource file');
     }
+    throw new Error('Agent not found for adding resource file');
   }
 
   /**
-   * Removes multiple resource files from an agent using atomic operations.
+   * Removes multiple resource files from an agent using an atomic jsonb rewrite.
    */
   async function removeAgentResourceFiles({
     agent_id,
@@ -651,9 +1005,6 @@ export function createAgentMethods(
     agent_id: string;
     files: Array<{ tool_resource: string; file_id: string }>;
   }): Promise<IAgent> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const searchParameter = { id: agent_id };
-
     const filesByResource = files.reduce(
       (acc: Record<string, string[]>, { tool_resource, file_id }) => {
         if (!acc[tool_resource]) {
@@ -665,26 +1016,30 @@ export function createAgentMethods(
       {},
     );
 
-    const pullAllOps: Record<string, string[]> = {};
-    for (const [resource, fileIds] of Object.entries(filesByResource)) {
-      const fileIdsPath = `tool_resources.${resource}.file_ids`;
-      pullAllOps[fileIdsPath] = fileIds;
-    }
-
-    const updatePullData = { $pullAll: pullAllOps };
-    const agentAfterPull = (await Agent.findOneAndUpdate(searchParameter, updatePullData, {
-      new: true,
-    }).lean()) as IAgent | null;
-
-    if (!agentAfterPull) {
-      const agentExists = await getAgent(searchParameter);
-      if (!agentExists) {
+    const resources = Object.entries(filesByResource);
+    if (resources.length === 0) {
+      const rows = await getDb().select().from(agents).where(eq(agents.agentId, agent_id)).limit(1);
+      if (!rows.length) {
         throw new Error('Agent not found for removing resource files');
       }
-      throw new Error('Failed to update agent during file removal (pull step)');
+      return toAgentDoc(rows[0]);
     }
 
-    return agentAfterPull;
+    let expr: SQL = sql`${agents.toolResources}`;
+    for (const [resource, fileIds] of resources) {
+      expr = removeFileIdsExpr(expr, resource, fileIds);
+    }
+
+    const updated = await getDb()
+      .update(agents)
+      .set({ toolResources: expr })
+      .where(eq(agents.agentId, agent_id))
+      .returning();
+
+    if (!updated.length) {
+      throw new Error('Agent not found for removing resource files');
+    }
+    return toAgentDoc(updated[0]);
   }
 
   /**
@@ -700,136 +1055,159 @@ export function createAgentMethods(
       return { matchedCount: 0, modifiedCount: 0 };
     }
 
-    const Agent = mongoose.models.Agent as Model<IAgent>;
+    let expr: SQL = sql`${agents.toolResources}`;
+    for (const key of TOOL_RESOURCE_KEYS) {
+      expr = removeFileIdsExpr(expr, key, file_ids);
+    }
 
-    const orQuery = TOOL_RESOURCE_KEYS.map((key) => ({
-      [`tool_resources.${key}.file_ids`]: { $in: file_ids },
-    }));
+    const referencesClauses = TOOL_RESOURCE_KEYS.map(
+      (key) =>
+        sql`EXISTS (SELECT 1 FROM jsonb_array_elements_text(${agents.toolResources} #> array[${key}, 'file_ids']::text[]) e WHERE e.value = ANY(${textArray(file_ids)}))`,
+    );
+    const referencesAny = referencesClauses.reduce((acc, c) => sql`${acc} OR ${c}`);
 
-    const pullAllOps = TOOL_RESOURCE_KEYS.reduce<Record<string, string[]>>((acc, key) => {
-      acc[`tool_resources.${key}.file_ids`] = file_ids;
-      return acc;
-    }, {});
+    const updated = await getDb()
+      .update(agents)
+      .set({ toolResources: expr })
+      .where(referencesAny)
+      .returning({ id: agents.id });
 
-    const result = await Agent.updateMany({ $or: orQuery }, { $pullAll: pullAllOps });
-    return {
-      matchedCount: result.matchedCount ?? 0,
-      modifiedCount: result.modifiedCount ?? 0,
-    };
+    return { matchedCount: updated.length, modifiedCount: updated.length };
   }
 
   /**
    * Deletes an agent based on the provided search parameter.
    */
-  async function deleteAgent(searchParameter: FilterQuery<IAgent>): Promise<IAgent | null> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const User = mongoose.models.User as Model<unknown>;
-    const agent = await Agent.findOneAndDelete(searchParameter);
-    if (agent) {
-      await Promise.all([
-        removeAllPermissions({
-          resourceType: ResourceType.AGENT,
-          resourceId: agent._id,
-        }),
-        removeAllPermissions({
-          resourceType: ResourceType.REMOTE_AGENT,
-          resourceId: agent._id,
-        }),
-      ]);
-      try {
-        await Agent.updateMany(
-          { 'edges.to': (agent as unknown as { id: string }).id },
-          { $pull: { edges: { to: (agent as unknown as { id: string }).id } } },
-        );
-      } catch (error) {
-        logger.error('[deleteAgent] Error removing agent from handoff edges', error);
-      }
-      try {
-        await User.updateMany(
-          { 'favorites.agentId': (agent as unknown as { id: string }).id },
-          { $pull: { favorites: { agentId: (agent as unknown as { id: string }).id } } },
-        );
-      } catch (error) {
-        logger.error('[deleteAgent] Error removing agent from user favorites', error);
-      }
+  async function deleteAgent(searchParameter: QueryFilter<IAgent>): Promise<IAgent | null> {
+    const deleted = await getDb()
+      .delete(agents)
+      .where(and(...agentConditions(searchParameter)))
+      .returning();
+    const agent = deleted[0];
+    if (!agent) {
+      return null;
     }
-    return agent ? (agent.toObject() as IAgent) : null;
+
+    await Promise.all([
+      removeAllPermissions({ resourceType: ResourceType.AGENT, resourceId: agent.id }),
+      removeAllPermissions({ resourceType: ResourceType.REMOTE_AGENT, resourceId: agent.id }),
+    ]);
+
+    try {
+      await removeAgentsFromEdges([agent.agentId]);
+    } catch (error) {
+      logger.error('[deleteAgent] Error removing agent from handoff edges', error);
+    }
+    try {
+      await removeAgentsFromFavorites([agent.agentId]);
+    } catch (error) {
+      logger.error('[deleteAgent] Error removing agent from user favorites', error);
+    }
+
+    return toAgentDoc(agent);
+  }
+
+  /** Removes handoff edges pointing to any of `agentIds` from every referencing agent. */
+  async function removeAgentsFromEdges(agentIds: string[]): Promise<void> {
+    await getDb()
+      .update(agents)
+      .set({
+        edges: sql`coalesce((SELECT jsonb_agg(e) FROM jsonb_array_elements(${agents.edges}) e WHERE e->>'to' <> ALL(${textArray(agentIds)})), '[]'::jsonb)`,
+      })
+      .where(
+        sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${agents.edges}) e WHERE e->>'to' = ANY(${textArray(agentIds)}))`,
+      );
+  }
+
+  /** Removes any favorite entry referencing `agentIds` from users' `favorites` (optionally scoped). */
+  async function removeAgentsFromFavorites(agentIds: string[], userIds?: string[]): Promise<void> {
+    const referencing = sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${users.favorites}) e WHERE e->>'agentId' = ANY(${textArray(agentIds)}))`;
+    const where =
+      userIds && userIds.length > 0
+        ? and(inArray(users.id, userIds.filter(isUuid)), referencing)
+        : referencing;
+    await getDb()
+      .update(users)
+      .set({
+        favorites: sql`coalesce((SELECT jsonb_agg(e) FROM jsonb_array_elements(${users.favorites}) e WHERE e->>'agentId' IS NULL OR e->>'agentId' <> ALL(${textArray(agentIds)})), '[]'::jsonb)`,
+      })
+      .where(where);
   }
 
   /**
-   * Deletes agents solely owned by the user and cleans up their ACLs.
-   * Agents with other owners are left intact; the caller is responsible for
-   * removing the user's own ACL principal entries separately.
-   *
-   * Also handles legacy (pre-ACL) agents that only have the author field set,
-   * ensuring they are not orphaned if no permission migration has been run.
+   * Deletes agents solely owned by the user and cleans up their ACLs. Agents with other owners are
+   * left intact. Also handles legacy (pre-ACL) agents that only have the author field set.
    */
   async function deleteUserAgents(userId: string): Promise<void> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const AclEntry = mongoose.models.AclEntry as Model<IAclEntry>;
-    const User = mongoose.models.User as Model<unknown>;
-
+    if (!isUuid(userId)) {
+      return;
+    }
     try {
-      const userObjectId = new mongoose.Types.ObjectId(userId);
-      const soleOwnedObjectIds = await getSoleOwnedResourceIds(userObjectId, [
-        ResourceType.AGENT,
-        ResourceType.REMOTE_AGENT,
-      ]);
+      const soleOwnedIds = (
+        await getSoleOwnedResourceIds(userId, [ResourceType.AGENT, ResourceType.REMOTE_AGENT])
+      ).map(String);
 
-      const authoredAgents = await Agent.find({ author: userObjectId }).select('id _id').lean();
+      const authoredAgents = await getDb()
+        .select({ id: agents.id, agentId: agents.agentId })
+        .from(agents)
+        .where(eq(agents.author, userId));
 
+      const authoredInternalIds = authoredAgents.map((a) => a.id);
       const migratedEntries =
-        authoredAgents.length > 0
-          ? await AclEntry.find({
-              resourceType: { $in: [ResourceType.AGENT, ResourceType.REMOTE_AGENT] },
-              resourceId: { $in: authoredAgents.map((a) => a._id) },
-            })
-              .select('resourceId')
-              .lean()
+        authoredInternalIds.length > 0
+          ? await getDb()
+              .select({ resourceId: aclEntries.resourceId })
+              .from(aclEntries)
+              .where(
+                and(
+                  inArray(aclEntries.resourceType, [ResourceType.AGENT, ResourceType.REMOTE_AGENT]),
+                  inArray(aclEntries.resourceId, authoredInternalIds),
+                ),
+              )
           : [];
-      const migratedIds = new Set(migratedEntries.map((e) => e.resourceId.toString()));
-      const legacyAgents = authoredAgents.filter((a) => !migratedIds.has(a._id.toString()));
+      const migratedIds = new Set(migratedEntries.map((e) => e.resourceId));
+      const legacyAgents = authoredAgents.filter((a) => !migratedIds.has(a.id));
 
       const soleOwnedAgents =
-        soleOwnedObjectIds.length > 0
-          ? await Agent.find({ _id: { $in: soleOwnedObjectIds } })
-              .select('id _id')
-              .lean()
+        soleOwnedIds.length > 0
+          ? await getDb()
+              .select({ id: agents.id, agentId: agents.agentId })
+              .from(agents)
+              .where(inArray(agents.id, soleOwnedIds))
           : [];
 
-      const allAgents = [...soleOwnedAgents, ...legacyAgents];
-
-      if (allAgents.length === 0) {
+      const byInternalId = new Map<string, string>();
+      for (const a of [...soleOwnedAgents, ...legacyAgents]) {
+        byInternalId.set(a.id, a.agentId);
+      }
+      if (byInternalId.size === 0) {
         return;
       }
 
-      const agentIds = allAgents.map((agent) => agent.id);
-      const agentObjectIds = allAgents.map((agent) => agent._id);
+      const internalIds = [...byInternalId.keys()];
+      const agentIds = [...byInternalId.values()];
 
-      await AclEntry.deleteMany({
-        resourceType: { $in: [ResourceType.AGENT, ResourceType.REMOTE_AGENT] },
-        resourceId: { $in: agentObjectIds },
-      });
+      await getDb()
+        .delete(aclEntries)
+        .where(
+          and(
+            inArray(aclEntries.resourceType, [ResourceType.AGENT, ResourceType.REMOTE_AGENT]),
+            inArray(aclEntries.resourceId, internalIds),
+          ),
+        );
 
       try {
-        await Agent.updateMany(
-          { 'edges.to': { $in: agentIds } },
-          { $pull: { edges: { to: { $in: agentIds } } } },
-        );
+        await removeAgentsFromEdges(agentIds);
       } catch (error) {
         logger.error('[deleteUserAgents] Error removing agents from handoff edges', error);
       }
-
       try {
-        await User.updateMany(
-          { 'favorites.agentId': { $in: agentIds } },
-          { $pull: { favorites: { agentId: { $in: agentIds } } } },
-        );
+        await removeAgentsFromFavorites(agentIds);
       } catch (error) {
         logger.error('[deleteUserAgents] Error removing agents from user favorites', error);
       }
 
-      await Agent.deleteMany({ _id: { $in: agentObjectIds } });
+      await getDb().delete(agents).where(inArray(agents.id, internalIds));
     } catch (error) {
       logger.error('[deleteUserAgents] General error:', error);
     }
@@ -846,7 +1224,7 @@ export function createAgentMethods(
     after = null,
     includeSkillConfig = false,
   }: {
-    accessibleIds?: Types.ObjectId[];
+    accessibleIds?: string[];
     otherParams?: Record<string, unknown>;
     limit?: number | null;
     after?: string | null;
@@ -859,90 +1237,86 @@ export function createAgentMethods(
     has_more: boolean;
     after: string | null;
   }> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
     const isPaginated = limit !== null && limit !== undefined;
     const normalizedLimit = isPaginated
       ? Math.min(Math.max(1, parseInt(String(limit)) || 20), 1000)
       : null;
 
-    const baseQuery: Record<string, unknown> = {
-      ...otherParams,
-      _id: { $in: accessibleIds },
-    };
+    const ids = accessibleIds.map(String).filter(isUuid);
+    const conds: SQL[] = [inArray(agents.id, ids), ...agentConditions(otherParams)];
 
     if (after) {
       try {
-        const cursor = JSON.parse(Buffer.from(after, 'base64').toString('utf8'));
-        const { updatedAt, _id } = cursor;
-
-        const cursorCondition = {
-          $or: [
-            { updatedAt: { $lt: new Date(updatedAt) } },
-            {
-              updatedAt: new Date(updatedAt),
-              _id: { $gt: new mongoose.Types.ObjectId(_id) },
-            },
-          ],
+        const cursor = JSON.parse(Buffer.from(after, 'base64').toString('utf8')) as {
+          updatedAt: string;
+          _id: string;
         };
-
-        if (Object.keys(baseQuery).length > 0) {
-          baseQuery.$and = [{ ...baseQuery }, cursorCondition];
-          Object.keys(baseQuery).forEach((key) => {
-            if (key !== '$and') delete baseQuery[key];
-          });
-        } else {
-          Object.assign(baseQuery, cursorCondition);
-        }
+        const cursorDate = new Date(cursor.updatedAt);
+        conds.push(
+          sql`(${agents.updatedAt} < ${cursorDate} OR (${agents.updatedAt} = ${cursorDate} AND ${agents.id} > ${cursor._id}))`,
+        );
       } catch (error) {
         logger.warn('Invalid cursor:', (error as Error).message);
       }
     }
 
-    const projection: Record<string, 1> = {
-      id: 1,
-      _id: 1,
-      name: 1,
-      avatar: 1,
-      author: 1,
-      description: 1,
-      conversation_starters: 1,
-      updatedAt: 1,
-      category: 1,
-      support_contact: 1,
-      is_promoted: 1,
+    const selection = {
+      id: agents.id,
+      agentId: agents.agentId,
+      name: agents.name,
+      avatar: agents.avatar,
+      author: agents.author,
+      description: agents.description,
+      conversationStarters: agents.conversationStarters,
+      updatedAt: agents.updatedAt,
+      category: agents.category,
+      supportContact: agents.supportContact,
+      isPromoted: agents.isPromoted,
+      skills: agents.skills,
+      skillsEnabled: agents.skillsEnabled,
     };
 
-    if (includeSkillConfig) {
-      projection.skills = 1;
-      projection.skills_enabled = 1;
-    }
-
-    let query = Agent.find(baseQuery, projection).sort({ updatedAt: -1, _id: 1 });
-
+    let query = getDb()
+      .select(selection)
+      .from(agents)
+      .where(and(...conds))
+      .orderBy(sql`${agents.updatedAt} DESC`, sql`${agents.id} ASC`)
+      .$dynamic();
     if (isPaginated && normalizedLimit) {
       query = query.limit(normalizedLimit + 1);
     }
 
-    const agents = (await query.lean()) as Array<Record<string, unknown>>;
+    const rows = await query;
 
-    const hasMore = isPaginated && normalizedLimit ? agents.length > normalizedLimit : false;
-    const data = (isPaginated && normalizedLimit ? agents.slice(0, normalizedLimit) : agents).map(
-      (agent) => {
-        if (agent.author) {
-          agent.author = (agent.author as Types.ObjectId).toString();
-        }
-        return agent;
-      },
-    );
+    const hasMore = isPaginated && normalizedLimit ? rows.length > normalizedLimit : false;
+    const pageRows = isPaginated && normalizedLimit ? rows.slice(0, normalizedLimit) : rows;
+
+    const data = pageRows.map((row) => {
+      const doc: Record<string, unknown> = stripNulls({
+        _id: row.id,
+        id: row.agentId,
+        name: row.name,
+        avatar: row.avatar,
+        author: row.author,
+        description: row.description,
+        conversation_starters: row.conversationStarters,
+        updatedAt: row.updatedAt,
+        category: row.category,
+        support_contact: row.supportContact,
+        is_promoted: row.isPromoted,
+      });
+      if (includeSkillConfig) {
+        doc.skills = row.skills;
+        doc.skills_enabled = row.skillsEnabled;
+      }
+      return doc;
+    });
 
     let nextCursor: string | null = null;
     if (isPaginated && hasMore && data.length > 0 && normalizedLimit) {
-      const lastAgent = agents[normalizedLimit - 1];
+      const lastRow = rows[normalizedLimit - 1];
       nextCursor = Buffer.from(
-        JSON.stringify({
-          updatedAt: (lastAgent.updatedAt as Date).toISOString(),
-          _id: (lastAgent._id as Types.ObjectId).toString(),
-        }),
+        JSON.stringify({ updatedAt: lastRow.updatedAt.toISOString(), _id: lastRow.id }),
       ).toString('base64');
     }
 
@@ -960,56 +1334,64 @@ export function createAgentMethods(
    * Reverts an agent to a specific version in its version history.
    */
   async function revertAgentVersion(
-    searchParameter: FilterQuery<IAgent>,
+    searchParameter: QueryFilter<IAgent>,
     versionIndex: number,
   ): Promise<IAgent> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const agent = await Agent.findOne(searchParameter);
-    if (!agent) {
+    const conds = agentConditions(searchParameter);
+    const rows = await getDb()
+      .select()
+      .from(agents)
+      .where(and(...conds))
+      .limit(1);
+    const row = rows[0];
+    if (!row) {
       throw new Error('Agent not found');
     }
 
-    if (!agent.versions || !agent.versions[versionIndex]) {
+    const versionsArr = (row.versions ?? []) as Record<string, unknown>[];
+    if (!versionsArr[versionIndex]) {
       throw new Error(`Version ${versionIndex} not found`);
     }
 
-    const revertToVersion = { ...(agent.versions[versionIndex] as Record<string, unknown>) };
+    const revertToVersion = { ...versionsArr[versionIndex] };
     delete revertToVersion._id;
     delete revertToVersion.id;
     delete revertToVersion.versions;
     delete revertToVersion.author;
     delete revertToVersion.updatedBy;
 
-    /** Version snapshots can predate skill deletions; restoring one verbatim
-     *  would resurrect dangling allowlist ids that scope the catalog to
-     *  nothing. Same self-heal (and fail-closed-on-empty rule) as
-     *  `createAgent`/`updateAgent`. */
+    /** Version snapshots can predate skill deletions; re-prune dangling allowlist ids. */
     if (Array.isArray(revertToVersion.skills) && revertToVersion.skills.length > 0) {
-      const prunedSkills = await filterExistingSkillIds(
-        mongoose,
-        revertToVersion.skills as string[],
-      );
+      const prunedSkills = await filterExistingSkillIds(revertToVersion.skills as string[]);
       revertToVersion.skills = prunedSkills;
       if (prunedSkills.length === 0) {
         revertToVersion.skills_enabled = false;
       }
     }
 
-    const revertedAgent = await Agent.findOneAndUpdate(searchParameter, revertToVersion, {
-      new: true,
-    }).lean<IAgent>();
-    if (!revertedAgent) {
+    const setSource = mapContractToColumns(revertToVersion) as PgUpdateSetSource<typeof agents>;
+    setSource.updatedAt = new Date();
+
+    const updated = await getDb()
+      .update(agents)
+      .set(setSource)
+      .where(and(...conds))
+      .returning();
+    if (!updated.length) {
       throw new Error('Agent not found');
     }
-    return revertedAgent;
+    return toAgentDoc(updated[0]);
   }
 
   /**
    * Counts the number of promoted agents.
    */
   async function countPromotedAgents(): Promise<number> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    return await Agent.countDocuments({ is_promoted: true });
+    const rows = await getDb()
+      .select({ count: sql<number>`count(*)::int` })
+      .from(agents)
+      .where(eq(agents.isPromoted, true));
+    return rows[0]?.count ?? 0;
   }
 
   /** Removes an agent from the favorites of specified users. */
@@ -1017,18 +1399,18 @@ export function createAgentMethods(
     resourceId: string,
     userIds: string[],
   ): Promise<void> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const User = mongoose.models.User as Model<unknown>;
-
-    const agent = await Agent.findOne({ _id: resourceId }, { id: 1 }).lean();
-    if (!agent) {
+    if (!isUuid(resourceId)) {
       return;
     }
-
-    await User.updateMany(
-      { _id: { $in: userIds }, 'favorites.agentId': agent.id },
-      { $pull: { favorites: { agentId: agent.id } } },
-    );
+    const rows = await getDb()
+      .select({ agentId: agents.agentId })
+      .from(agents)
+      .where(eq(agents.id, resourceId))
+      .limit(1);
+    if (!rows.length) {
+      return;
+    }
+    await removeAgentsFromFavorites([rows[0].agentId], userIds);
   }
 
   return {
@@ -1051,6 +1433,18 @@ export function createAgentMethods(
     removeAgentFromUserFavorites,
     removeAgentResourceFilesFromAllAgents,
   };
+}
+
+/** Normalises a Mongo `$push` value (scalar or `{$each: [...]}`) to a text[] parameter. */
+function pushValues(value: unknown): string[] {
+  if (value != null && typeof value === 'object' && '$each' in value) {
+    const each = (value as { $each: unknown }).$each;
+    return Array.isArray(each) ? each.map(String) : [];
+  }
+  if (Array.isArray(value)) {
+    return value.map(String);
+  }
+  return [String(value)];
 }
 
 export type AgentMethods = ReturnType<typeof createAgentMethods>;

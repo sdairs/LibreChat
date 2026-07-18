@@ -1,20 +1,22 @@
-import mongoose, { Types } from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 import {
-  createModels,
+  runAsSystem,
   createMethods,
+  setDbForTests,
   SystemCapabilities,
   CapabilityImplications,
 } from '@librechat/data-schemas';
 import type { SystemCapability } from '@librechat/data-schemas';
 import type { AllMethods } from '@librechat/data-schemas';
+import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
 import {
   generateCapabilityCheck,
   capabilityStore,
   capabilityContextMiddleware,
 } from './capabilities';
 
+// Mock only the logger; every other export (setDbForTests, createMethods, …) stays real so the
+// injected test DB and the method code share one module instance (p2-conventions §7).
 jest.mock('@librechat/data-schemas', () => ({
   ...jest.requireActual('@librechat/data-schemas'),
   logger: {
@@ -25,7 +27,12 @@ jest.mock('@librechat/data-schemas', () => ({
   },
 }));
 
-let mongoServer: MongoMemoryServer;
+// The published `./testing` subpath ships no `.d.ts` (db types are excluded from the dist surface),
+// so `createTestDb`'s handle loses the opaque `DbTestHandle` brand that `setDbForTests` expects.
+// Bridge the two views with one widening assertion (dist-types gap — reported for the harness agent).
+const injectTestDb = setDbForTests as (handle: unknown) => void;
+
+let t: Awaited<ReturnType<typeof createTestDb>>;
 let methods: AllMethods;
 
 const mockGetUserPrincipals = () =>
@@ -40,19 +47,18 @@ const mockHasCapabilityForPrincipals = () =>
   >(methods.hasCapabilityForPrincipals);
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
-  createModels(mongoose);
-  methods = createMethods(mongoose);
+  t = await createTestDb();
+  injectTestDb(t.app);
+  methods = createMethods();
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  injectTestDb(undefined);
+  await t.drop();
 });
 
 beforeEach(async () => {
-  await mongoose.connection.dropDatabase();
+  await truncateAllTables(t);
 });
 
 /**
@@ -71,30 +77,24 @@ function withinRequestContext<T>(fn: () => Promise<T>): Promise<T> {
   });
 }
 
-describe('capabilities integration (real MongoDB)', () => {
-  let adminUser: { _id: Types.ObjectId; id: string; role: string };
-  let regularUser: { _id: Types.ObjectId; id: string; role: string };
+describe('capabilities integration (real Postgres)', () => {
+  let adminUser: { id: string; role: string };
+  let regularUser: { id: string; role: string };
 
   beforeEach(async () => {
-    const User = mongoose.models.User;
-
-    const admin = await User.create({
+    const adminId = await seedUser(t.db, {
       name: 'Admin',
       email: 'admin@test.com',
-      password: 'password123',
-      provider: 'local',
       role: SystemRoles.ADMIN,
     });
-    adminUser = { _id: admin._id, id: admin._id.toString(), role: SystemRoles.ADMIN };
+    adminUser = { id: adminId, role: SystemRoles.ADMIN };
 
-    const user = await User.create({
+    const regularId = await seedUser(t.db, {
       name: 'Regular',
       email: 'user@test.com',
-      password: 'password123',
-      provider: 'local',
       role: SystemRoles.USER,
     });
-    regularUser = { _id: user._id, id: user._id.toString(), role: SystemRoles.USER };
+    regularUser = { id: regularId, role: SystemRoles.USER };
   });
 
   describe('end-to-end with real getUserPrincipals + hasCapabilityForPrincipals', () => {
@@ -171,8 +171,7 @@ describe('capabilities integration (real MongoDB)', () => {
     });
 
     it('grants via group membership are resolved', async () => {
-      const Group = mongoose.models.Group;
-      const group = await Group.create({
+      const group = await methods.createGroup({
         name: 'Editors',
         source: 'local',
         memberIds: [regularUser.id],
@@ -204,23 +203,26 @@ describe('capabilities integration (real MongoDB)', () => {
       expect(await hasCapability(regularUser, SystemCapabilities.READ_USAGE)).toBe(false);
     });
 
-    it('tenant-scoped grant does not leak to platform-level check', async () => {
-      await methods.grantCapability({
-        principalType: PrincipalType.ROLE,
-        principalId: SystemRoles.USER,
-        capability: SystemCapabilities.ACCESS_ADMIN,
-        tenantId: 'tenant-a',
-      });
+    it('tenant-scoped grant does not leak to platform-level check', () =>
+      // Writing/reading an explicit non-'' tenant runs under the system context so RLS is inert and
+      // the method's own tenant-scope SQL is what is exercised (p2-conventions §8).
+      runAsSystem(async () => {
+        await methods.grantCapability({
+          principalType: PrincipalType.ROLE,
+          principalId: SystemRoles.USER,
+          capability: SystemCapabilities.ACCESS_ADMIN,
+          tenantId: 'tenant-a',
+        });
 
-      const platformResult = await hasCapability(regularUser, SystemCapabilities.ACCESS_ADMIN);
-      expect(platformResult).toBe(false);
+        const platformResult = await hasCapability(regularUser, SystemCapabilities.ACCESS_ADMIN);
+        expect(platformResult).toBe(false);
 
-      const tenantResult = await hasCapability(
-        { ...regularUser, tenantId: 'tenant-a' },
-        SystemCapabilities.ACCESS_ADMIN,
-      );
-      expect(tenantResult).toBe(true);
-    });
+        const tenantResult = await hasCapability(
+          { ...regularUser, tenantId: 'tenant-a' },
+          SystemCapabilities.ACCESS_ADMIN,
+        );
+        expect(tenantResult).toBe(true);
+      }));
 
     it('hasConfigCapability falls back to section-specific grant', async () => {
       await methods.grantCapability({
@@ -653,7 +655,7 @@ describe('capabilities integration (real MongoDB)', () => {
       });
 
       for (const [broadCap, impliedCaps] of pairs) {
-        await mongoose.connection.dropDatabase();
+        await truncateAllTables(t);
 
         await methods.grantCapability({
           principalType: PrincipalType.USER,

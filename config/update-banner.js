@@ -1,7 +1,8 @@
 const path = require('path');
-const mongoose = require('mongoose');
+const { randomUUID } = require('crypto');
+const { sql } = require('drizzle-orm');
 const { v5: uuidv5 } = require('uuid');
-const { Banner } = require('@librechat/data-schemas').createModels(mongoose);
+const { getDb, closeDb } = require('@librechat/data-schemas');
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
 const { askQuestion, askMultiLineQuestion, silentExit } = require('./helpers');
 const connect = require('./connect');
@@ -49,6 +50,7 @@ const connect = require('./connect');
   const dateTimeRegex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
   if (displayFrom && !dateTimeRegex.test(displayFrom)) {
     console.red('Error: Invalid date format for displayFrom. Please use yyyy-mm-ddTHH:MM:SSZ.');
+    await closeDb();
     silentExit(1);
   }
 
@@ -62,6 +64,7 @@ const connect = require('./connect');
 
   if (displayTo && !dateTimeRegex.test(displayTo)) {
     console.red('Error: Invalid date format for displayTo. Please use yyyy-mm-ddTHH:MM:SSZ.');
+    await closeDb();
     silentExit(1);
   }
 
@@ -75,6 +78,7 @@ const connect = require('./connect');
 
   if (message.trim() === '') {
     console.red('Error: Message cannot be empty!');
+    await closeDb();
     silentExit(1);
   }
 
@@ -98,39 +102,37 @@ const connect = require('./connect');
     // There is always only one Banner record in the DB.
     // If a Banner exists in the DB, it will be updated.
     // If it doesn't exist, a new one will be added.
-    const existingBanner = await Banner.findOne();
-    if (existingBanner) {
-      result = await Banner.findByIdAndUpdate(
-        existingBanner._id,
-        {
-          displayFrom,
-          displayTo,
-          message,
-          bannerId,
-          isPublic,
-          persistable,
-        },
-        { new: true },
+    const existing = await getDb().execute(sql`SELECT id FROM banners LIMIT 1`);
+    const existingId = existing.rows[0]?.id;
+    if (existingId) {
+      const updated = await getDb().execute(
+        sql`UPDATE banners
+            SET display_from = ${displayFrom}, display_to = ${displayTo}, message = ${message},
+                banner_id = ${bannerId}, is_public = ${isPublic}, persistable = ${persistable},
+                updated_at = now()
+            WHERE id = ${existingId}
+            RETURNING id`,
       );
+      result = updated.rows[0];
     } else {
-      result = await Banner.create({
-        displayFrom,
-        displayTo,
-        message,
-        bannerId,
-        isPublic,
-        persistable,
-      });
+      const inserted = await getDb().execute(
+        sql`INSERT INTO banners (id, banner_id, message, display_from, display_to, is_public, persistable)
+            VALUES (${randomUUID()}, ${bannerId}, ${message}, ${displayFrom}, ${displayTo}, ${isPublic}, ${persistable})
+            RETURNING id`,
+      );
+      result = inserted.rows[0];
     }
   } catch (error) {
     console.red('Error: ' + error.message);
     console.error(error);
+    await closeDb();
     silentExit(1);
   }
 
   if (!result) {
     console.red('Error: Something went wrong while updating the banner!');
     console.error(result);
+    await closeDb();
     silentExit(1);
   }
 
@@ -141,6 +143,7 @@ const connect = require('./connect');
   console.purple(`Banner: ${message}`);
   console.purple(`isPublic: ${isPublic}`);
   console.purple(`persistable: ${persistable}`);
+  await closeDb();
   silentExit(0);
 })();
 

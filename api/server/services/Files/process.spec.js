@@ -623,8 +623,8 @@ describe('processAgentFileUpload', () => {
 
   /* Phase C / option α regression: the upload must persist its sandbox
    * pointer under `metadata.codeEnvRef` (the post-cutover schema). The
-   * legacy `metadata.fileIdentifier` key is silently stripped by mongoose
-   * strict mode and downstream readers (`primeFiles`, `getCodeFilesByIds`,
+   * legacy `metadata.fileIdentifier` key is silently stripped by the strict
+   * metadata schema and downstream readers (`primeFiles`, `getCodeFilesByIds`,
    * `categorizeFileForToolResources`, controller filtering) only check
    * `codeEnvRef`. Storing under the legacy key would orphan the file —
    * priming would skip it on subsequent code-execution turns and the
@@ -790,7 +790,7 @@ describe('processAgentFileUpload', () => {
       );
     });
 
-    it('does not persist legacy fileIdentifier key (mongoose strict drops it)', async () => {
+    it('does not persist legacy fileIdentifier key (strict schema drops it)', async () => {
       setupCodeEnvUpload({ storage_session_id: 'sess-3', file_id: 'fid-3' });
       const req = makeReq();
       await processAgentFileUpload({

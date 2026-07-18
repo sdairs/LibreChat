@@ -1,13 +1,11 @@
 const jwt = require('jsonwebtoken');
-const mongoose = require('mongoose');
 const { isEnabled } = require('@librechat/api');
-const { logger } = require('@librechat/data-schemas');
+const { logger, setDbForTests } = require('@librechat/data-schemas');
 const { Strategy: AppleStrategy } = require('passport-apple');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { createTestDb, truncateAllTables } = require('@librechat/data-schemas/testing');
 const { createSocialUser, handleExistingUser } = require('./process');
 const socialLogin = require('./socialLogin');
-const { findUser } = require('~/models');
-const { User } = require('~/db/models');
+const { createUser } = require('~/models');
 
 jest.mock('jsonwebtoken');
 jest.mock('@librechat/data-schemas', () => {
@@ -30,9 +28,6 @@ jest.mock('@librechat/api', () => ({
   ...jest.requireActual('@librechat/api'),
   isEnabled: jest.fn(),
 }));
-jest.mock('~/models', () => ({
-  findUser: jest.fn(),
-}));
 jest.mock('~/server/services/Config', () => ({
   getAppConfig: jest.fn().mockResolvedValue({
     fileStrategy: 'local',
@@ -41,21 +36,19 @@ jest.mock('~/server/services/Config', () => ({
 }));
 
 describe('Apple Login Strategy', () => {
-  let mongoServer;
+  let t;
   let appleStrategyInstance;
   const OLD_ENV = process.env;
   let getProfileDetails;
 
-  // Start and stop in-memory MongoDB
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
+    t = await createTestDb();
+    setDbForTests(t.app);
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
     process.env = OLD_ENV;
   });
 
@@ -72,7 +65,7 @@ describe('Apple Login Strategy', () => {
 
     // Clear mocks and database
     jest.clearAllMocks();
-    await User.deleteMany({});
+    await truncateAllTables(t);
 
     // Define getProfileDetails within the test scope
     getProfileDetails = ({ idToken, profile }) => {
@@ -220,19 +213,27 @@ describe('Apple Login Strategy', () => {
 
     beforeEach(() => {
       jwt.decode.mockReturnValue(decodedToken);
-      findUser.mockResolvedValue(null);
     });
 
     it('should create a new user if one does not exist and registration is allowed', async () => {
-      // Mock findUser to return null (user does not exist)
-      findUser.mockResolvedValue(null);
+      // The DB is empty, so the real findUser resolves to null (user does not exist).
 
-      // Mock createSocialUser to create a user
-      createSocialUser.mockImplementation(async (userData) => {
-        const user = new User(userData);
-        await user.save();
-        return user;
-      });
+      // Persist a real user via the DAL and return the resulting doc.
+      createSocialUser.mockImplementation(async (userData) =>
+        createUser(
+          {
+            email: userData.email,
+            provider: userData.provider,
+            [userData.providerKey]: userData.providerId,
+            username: userData.username,
+            name: userData.name,
+            emailVerified: userData.emailVerified,
+          },
+          undefined,
+          true,
+          true,
+        ),
+      );
 
       const mockVerifyCallback = jest.fn();
 
@@ -250,7 +251,10 @@ describe('Apple Login Strategy', () => {
         );
       });
 
-      expect(mockVerifyCallback).toHaveBeenCalledWith(null, expect.any(User));
+      expect(mockVerifyCallback).toHaveBeenCalledWith(
+        null,
+        expect.objectContaining({ email: 'jane.doe@example.com' }),
+      );
       const user = mockVerifyCallback.mock.calls[0][1];
       expect(user.email).toBe('jane.doe@example.com');
       expect(user.username).toBe('jane.doe');
@@ -259,23 +263,19 @@ describe('Apple Login Strategy', () => {
     });
 
     it('should handle existing user and update avatarUrl', async () => {
-      // Create an existing user without saving to database
-      const existingUser = new User({
+      // Seed a real apple-provider user; the strategy looks it up by appleId then email.
+      await createUser({
         email: 'jane.doe@example.com',
         username: 'jane.doe',
         name: 'Jane Doe',
         provider: 'apple',
-        providerId: 'apple-sub-9012',
-        avatarUrl: 'old_avatar.png',
+        appleId: 'apple-sub-9012',
+        emailVerified: true,
       });
 
-      // Mock findUser to return the existing user
-      findUser.mockResolvedValue(existingUser);
-
-      // Mock handleExistingUser to update avatarUrl without saving to database
+      // handleExistingUser records the (null) avatarUrl on the doc without further persistence.
       handleExistingUser.mockImplementation(async (user, avatarUrl) => {
         user.avatarUrl = avatarUrl;
-        // Don't call save() to avoid database operations
         return user;
       });
 
@@ -295,10 +295,12 @@ describe('Apple Login Strategy', () => {
         );
       });
 
-      expect(mockVerifyCallback).toHaveBeenCalledWith(null, existingUser);
-      expect(existingUser.avatarUrl).toBeNull(); // As per getProfileDetails
+      const user = mockVerifyCallback.mock.calls[0][1];
+      expect(user.email).toBe('jane.doe@example.com');
+      expect(user.provider).toBe('apple');
+      expect(user.avatarUrl).toBeNull(); // As per getProfileDetails
       expect(handleExistingUser).toHaveBeenCalledWith(
-        existingUser,
+        expect.objectContaining({ email: 'jane.doe@example.com', provider: 'apple' }),
         null,
         expect.objectContaining({
           fileStrategy: 'local',
@@ -362,8 +364,7 @@ describe('Apple Login Strategy', () => {
     });
 
     it('should handle errors during user creation', async () => {
-      // Mock findUser to return null (user does not exist)
-      findUser.mockResolvedValue(null);
+      // The DB is empty, so the real findUser resolves to null (user does not exist).
 
       // Mock createSocialUser to throw an error
       createSocialUser.mockImplementation(() => {

@@ -11,7 +11,6 @@ import type {
   UpsertSkillFileInput,
 } from '@librechat/data-schemas';
 import type { Request, Response } from 'express';
-import type { Types } from 'mongoose';
 import type { ImportLimits } from './limits';
 import { resolveRequestTenantId } from '~/middleware/tenant';
 import { DEFAULT_SKILL_IMPORT_LIMITS } from './limits';
@@ -103,9 +102,9 @@ function isDuplicateKeyError(error: unknown): boolean {
 export interface ImportSkillDeps {
   limits?: Partial<ImportLimits> | ((req: ServerRequest) => Partial<ImportLimits> | undefined);
   createSkill: (data: CreateSkillInput) => Promise<CreateSkillResult>;
-  getSkillById: (id: string | Types.ObjectId) => Promise<(ISkill & { _id: Types.ObjectId }) | null>;
+  getSkillById: (id: string) => Promise<(ISkill & { _id: string }) | null>;
   deleteSkill: (id: string) => Promise<{ deleted: boolean }>;
-  upsertSkillFile: (row: UpsertSkillFileInput) => Promise<ISkillFile & { _id: Types.ObjectId }>;
+  upsertSkillFile: (row: UpsertSkillFileInput) => Promise<ISkillFile & { _id: string }>;
   saveBuffer: (
     req: Request,
     params: {
@@ -125,7 +124,7 @@ export interface ImportSkillDeps {
     principalType: string;
     principalId: string;
     resourceType: string;
-    resourceId: Types.ObjectId;
+    resourceId: string;
     accessRoleId: string;
     grantedBy: string;
   }) => Promise<unknown>;
@@ -135,7 +134,7 @@ interface ServerRequest extends Request {
   tenantId?: string;
   user: {
     id: string;
-    _id: Types.ObjectId;
+    _id: string;
     name?: string;
     username?: string;
     tenantId?: string;
@@ -206,7 +205,7 @@ function resolveImportLimits(
 /** Resolve author metadata from the request user. */
 function getAuthorInfo(req: ServerRequest) {
   const user = req.user;
-  const authorId = (user._id ?? user.id) as unknown as Types.ObjectId;
+  const authorId = (user._id ?? user.id) as unknown as string;
   const authorName = user.name ?? user.username ?? 'Unknown';
   const tenantId = resolveRequestTenantId(req);
   return { authorId, authorName, tenantId };
@@ -216,7 +215,7 @@ function getAuthorInfo(req: ServerRequest) {
 async function grantOwnership(
   deps: ImportSkillDeps,
   userId: string,
-  skillId: Types.ObjectId,
+  skillId: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
     await deps.grantPermission({
@@ -286,7 +285,7 @@ async function handleMarkdown(
     tenantId,
   });
 
-  const skill = result.skill as ISkill & { _id: Types.ObjectId };
+  const skill = result.skill as ISkill & { _id: string };
   const grant = await grantOwnership(deps, req.user.id, skill._id);
   if (!grant.ok) {
     return res.status(500).json({ error: grant.error });
@@ -401,7 +400,7 @@ async function handleZip(
     tenantId,
   });
 
-  const skill = result.skill as ISkill & { _id: Types.ObjectId };
+  const skill = result.skill as ISkill & { _id: string };
 
   // Grant ownership — rolls back skill on failure
   const grant = await grantOwnership(deps, userId, skill._id);

@@ -1,7 +1,7 @@
 name: Agents Integration Tests
 
 # Runs the packages/api `src/agents/**` integration specs (e.g. the durable HITL
-# checkpointer against a real in-process MongoDB via mongodb-memory-server). These
+# checkpointer against a real in-process Postgres via embedded-postgres). These
 # are `*.integration.spec.ts`, which `test:ci` deliberately excludes — without this
 # job they run nowhere and their regressions guard nothing.
 on:
@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   agents_integration_tests:
-    name: Integration Tests that use in-process MongoDB
+    name: Integration Tests that use in-process Postgres
     timeout-minutes: 20
     runs-on: ubuntu-latest
 
@@ -83,7 +83,7 @@ jobs:
         if: steps.cache-api.outputs.cache-hit != 'true'
         run: npm run build:api
 
-      - name: Run agents integration tests (in-process MongoDB)
+      - name: Run agents integration tests (in-process Postgres)
         working-directory: packages/api
         env:
           NODE_ENV: test

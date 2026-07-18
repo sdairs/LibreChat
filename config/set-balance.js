@@ -1,10 +1,10 @@
 const path = require('path');
-const mongoose = require('mongoose');
 const { getBalanceConfig } = require('@librechat/api');
-const { User, Balance } = require('@librechat/data-schemas').createModels(mongoose);
+const { closeDb } = require('@librechat/data-schemas');
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
 const { getAppConfig } = require('~/server/services/Config');
 const { askQuestion, silentExit } = require('./helpers');
+const { findUser, findBalanceByUser, upsertBalanceFields } = require('~/models');
 const connect = require('./connect');
 
 (async () => {
@@ -36,6 +36,7 @@ const connect = require('./connect');
   const balanceConfig = getBalanceConfig(appConfig);
   if (!balanceConfig?.enabled) {
     console.red('Error: Balance is not enabled. Use librechat.yaml to enable it');
+    await closeDb();
     silentExit(1);
   }
 
@@ -48,19 +49,21 @@ const connect = require('./connect');
   // Validate the email
   if (!email.includes('@')) {
     console.red('Error: Invalid email address!');
+    await closeDb();
     silentExit(1);
   }
 
   // Validate the user
-  const user = await User.findOne({ email }).lean();
+  const user = await findUser({ email });
   if (!user) {
     console.red('Error: No user with that email was found!');
+    await closeDb();
     silentExit(1);
   } else {
     console.purple(`Found user: ${user.email}`);
   }
 
-  let balance = await Balance.findOne({ user: user._id }).lean();
+  const balance = await findBalanceByUser(user._id);
   if (!balance) {
     console.purple('User has no balance!');
   } else {
@@ -73,6 +76,7 @@ const connect = require('./connect');
   // Validate the amount
   if (!amount) {
     console.red('Error: Please specify an amount!');
+    await closeDb();
     silentExit(1);
   }
 
@@ -81,14 +85,11 @@ const connect = require('./connect');
    */
   let result;
   try {
-    result = await Balance.findOneAndUpdate(
-      { user: user._id },
-      { tokenCredits: amount },
-      { upsert: true, new: true },
-    ).lean();
+    result = await upsertBalanceFields(user._id, { tokenCredits: +amount });
   } catch (error) {
     console.red('Error: ' + error.message);
     console.error(error);
+    await closeDb();
     silentExit(1);
   }
 
@@ -96,12 +97,14 @@ const connect = require('./connect');
   if (result?.tokenCredits == null) {
     console.red('Error: Something went wrong while updating the balance!');
     console.error(result);
+    await closeDb();
     silentExit(1);
   }
 
   // Done!
   console.green('Balance set successfully!');
   console.purple(`New Balance: ${result.tokenCredits}`);
+  await closeDb();
   silentExit(0);
 })();
 

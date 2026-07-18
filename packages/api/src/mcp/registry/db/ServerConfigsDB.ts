@@ -1,4 +1,3 @@
-import { Types } from 'mongoose';
 import { logger, encryptV2, decryptV2, createMethods } from '@librechat/data-schemas';
 import {
   ResourceType,
@@ -101,12 +100,9 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
   private _dbMethods: AllMethods;
   private _aclService: AccessControlService;
 
-  constructor(mongoose: typeof import('mongoose')) {
-    if (!mongoose) {
-      throw new Error('ServerConfigsDB requires mongoose instance');
-    }
-    this._dbMethods = createMethods(mongoose);
-    this._aclService = new AccessControlService(mongoose);
+  constructor() {
+    this._dbMethods = createMethods();
+    this._aclService = new AccessControlService();
   }
 
   /**
@@ -116,7 +112,7 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * @returns true if user has VIEW access to at least one agent that has this MCP server
    */
   private async hasAccessViaAgent(serverName: string, userId?: string): Promise<boolean> {
-    let accessibleAgentIds: Types.ObjectId[];
+    let accessibleAgentIds: string[];
 
     if (!userId) {
       /** Publicly accessible agents */
@@ -366,8 +362,8 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * @returns record of parsed configs
    */
   public async getAll(userId?: string, role?: string): Promise<Record<string, ParsedServerConfig>> {
-    let directlyAccessibleMCPIds: Types.ObjectId[] = [];
-    let accessibleAgentIds: Types.ObjectId[] = [];
+    let directlyAccessibleMCPIds: string[] = [];
+    let accessibleAgentIds: string[] = [];
 
     if (!userId) {
       logger.debug(`[ServerConfigsDB.getAll] fetching all publicly shared mcp servers`);
@@ -456,12 +452,10 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     serverDBDoc: MCPServerDocument,
   ): Promise<ParsedServerConfig> {
     const authorId =
-      serverDBDoc.author != null
-        ? (serverDBDoc.author as unknown as Types.ObjectId | string).toString()
-        : undefined;
+      serverDBDoc.author != null ? (serverDBDoc.author as unknown as string).toString() : undefined;
     const config: ParsedServerConfig = {
       ...serverDBDoc.config,
-      dbId: (serverDBDoc._id as Types.ObjectId).toString(),
+      dbId: (serverDBDoc._id as string).toString(),
       source: 'user',
       updatedAt: serverDBDoc.updatedAt?.getTime(),
       ...(authorId ? { author: authorId } : {}),

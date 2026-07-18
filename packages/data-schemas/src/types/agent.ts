@@ -1,4 +1,3 @@
-import { Document, Types } from 'mongoose';
 import type {
   GraphEdge,
   MemoryScope,
@@ -12,7 +11,8 @@ export interface ISupportContact {
   email?: string;
 }
 
-export interface IAgent extends Omit<Document, 'model'> {
+export interface IAgent {
+  _id: string;
   id: string;
   name?: string;
   description?: string;
@@ -32,7 +32,7 @@ export interface IAgent extends Omit<Document, 'model'> {
   skills_enabled?: boolean;
   tool_kwargs?: Array<unknown>;
   actions?: string[];
-  author: Types.ObjectId;
+  author: string;
   authorName?: string;
   hide_sequential_outputs?: boolean;
   end_after_tools?: boolean;

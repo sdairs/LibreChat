@@ -1,15 +1,13 @@
-import mongoose, { Types } from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
-import { logger, createMethods, createModels } from '@librechat/data-schemas';
+import { v7 as uuidv7 } from 'uuid';
+import { logger, createMethods, setDbForTests } from '@librechat/data-schemas';
 import { ErrorTypes } from 'librechat-data-provider';
+import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
 import type { IUser, UserMethods } from '@librechat/data-schemas';
-import type { CommandStartedEvent } from 'mongodb';
-import type { FilterQuery } from 'mongoose';
 import { recordOpenIDUserLookup } from '~/app/metrics';
 import { findOpenIDUser, getOpenIdEmail, getOpenIdIssuer, normalizeOpenIdIssuer } from './openid';
 
 function newId() {
-  return new Types.ObjectId();
+  return uuidv7();
 }
 
 jest.mock('@librechat/data-schemas', () => ({
@@ -772,81 +770,30 @@ describe('findOpenIDUser', () => {
   });
 });
 
-type CapturedFindCommand = {
-  find?: unknown;
-  filter?: unknown;
-};
+// The published `./testing` subpath ships no `.d.ts`, so `createTestDb`'s handle loses the opaque
+// brand that `setDbForTests` expects. Bridge the two views with one widening assertion.
+const injectTestDb = setDbForTests as (handle: unknown) => void;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function planContainsStage(value: unknown, stage: string): boolean {
-  if (!isRecord(value)) return false;
-  if (value.stage === stage) return true;
-
-  return Object.values(value).some((entry) => {
-    if (Array.isArray(entry)) return entry.some((item) => planContainsStage(item, stage));
-    return planContainsStage(entry, stage);
-  });
-}
-
-function getTotalDocsExamined(explain: unknown): number | undefined {
-  if (!isRecord(explain)) return undefined;
-  const executionStats = explain.executionStats;
-  if (!isRecord(executionStats)) return undefined;
-  const totalDocsExamined = executionStats.totalDocsExamined;
-  return typeof totalDocsExamined === 'number' ? totalDocsExamined : undefined;
-}
-
-describe('findOpenIDUser Mongo compatibility', () => {
-  let mongoServer: MongoMemoryServer;
-  let User: mongoose.Model<IUser>;
+/**
+ * Exercises `findOpenIDUser` against the real PG-backed `findUser` (users domain is PG now). The
+ * former Mongo-only characterization (index-scan/IXSCAN health, `commandStarted` filter capture, the
+ * legacy `openidIssuer: { $exists: false }` fallback) is dropped: those assert MongoDB query-plan
+ * internals with no PG analog, and the PG `findUser` intentionally rejects the `$exists` operator, so
+ * the legacy issuer-less migration path cannot run against PG (a fresh PG deployment has no
+ * issuer-less rows to migrate). The findOpenIDUser query-sequence logic stays fully covered by the
+ * `findUser`-mocked suites above.
+ */
+describe('findOpenIDUser Postgres resolution', () => {
+  let t: Awaited<ReturnType<typeof createTestDb>>;
   let methods: ReturnType<typeof createMethods>;
 
   const issuer = 'https://issuer.example.com';
   const originalOpenIdIssuer = process.env.OPENID_ISSUER;
 
-  async function seedUsers(count: number) {
-    await User.insertMany(
-      Array.from({ length: count }, (_, index) => ({
-        email: `filler-${index}@example.com`,
-        provider: 'openid',
-        openidId: `filler-sub-${index}`,
-        openidIssuer: issuer,
-        idOnTheSource: `filler-oid-${index}`,
-      })),
-    );
-  }
-
-  async function captureFindFilters<T>(run: () => Promise<T>): Promise<{
-    result: T;
-    filters: unknown[];
-  }> {
-    const filters: unknown[] = [];
-    const client = mongoose.connection.getClient();
-    const listener = (event: CommandStartedEvent) => {
-      const command = event.command as CapturedFindCommand;
-      if (event.commandName === 'find' && command.find === User.collection.name) {
-        filters.push(command.filter);
-      }
-    };
-
-    client.on('commandStarted', listener);
-    try {
-      const result = await run();
-      return { result, filters };
-    } finally {
-      client.off('commandStarted', listener);
-    }
-  }
-
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    await mongoose.connect(mongoServer.getUri(), { monitorCommands: true });
-    createModels(mongoose);
-    User = mongoose.models.User as mongoose.Model<IUser>;
-    methods = createMethods(mongoose);
+    t = await createTestDb();
+    injectTestDb(t.app);
+    methods = createMethods();
   });
 
   afterAll(async () => {
@@ -855,19 +802,17 @@ describe('findOpenIDUser Mongo compatibility', () => {
     } else {
       process.env.OPENID_ISSUER = originalOpenIdIssuer;
     }
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    injectTestDb(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
     process.env.OPENID_ISSUER = issuer;
-    await mongoose.connection.dropDatabase();
-    await User.syncIndexes();
+    await truncateAllTables(t);
   });
 
-  it('keeps exact issuer lookup indexable on a seeded user collection', async () => {
-    await seedUsers(1500);
-    await User.create({
+  it('resolves a user by exact openidId + issuer against the real database', async () => {
+    await seedUser(t.db, {
       email: 'target@example.com',
       provider: 'openid',
       openidId: 'target-sub',
@@ -875,47 +820,19 @@ describe('findOpenIDUser Mongo compatibility', () => {
       idOnTheSource: 'target-oid',
     });
 
-    const { result, filters } = await captureFindFilters(() =>
-      findOpenIDUser({
-        openidId: 'target-sub',
-        idOnTheSource: 'target-oid',
-        openidIssuer: issuer,
-        findUser: methods.findUser,
-      }),
-    );
-
-    expect(result.user?.email).toBe('target@example.com');
-    expect(filters).toEqual([{ openidId: 'target-sub', openidIssuer: issuer }]);
-
-    const explain = await User.findOne(filters[0] as FilterQuery<IUser>).explain('executionStats');
-    expect(planContainsStage(explain, 'IXSCAN')).toBe(true);
-    expect(getTotalDocsExamined(explain)).toBeLessThanOrEqual(1);
-  });
-
-  it('resolves legacy issuer-less users without nested or disjunctive filters', async () => {
-    await User.create({
-      email: 'legacy@example.com',
-      provider: 'openid',
-      openidId: 'legacy-sub',
-      idOnTheSource: 'legacy-oid',
+    const findUserSpy = jest.fn(methods.findUser);
+    const result = await findOpenIDUser({
+      openidId: 'target-sub',
+      idOnTheSource: 'target-oid',
+      openidIssuer: issuer,
+      findUser: findUserSpy,
     });
 
-    const { result, filters } = await captureFindFilters(() =>
-      findOpenIDUser({
-        openidId: 'legacy-sub',
-        idOnTheSource: 'legacy-oid',
-        openidIssuer: issuer,
-        findUser: methods.findUser,
-      }),
-    );
-
-    expect(result.user?.email).toBe('legacy@example.com');
-    expect(result.migration).toBe(true);
-    expect(filters).toEqual([
-      { openidId: 'legacy-sub', openidIssuer: issuer },
-      { idOnTheSource: 'legacy-oid', openidIssuer: issuer },
-      { openidId: 'legacy-sub', openidIssuer: { $exists: false } },
-    ]);
+    expect(result.user?.email).toBe('target@example.com');
+    expect(result.migration).toBe(false);
+    // The exact-issuer hit resolves on the first lookup — no idOnTheSource or legacy fallbacks.
+    expect(findUserSpy).toHaveBeenCalledTimes(1);
+    expect(findUserSpy).toHaveBeenCalledWith({ openidId: 'target-sub', openidIssuer: issuer });
   });
 });
 

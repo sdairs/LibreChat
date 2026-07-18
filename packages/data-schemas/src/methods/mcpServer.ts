@@ -1,24 +1,45 @@
 import { nanoid } from 'nanoid';
-import type { Model, RootFilterQuery, Types } from 'mongoose';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+
+import type { SQL } from 'drizzle-orm';
 import type { MCPOptions } from 'librechat-data-provider';
-import type { MCPServerDocument } from '../types';
+import type { QueryFilter, MCPServerDocument } from '../types';
+
+import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
+import { mcpServers } from '~/db/schema';
 import logger from '~/config/winston';
 
 const NORMALIZED_LIMIT_DEFAULT = 20;
-const MAX_CREATE_RETRIES = 5;
+const MAX_CREATE_RETRIES = 10;
 const RETRY_BASE_DELAY_MS = 25;
+const RETRY_MAX_DELAY_MS = 200;
+
+type MCPServerRow = typeof mcpServers.$inferSelect;
 
 /**
- * Helper to check if an error is a MongoDB duplicate key error.
- * Since serverName is the only unique index on MCPServer, any E11000 error
- * during creation is necessarily a serverName collision.
+ * Boundary cast: a mapped PG row (plain object with string ids) is
+ * presented as the frozen `MCPServerDocument` contract.
  */
-function isDuplicateKeyError(error: unknown): boolean {
-  if (error && typeof error === 'object' && 'code' in error) {
-    const mongoError = error as { code: number };
-    return mongoError.code === 11000;
-  }
-  return false;
+function toLean(doc: object): MCPServerDocument {
+  return doc as MCPServerDocument;
+}
+
+/**
+ * Maps a `mcp_servers` row to a lean, Mongo-parity document: `id`→`_id` (uuid string), parsed
+ * `config`, `null` `author` dropped by `stripNulls`.
+ */
+function toMCPServerDoc(row: MCPServerRow): MCPServerDocument {
+  return toLean(
+    stripNulls({
+      _id: row.id,
+      serverName: row.serverName,
+      config: row.config as MCPOptions,
+      author: row.author,
+      tenantId: row.tenantId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }),
+  );
 }
 
 /**
@@ -44,23 +65,89 @@ function generateServerNameFromTitle(title: string): string {
   return slug || 'mcp-server'; // Fallback if empty
 }
 
-export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
+/**
+ * Finds the next available server name by checking DB and reserved-name collisions.
+ * If baseName is taken or reserved, returns baseName-2, baseName-3, etc. RLS scopes the DB scan to
+ * the active tenant, matching the Mongo tenant-isolation plugin.
+ */
+async function findNextAvailableServerName(
+  baseName: string,
+  reservedServerNames: Set<string> = new Set(),
+): Promise<string> {
+  const escapedBaseName = escapeRegex(baseName);
+  const pattern = `^${escapedBaseName}(-[0-9]+)?$`;
+  const existing = await getDb()
+    .select({ serverName: mcpServers.serverName })
+    .from(mcpServers)
+    .where(sql`${mcpServers.serverName} ~ ${pattern}`);
+
+  const patternRegex = new RegExp(`^${escapedBaseName}(-\\d+)?$`);
+  const existingNames = new Set([
+    ...existing.map((server) => server.serverName),
+    ...Array.from(reservedServerNames).filter((serverName) => patternRegex.test(serverName)),
+  ]);
+
+  if (existingNames.size === 0) {
+    return baseName;
+  }
+
+  const numbers = Array.from(existingNames).map((serverName) => {
+    const match = serverName.match(/-(\d+)$/);
+    return match ? parseInt(match[1], 10) : 1;
+  });
+
+  const maxNumber = Math.max(...numbers);
+  return `${baseName}-${maxNumber + 1}`;
+}
+
+/** Translates the small set of Mongo `otherParams` filters used by callers into SQL. */
+function buildOtherParamsWhere(otherParams: Record<string, unknown>): SQL | undefined {
+  const conds: SQL[] = [];
+  for (const [key, value] of Object.entries(otherParams)) {
+    if (key === 'serverName') {
+      conds.push(eq(mcpServers.serverName, value as string));
+      continue;
+    }
+    if (key.startsWith('config.')) {
+      const path = key.slice('config.'.length).split('.');
+      conds.push(sql`${mcpServers.config}#>>${`{${path.join(',')}}`} = ${String(value)}`);
+      continue;
+    }
+  }
+  if (conds.length === 0) {
+    return undefined;
+  }
+  return conds.length === 1 ? conds[0] : and(...conds);
+}
+
+interface MCPCursor {
+  updatedAt: string;
+  _id: string;
+}
+
+/** `(updated_at < c.updatedAt) OR (updated_at = c.updatedAt AND id > c._id)` — the keyset predicate. */
+function cursorCondition(cursor: MCPCursor): SQL {
+  const cursorDate = new Date(cursor.updatedAt);
+  return sql`(${mcpServers.updatedAt} < ${cursorDate} OR (${mcpServers.updatedAt} = ${cursorDate} AND ${mcpServers.id} > ${cursor._id}))`;
+}
+
+export function createMCPServerMethods(): {
   createMCPServer: (data: {
     config: MCPOptions;
-    author: string | Types.ObjectId;
+    author: string;
     reservedServerNames?: Iterable<string>;
   }) => Promise<MCPServerDocument>;
   findMCPServerByServerName: (serverName: string) => Promise<MCPServerDocument | null>;
-  findMCPServerByObjectId: (_id: string | Types.ObjectId) => Promise<MCPServerDocument | null>;
-  findMCPServersByAuthor: (authorId: string | Types.ObjectId) => Promise<MCPServerDocument[]>;
+  findMCPServerByObjectId: (_id: string) => Promise<MCPServerDocument | null>;
+  findMCPServersByAuthor: (authorId: string) => Promise<MCPServerDocument[]>;
   getListMCPServersByIds: ({
     ids,
     otherParams,
     limit,
     after,
   }: {
-    ids?: Types.ObjectId[];
-    otherParams?: RootFilterQuery<MCPServerDocument>;
+    ids?: string[];
+    otherParams?: QueryFilter<MCPServerDocument>;
     limit?: number | null;
     after?: string | null;
   }) => Promise<{
@@ -76,150 +163,95 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
     updateData: { config?: MCPOptions },
   ) => Promise<MCPServerDocument | null>;
   deleteMCPServer: (serverName: string) => Promise<MCPServerDocument | null>;
+  deleteMCPServersByIds: (ids: string[]) => Promise<number>;
 } {
   /**
-   * Finds the next available server name by checking DB and reserved-name collisions.
-   * If baseName is taken or reserved, returns baseName-2, baseName-3, etc.
-   */
-  async function findNextAvailableServerName(
-    baseName: string,
-    reservedServerNames: Set<string> = new Set(),
-  ): Promise<string> {
-    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-
-    // Find all servers with matching base name pattern (baseName or baseName-N)
-    const escapedBaseName = escapeRegex(baseName);
-    const matchingNamePattern = new RegExp(`^${escapedBaseName}(-\\d+)?$`);
-    const existing = await MCPServer.find({
-      serverName: { $regex: matchingNamePattern },
-    })
-      .select('serverName')
-      .lean<Array<{ serverName: string }>>();
-
-    const existingNames = new Set([
-      ...existing.map((server) => server.serverName),
-      ...Array.from(reservedServerNames).filter((serverName) =>
-        matchingNamePattern.test(serverName),
-      ),
-    ]);
-
-    if (existingNames.size === 0) {
-      return baseName;
-    }
-
-    // Extract numbers from existing names
-    const numbers = Array.from(existingNames).map((serverName) => {
-      const match = serverName.match(/-(\d+)$/);
-      return match ? parseInt(match[1], 10) : 1;
-    });
-
-    const maxNumber = Math.max(...numbers);
-    return `${baseName}-${maxNumber + 1}`;
-  }
-
-  /**
-   * Create a new MCP server with retry logic for handling race conditions.
-   * When multiple requests try to create servers with the same title simultaneously,
-   * they may get the same serverName from findNextAvailableServerName() before any
-   * creates the record (TOCTOU race condition). This is handled by retrying with
-   * exponential backoff when a duplicate key error occurs.
-   * @param data - Object containing config (with title, description, url, etc.) and author
-   * @returns The created MCP server document
+   * Create a new MCP server, resolving serverName collisions via a retry loop. The Mongo dup-key
+   * (E11000) catch is replaced by `ON CONFLICT (server_name, tenant_id) DO NOTHING`: an empty
+   * RETURNING means the name was taken concurrently (TOCTOU), so a fresh available name is computed
+   * and the insert is retried with capped backoff.
    */
   async function createMCPServer(data: {
     config: MCPOptions;
-    author: string | Types.ObjectId;
+    author: string;
     reservedServerNames?: Iterable<string>;
   }): Promise<MCPServerDocument> {
-    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    let lastError: unknown;
     const reservedServerNames = new Set(data.reservedServerNames ?? []);
+    const author = data.author == null ? null : String(data.author);
 
     for (let attempt = 0; attempt < MAX_CREATE_RETRIES; attempt++) {
-      try {
-        // Generate serverName from title, with fallback to nanoid if no title
-        // Important: regenerate on each attempt to get fresh available name
-        let serverName: string;
-        if (data.config.title) {
-          const baseSlug = generateServerNameFromTitle(data.config.title);
-          serverName = await findNextAvailableServerName(baseSlug, reservedServerNames);
-        } else {
-          serverName = `mcp-${nanoid(16)}`;
-        }
+      let serverName: string;
+      if (data.config.title) {
+        const baseSlug = generateServerNameFromTitle(data.config.title);
+        serverName = await findNextAvailableServerName(baseSlug, reservedServerNames);
+      } else {
+        serverName = `mcp-${nanoid(16)}`;
+      }
 
-        const newServer = await MCPServer.create({
+      const rows = await getDb()
+        .insert(mcpServers)
+        .values({
+          id: newId(),
           serverName,
           config: data.config,
-          author: data.author,
-        });
+          author,
+          tenantId: getInsertTenantId(),
+        })
+        .onConflictDoNothing({ target: [mcpServers.serverName, mcpServers.tenantId] })
+        .returning();
 
-        return newServer.toObject() as MCPServerDocument;
-      } catch (error) {
-        lastError = error;
-
-        // Only retry on duplicate key errors (serverName collision)
-        if (isDuplicateKeyError(error) && attempt < MAX_CREATE_RETRIES - 1) {
-          // Exponential backoff: 10ms, 20ms, 40ms
-          const delay = RETRY_BASE_DELAY_MS * Math.pow(2, attempt);
-          logger.debug(
-            `[createMCPServer] Duplicate serverName detected, retrying (attempt ${attempt + 2}/${MAX_CREATE_RETRIES}) after ${delay}ms`,
-          );
-          await new Promise((resolve) => setTimeout(resolve, delay));
-          continue;
-        }
-
-        // Not a duplicate key error or out of retries - throw immediately
-        throw error;
+      if (rows.length > 0) {
+        return toMCPServerDoc(rows[0]);
       }
+
+      const delay = Math.min(RETRY_BASE_DELAY_MS * Math.pow(2, attempt), RETRY_MAX_DELAY_MS);
+      logger.debug(
+        `[createMCPServer] serverName '${serverName}' taken, retrying (attempt ${attempt + 2}/${MAX_CREATE_RETRIES}) after ${delay}ms`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
 
-    // Should not reach here, but TypeScript requires a return
-    throw lastError;
+    throw new Error('[createMCPServer] Failed to create MCP server after retries');
   }
 
   /**
    * Find an MCP server by serverName
-   * @param serverName - The unique server name identifier
-   * @returns The MCP server document or null
    */
   async function findMCPServerByServerName(serverName: string): Promise<MCPServerDocument | null> {
-    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    return await MCPServer.findOne({ serverName }).lean<MCPServerDocument>();
+    const rows = await getDb()
+      .select()
+      .from(mcpServers)
+      .where(eq(mcpServers.serverName, serverName))
+      .limit(1);
+    return rows.length > 0 ? toMCPServerDoc(rows[0]) : null;
   }
 
   /**
-   * Find an MCP server by MongoDB ObjectId
-   * @param _id - The MongoDB ObjectId
-   * @returns The MCP server document or null
+   * Find an MCP server by its primary-key uuid (formerly the Mongo ObjectId).
    */
-  async function findMCPServerByObjectId(
-    _id: string | Types.ObjectId,
-  ): Promise<MCPServerDocument | null> {
-    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    return await MCPServer.findById(_id).lean<MCPServerDocument>();
+  async function findMCPServerByObjectId(_id: string): Promise<MCPServerDocument | null> {
+    const rows = await getDb()
+      .select()
+      .from(mcpServers)
+      .where(eq(mcpServers.id, String(_id)))
+      .limit(1);
+    return rows.length > 0 ? toMCPServerDoc(rows[0]) : null;
   }
 
   /**
-   * Find MCP servers by author
-   * @param authorId - The author's ObjectId or string
-   * @returns Array of MCP server documents
+   * Find MCP servers by author, sorted by most-recently updated.
    */
-  async function findMCPServersByAuthor(
-    authorId: string | Types.ObjectId,
-  ): Promise<MCPServerDocument[]> {
-    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    return await MCPServer.find({ author: authorId })
-      .sort({ updatedAt: -1 })
-      .lean<MCPServerDocument[]>();
+  async function findMCPServersByAuthor(authorId: string): Promise<MCPServerDocument[]> {
+    const rows = await getDb()
+      .select()
+      .from(mcpServers)
+      .where(eq(mcpServers.author, String(authorId)))
+      .orderBy(desc(mcpServers.updatedAt));
+    return rows.map(toMCPServerDoc);
   }
 
   /**
-   * Get a paginated list of MCP servers by IDs with filtering and search
-   * @param ids - Array of ObjectIds to include
-   * @param otherParams - Additional filter parameters (e.g., search)
-   * @param limit - Page size limit (null for no pagination)
-   * @param after - Cursor for pagination
-   * @returns Paginated list of MCP servers
+   * Get a paginated list of MCP servers by IDs with optional filtering and keyset pagination.
    */
   async function getListMCPServersByIds({
     ids = [],
@@ -227,8 +259,8 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
     limit = null,
     after = null,
   }: {
-    ids?: Types.ObjectId[];
-    otherParams?: RootFilterQuery<MCPServerDocument>;
+    ids?: string[];
+    otherParams?: QueryFilter<MCPServerDocument>;
     limit?: number | null;
     after?: string | null;
   }): Promise<{
@@ -236,116 +268,111 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
     has_more: boolean;
     after: string | null;
   }> {
-    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
+    const idStrings = ids.map(String);
+    if (idStrings.length === 0) {
+      return { data: [], has_more: false, after: null };
+    }
+
     const isPaginated = limit !== null && limit !== undefined;
     const normalizedLimit = isPaginated
       ? Math.min(Math.max(1, parseInt(String(limit)) || NORMALIZED_LIMIT_DEFAULT), 100)
       : null;
 
-    // Build base query combining accessible servers with other filters
-    const baseQuery: RootFilterQuery<MCPServerDocument> = { ...otherParams, _id: { $in: ids } };
+    const conds: SQL[] = [inArray(mcpServers.id, idStrings)];
+    const otherWhere = buildOtherParamsWhere(otherParams as Record<string, unknown>);
+    if (otherWhere) {
+      conds.push(otherWhere);
+    }
 
-    // Add cursor condition
     if (after) {
       try {
-        const cursor = JSON.parse(Buffer.from(after, 'base64').toString('utf8'));
-        const { updatedAt, _id } = cursor;
-
-        const cursorCondition = {
-          $or: [
-            { updatedAt: { $lt: new Date(updatedAt) } },
-            { updatedAt: new Date(updatedAt), _id: { $gt: new mongoose.Types.ObjectId(_id) } },
-          ],
-        };
-
-        // Merge cursor condition with base query
-        if (Object.keys(baseQuery).length > 0) {
-          baseQuery.$and = [{ ...baseQuery }, cursorCondition];
-          // Remove the original conditions from baseQuery to avoid duplication
-          Object.keys(baseQuery).forEach((key) => {
-            if (key !== '$and') {
-              delete baseQuery[key];
-            }
-          });
-        }
+        const cursor = JSON.parse(Buffer.from(after, 'base64').toString('utf8')) as MCPCursor;
+        conds.push(cursorCondition(cursor));
       } catch (error) {
-        // Invalid cursor, ignore
         logger.warn('[getListMCPServersByIds] Invalid cursor provided', error);
       }
     }
 
-    if (normalizedLimit === null) {
-      // No pagination - return all matching servers
-      const servers = await MCPServer.find(baseQuery)
-        .sort({ updatedAt: -1, _id: 1 })
-        .lean<MCPServerDocument[]>();
+    const where = conds.length === 1 ? conds[0] : and(...conds);
+    const orderBy = [desc(mcpServers.updatedAt), asc(mcpServers.id)];
 
-      return {
-        data: servers,
-        has_more: false,
-        after: null,
-      };
+    if (normalizedLimit === null) {
+      const rows = await getDb()
+        .select()
+        .from(mcpServers)
+        .where(where)
+        .orderBy(...orderBy);
+      return { data: rows.map(toMCPServerDoc), has_more: false, after: null };
     }
 
-    // Paginated query - assign to const to help TypeScript
-    const servers = await MCPServer.find(baseQuery)
-      .sort({ updatedAt: -1, _id: 1 })
-      .limit(normalizedLimit + 1)
-      .lean<MCPServerDocument[]>();
+    const rows = await getDb()
+      .select()
+      .from(mcpServers)
+      .where(where)
+      .orderBy(...orderBy)
+      .limit(normalizedLimit + 1);
 
-    const hasMore = servers.length > normalizedLimit;
-    const data = hasMore ? servers.slice(0, normalizedLimit) : servers;
+    const hasMore = rows.length > normalizedLimit;
+    const data = (hasMore ? rows.slice(0, normalizedLimit) : rows).map(toMCPServerDoc);
 
-    let nextCursor = null;
+    let nextCursor: string | null = null;
     if (hasMore && data.length > 0) {
       const lastItem = data[data.length - 1];
       nextCursor = Buffer.from(
-        JSON.stringify({
-          updatedAt: lastItem.updatedAt,
-          _id: lastItem._id,
-        }),
+        JSON.stringify({ updatedAt: lastItem.updatedAt, _id: lastItem._id }),
       ).toString('base64');
     }
 
-    return {
-      data,
-      has_more: hasMore,
-      after: nextCursor,
-    };
+    return { data, has_more: hasMore, after: nextCursor };
   }
 
   /**
-   * Update an MCP server
-   * @param serverName - The MCP server ID
-   * @param updateData - Object containing config to update
-   * @returns The updated MCP server document or null
+   * Update an MCP server's config. Returns the updated document (Mongo `new: true`) or null.
    */
   async function updateMCPServer(
     serverName: string,
     updateData: { config?: MCPOptions },
   ): Promise<MCPServerDocument | null> {
-    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    return await MCPServer.findOneAndUpdate(
-      { serverName },
-      { $set: updateData },
-      { new: true, runValidators: true },
-    ).lean<MCPServerDocument>();
+    if (updateData.config === undefined) {
+      return findMCPServerByServerName(serverName);
+    }
+    const rows = await getDb()
+      .update(mcpServers)
+      .set({ config: updateData.config })
+      .where(eq(mcpServers.serverName, serverName))
+      .returning();
+    return rows.length > 0 ? toMCPServerDoc(rows[0]) : null;
   }
 
   /**
-   * Delete an MCP server
-   * @param serverName - The MCP server ID
-   * @returns The deleted MCP server document or null
+   * Delete an MCP server by serverName. Returns the deleted document or null.
    */
   async function deleteMCPServer(serverName: string): Promise<MCPServerDocument | null> {
-    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    return await MCPServer.findOneAndDelete({ serverName }).lean<MCPServerDocument>();
+    const rows = await getDb()
+      .delete(mcpServers)
+      .where(eq(mcpServers.serverName, serverName))
+      .returning();
+    return rows.length > 0 ? toMCPServerDoc(rows[0]) : null;
   }
 
   /**
-   * Get MCP servers by their serverName strings
-   * @param names - Array of serverName strings to fetch
-   * @returns Object containing array of MCP server documents
+   * Delete MCP servers by their primary-key uuids. Returns the number of rows removed. Ports the
+   * `UserController` sole-owner cleanup `deleteMany({ _id: { $in } })`.
+   */
+  async function deleteMCPServersByIds(ids: string[]): Promise<number> {
+    const idStrings = ids.map(String);
+    if (idStrings.length === 0) {
+      return 0;
+    }
+    const rows = await getDb()
+      .delete(mcpServers)
+      .where(inArray(mcpServers.id, idStrings))
+      .returning({ id: mcpServers.id });
+    return rows.length;
+  }
+
+  /**
+   * Get MCP servers by their serverName strings.
    */
   async function getListMCPServersByNames({ names = [] }: { names: string[] }): Promise<{
     data: MCPServerDocument[];
@@ -353,11 +380,11 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
     if (names.length === 0) {
       return { data: [] };
     }
-    const MCPServer = mongoose.models.MCPServer as Model<MCPServerDocument>;
-    const servers = await MCPServer.find({ serverName: { $in: names } }).lean<
-      MCPServerDocument[]
-    >();
-    return { data: servers };
+    const rows = await getDb()
+      .select()
+      .from(mcpServers)
+      .where(inArray(mcpServers.serverName, names));
+    return { data: rows.map(toMCPServerDoc) };
   }
 
   return {
@@ -369,6 +396,7 @@ export function createMCPServerMethods(mongoose: typeof import('mongoose')): {
     getListMCPServersByNames,
     updateMCPServer,
     deleteMCPServer,
+    deleteMCPServersByIds,
   };
 }
 

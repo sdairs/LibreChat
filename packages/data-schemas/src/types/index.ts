@@ -1,6 +1,6 @@
-import type { Types } from 'mongoose';
-
-export type ObjectId = Types.ObjectId;
+/** Runtime identifier type. Ids are uuid strings end-to-end (post-Mongo). */
+export type ObjectId = string;
+export * from './db';
 export * from './app';
 export * from './cache';
 export * from './user';

@@ -1,4 +1,3 @@
-const mongoose = require('mongoose');
 const express = require('express');
 const {
   isEnabled,
@@ -25,6 +24,7 @@ const { FileSources, PermissionTypes, Permissions } = require('librechat-data-pr
 const {
   getFiles,
   updateFile,
+  getConvo,
   getSharedMessages,
   createSharedLink,
   updateSharedLink,
@@ -32,6 +32,7 @@ const {
   getSharedLink,
   getSharedLinkFile,
   backfillSharedLinkFiles,
+  getSharedLinkConversationId,
   getRoleByName,
 } = require('~/models');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
@@ -56,13 +57,7 @@ const resolveSharedLinkExpiration = (req, conversationId) =>
   getSharedLinkExpiration(
     { req, conversationId },
     {
-      getConvo: async (userId, sourceConversationId) => {
-        const Conversation = mongoose.models.Conversation;
-        return Conversation.findOne(
-          { conversationId: sourceConversationId, user: userId },
-          'isTemporary expiredAt',
-        ).lean();
-      },
+      getConvo: (userId, sourceConversationId) => getConvo(userId, sourceConversationId),
       createExpirationDate: createTempChatExpirationDate,
       logger,
     },
@@ -494,13 +489,12 @@ router.patch('/:shareId', requireJwtAuth, configMiddleware, async (req, res) => 
     }
 
     let expiredAt;
-    const SharedLink = mongoose.models.SharedLink;
-    const existing = await SharedLink.findOne(
-      { shareId: req.params.shareId, user: req.user.id },
-      'conversationId',
-    ).lean();
-    if (existing?.conversationId) {
-      expiredAt = await resolveSharedLinkExpiration(req, existing.conversationId);
+    const existingConversationId = await getSharedLinkConversationId(
+      req.user.id,
+      req.params.shareId,
+    );
+    if (existingConversationId) {
+      expiredAt = await resolveSharedLinkExpiration(req, existingConversationId);
     }
     if (expiredAt != null && !isActiveExpirationDate(expiredAt)) {
       return res.status(404).end();

@@ -1,20 +1,51 @@
-import { Types } from 'mongoose';
+import { and, asc, eq, isNull } from 'drizzle-orm';
+
 import type * as t from '~/types';
+
+import { getDb, getInsertTenantId, newId, stripNulls } from '~/db';
+import { memories } from '~/db/schema';
 import logger from '~/config/winston';
 
-/**
- * Formats a date in YYYY-MM-DD format
- */
+type MemoryRow = typeof memories.$inferSelect;
+
+/** Formats a date in YYYY-MM-DD format */
 const formatDate = (date: Date): string => {
   return date.toISOString().split('T')[0];
 };
 
-/** Partition filter: `agentId: null` matches both null and missing fields,
- *  so pre-partition entries remain part of the shared personal pool. */
-const partitionFilter = (agentId?: string) => ({ agentId: agentId ?? null });
+/**
+ * Boundary cast: a PG row is mapped to the lean-doc shape here and
+ * presented as the P0 client-contract type (string ids at runtime, which is what consumers read).
+ */
+function toLean<T>(doc: object): T {
+  return doc as T;
+}
 
-// Factory function that takes mongoose instance and returns the methods
-export function createMemoryMethods(mongoose: typeof import('mongoose')): {
+/** Maps a `memories` row to the lean `IMemoryEntryLean` read contract (`_id`/`userId` strings). */
+function toMemoryDoc(row: MemoryRow): t.IMemoryEntryLean {
+  return toLean<t.IMemoryEntryLean>(
+    stripNulls({
+      _id: row.id,
+      userId: row.userId,
+      key: row.key,
+      value: row.value,
+      agentId: row.agentId,
+      tokenCount: row.tokenCount,
+      updated_at: row.updatedAt,
+    }),
+  );
+}
+
+/**
+ * Partition predicate. `agentId` null/omitted matches only the shared personal pool (`agent_id IS
+ * NULL`); a value matches that agent's partition. Mirrors the Mongo `{ agentId: agentId ?? null }`
+ * filter (pre-partition entries with an absent `agent_id` remain in the personal pool).
+ */
+const partitionCondition = (agentId?: string) =>
+  agentId == null ? isNull(memories.agentId) : eq(memories.agentId, agentId);
+
+// Factory function that returns the Postgres-backed memory methods
+export function createMemoryMethods(): {
   setMemory: ({
     userId,
     key,
@@ -30,17 +61,17 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
     agentId,
   }: t.SetMemoryParams) => Promise<t.MemoryResult>;
   deleteMemory: ({ userId, key, agentId }: t.DeleteMemoryParams) => Promise<t.MemoryResult>;
-  getAllUserMemories: (userId: string | Types.ObjectId) => Promise<t.IMemoryEntryLean[]>;
+  getAllUserMemories: (userId: string) => Promise<t.IMemoryEntryLean[]>;
   getUserMemories: ({ userId, agentId }: t.GetUserMemoriesParams) => Promise<t.IMemoryEntryLean[]>;
   getFormattedMemories: ({
     userId,
     agentId,
   }: t.GetFormattedMemoriesParams) => Promise<t.FormattedMemoriesResult>;
-  deleteAllUserMemories: (userId: string | Types.ObjectId) => Promise<number>;
+  deleteAllUserMemories: (userId: string) => Promise<number>;
 } {
   /**
-   * Creates a new memory entry for a user
-   * Throws an error if a memory with the same key already exists
+   * Creates a new memory entry for a user.
+   * Throws an error if a memory with the same key already exists in the partition.
    */
   async function createMemory({
     userId,
@@ -54,23 +85,25 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
         return { ok: false };
       }
 
-      const MemoryEntry = mongoose.models.MemoryEntry;
-      const existingMemory = await MemoryEntry.findOne({
-        userId,
-        key,
-        ...partitionFilter(agentId),
-      });
-      if (existingMemory) {
+      const uid = String(userId);
+      const db = getDb();
+      const [existing] = await db
+        .select({ id: memories.id })
+        .from(memories)
+        .where(and(eq(memories.userId, uid), eq(memories.key, key), partitionCondition(agentId)))
+        .limit(1);
+      if (existing) {
         throw new Error('Memory with this key already exists');
       }
 
-      await MemoryEntry.create({
-        userId,
+      await db.insert(memories).values({
+        id: newId(),
+        userId: uid,
         key,
         value,
         tokenCount,
-        ...(agentId ? { agentId } : {}),
-        updated_at: new Date(),
+        agentId: agentId ?? null,
+        tenantId: getInsertTenantId(),
       });
 
       return { ok: true };
@@ -82,7 +115,9 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
   }
 
   /**
-   * Sets or updates a memory entry for a user
+   * Sets or updates a memory entry for a user via `INSERT … ON CONFLICT … DO UPDATE` on the
+   * `(user_id, agent_id, key, tenant_id)` NULLS-NOT-DISTINCT unique (a nullable `agent_id` cannot
+   * create a duplicate row — the Mongo upsert filter provided this dedup previously).
    */
   async function setMemory({
     userId,
@@ -96,20 +131,21 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
         return { ok: false };
       }
 
-      const MemoryEntry = mongoose.models.MemoryEntry;
-      await MemoryEntry.findOneAndUpdate(
-        { userId, key, ...partitionFilter(agentId) },
-        {
+      await getDb()
+        .insert(memories)
+        .values({
+          id: newId(),
+          userId: String(userId),
+          key,
           value,
           tokenCount,
-          ...(agentId ? { agentId } : {}),
-          updated_at: new Date(),
-        },
-        {
-          upsert: true,
-          new: true,
-        },
-      );
+          agentId: agentId ?? null,
+          tenantId: getInsertTenantId(),
+        })
+        .onConflictDoUpdate({
+          target: [memories.userId, memories.agentId, memories.key, memories.tenantId],
+          set: { value, tokenCount, updatedAt: new Date() },
+        });
 
       return { ok: true };
     } catch (error) {
@@ -120,7 +156,7 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
   }
 
   /**
-   * Deletes a specific memory entry for a user
+   * Deletes a specific memory entry for a user within a partition.
    */
   async function deleteMemory({
     userId,
@@ -128,13 +164,17 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
     agentId,
   }: t.DeleteMemoryParams): Promise<t.MemoryResult> {
     try {
-      const MemoryEntry = mongoose.models.MemoryEntry;
-      const result = await MemoryEntry.findOneAndDelete({
-        userId,
-        key,
-        ...partitionFilter(agentId),
-      });
-      return { ok: !!result };
+      const deleted = await getDb()
+        .delete(memories)
+        .where(
+          and(
+            eq(memories.userId, String(userId)),
+            eq(memories.key, key),
+            partitionCondition(agentId),
+          ),
+        )
+        .returning({ id: memories.id });
+      return { ok: deleted.length > 0 };
     } catch (error) {
       throw new Error(
         `Failed to delete memory: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -145,12 +185,14 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
   /**
    * Gets all memory entries for a user across every partition
    */
-  async function getAllUserMemories(
-    userId: string | Types.ObjectId,
-  ): Promise<t.IMemoryEntryLean[]> {
+  async function getAllUserMemories(userId: string): Promise<t.IMemoryEntryLean[]> {
     try {
-      const MemoryEntry = mongoose.models.MemoryEntry;
-      return (await MemoryEntry.find({ userId }).lean()) as t.IMemoryEntryLean[];
+      const rows = await getDb()
+        .select()
+        .from(memories)
+        .where(eq(memories.userId, String(userId)))
+        .orderBy(asc(memories.createdAt));
+      return rows.map(toMemoryDoc);
     } catch (error) {
       throw new Error(
         `Failed to get all memories: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -167,11 +209,12 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
     agentId,
   }: t.GetUserMemoriesParams): Promise<t.IMemoryEntryLean[]> {
     try {
-      const MemoryEntry = mongoose.models.MemoryEntry;
-      return (await MemoryEntry.find({
-        userId,
-        ...partitionFilter(agentId),
-      }).lean()) as t.IMemoryEntryLean[];
+      const rows = await getDb()
+        .select()
+        .from(memories)
+        .where(and(eq(memories.userId, String(userId)), partitionCondition(agentId)))
+        .orderBy(asc(memories.createdAt));
+      return rows.map(toMemoryDoc);
     } catch (error) {
       throw new Error(
         `Failed to get memories: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -187,13 +230,13 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
     agentId,
   }: t.GetFormattedMemoriesParams): Promise<t.FormattedMemoriesResult> {
     try {
-      const memories = await getUserMemories({ userId, agentId });
+      const memoryList = await getUserMemories({ userId, agentId });
 
-      if (!memories || memories.length === 0) {
+      if (!memoryList || memoryList.length === 0) {
         return { withKeys: '', withoutKeys: '', totalTokens: 0 };
       }
 
-      const sortedMemories = memories.sort(
+      const sortedMemories = memoryList.sort(
         (a, b) => new Date(a.updated_at!).getTime() - new Date(b.updated_at!).getTime(),
       );
 
@@ -226,11 +269,13 @@ export function createMemoryMethods(mongoose: typeof import('mongoose')): {
   /**
    * Deletes all memory entries for a user
    */
-  async function deleteAllUserMemories(userId: string | Types.ObjectId): Promise<number> {
+  async function deleteAllUserMemories(userId: string): Promise<number> {
     try {
-      const MemoryEntry = mongoose.models.MemoryEntry;
-      const result = await MemoryEntry.deleteMany({ userId });
-      return result.deletedCount;
+      const deleted = await getDb()
+        .delete(memories)
+        .where(eq(memories.userId, String(userId)))
+        .returning({ id: memories.id });
+      return deleted.length;
     } catch (error) {
       throw new Error(
         `Failed to delete all user memories: ${error instanceof Error ? error.message : 'Unknown error'}`,

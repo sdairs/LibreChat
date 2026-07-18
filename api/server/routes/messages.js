@@ -51,7 +51,7 @@ router.get('/', async (req, res) => {
         { sortField, sortOrder, limit: pageSize, cursor },
       );
     } else if (search) {
-      const searchResults = await db.searchMessages(search, { filter: `user = "${user}"` }, true);
+      const searchResults = await db.searchMessages(search, { user }, true);
 
       const messages = searchResults.hits || [];
 
@@ -69,7 +69,7 @@ router.get('/', async (req, res) => {
 
       const dbMessages = await db.getMessages({
         user,
-        messageId: { $in: messageIds },
+        messageIds,
       });
 
       const dbMessageMap = {};

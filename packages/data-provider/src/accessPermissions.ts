@@ -21,7 +21,7 @@ export enum PrincipalType {
 }
 
 /**
- * Principal model types for MongoDB references
+ * Principal model types for permission references
  */
 export enum PrincipalModel {
   USER = 'User',

@@ -1,5 +1,6 @@
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, truncateAllTables } = require('@librechat/data-schemas/testing');
 const banViolation = require('./banViolation');
 
 // Mock deleteAllUserSessions since we're testing ban logic, not session deletion
@@ -9,21 +10,21 @@ jest.mock('~/models', () => ({
 }));
 
 describe('banViolation', () => {
-  let mongoServer;
+  let t;
   let req, res, errorMessage;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
+    t = await createTestDb();
+    setDbForTests(t.app);
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await truncateAllTables(t);
     req = {
       ip: '127.0.0.1',
       cookies: {
@@ -35,7 +36,7 @@ describe('banViolation', () => {
     };
     errorMessage = {
       type: 'someViolation',
-      user_id: new mongoose.Types.ObjectId().toString(), // Use valid ObjectId
+      user_id: uuidv7(),
       prev_count: 0,
       violation_count: 0,
     };

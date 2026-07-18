@@ -1,4 +1,3 @@
-const mongoose = require('mongoose');
 const { logger } = require('@librechat/data-schemas');
 const {
   MAX_SKILL_STATES,
@@ -10,23 +9,19 @@ const {
 } = require('@librechat/api');
 const { ResourceType, PermissionBits } = require('librechat-data-provider');
 const { findAccessibleResources } = require('~/server/services/PermissionService');
-const { updateUser, getUserById } = require('~/models');
+const { updateUser, getUserById, filterExistingSkillIds } = require('~/models');
 
 /** Builds the injected deps for `pruneOrphanSkillStates` from live models. */
 function buildPruneDeps(user) {
   return {
     findExistingSkillIds: async (validIds) => {
-      const Skill = mongoose.models.Skill;
-      if (!Skill) {
-        return validIds;
-      }
-      const existing = await Skill.find({ _id: { $in: validIds } })
-        .select('_id')
-        .lean();
+      /* Real (uuid) skill rows come from the PG DAL; deployment skills are synthetic hex ids
+         resolved separately and merged back in. */
+      const existing = await filterExistingSkillIds(validIds);
       const deploymentIds = getDeploymentSkillIds()
         .map((id) => id.toString())
         .filter((id) => validIds.includes(id));
-      return [...existing.map((doc) => doc._id.toString()), ...deploymentIds];
+      return [...existing, ...deploymentIds];
     },
     findAccessibleSkillIds: async () =>
       mergeDeploymentSkillIds(

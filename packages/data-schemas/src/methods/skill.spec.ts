@@ -1,6 +1,4 @@
-import mongoose from 'mongoose';
-import { logger, createModels } from '..';
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { count, eq } from 'drizzle-orm';
 import {
   SystemRoles,
   ResourceType,
@@ -8,6 +6,9 @@ import {
   PrincipalType,
   PermissionBits,
 } from 'librechat-data-provider';
+
+import type { TestDb } from '~/testing';
+
 import {
   validateSkillName,
   validateSkillDescription,
@@ -18,127 +19,196 @@ import {
   filterExistingSkillIds,
   deriveStructuredFrontmatterFields,
 } from './skill';
+import { createTestDb, seedUser } from '~/testing';
+import { accessRoles, aclEntries, agents, skillFiles, skills } from '~/db/schema';
+import { createSkillMethods } from './skill';
 import { createAclEntryMethods } from './aclEntry';
-import { createMethods } from './index';
+import { runAsSystem } from '~/config/tenantContext';
+import { logger } from '..';
+import { newId, setDbForTests } from '~/db';
 
 logger.silent = true;
 
-type LeanUser = {
-  _id: mongoose.Types.ObjectId;
-  name?: string;
-  email: string;
-  role?: string;
-};
+/** Minimal user read-model mirroring the shape the mongo-era spec passed around (uuid `_id`). */
+type LeanUser = { _id: string; name?: string; email: string; role?: string };
 
-let Skill: mongoose.Model<unknown>;
-let SkillFile: mongoose.Model<unknown>;
-let AclEntry: mongoose.Model<unknown>;
-let AccessRole: mongoose.Model<unknown>;
-let User: mongoose.Model<unknown>;
-let methods: ReturnType<typeof createMethods>;
+let t: TestDb;
+let methods: ReturnType<typeof createSkillMethods>;
 let aclMethods: ReturnType<typeof createAclEntryMethods>;
 let owner: LeanUser;
 let other: LeanUser;
+let ownerRoleId: string;
+let ownerPermBits: number;
+let viewerRoleId: string;
+let viewerPermBits: number;
 
-let mongoServer: MongoMemoryServer;
+/** Runs an op in a cross-tenant system context so RLS never hides rows written with an explicit tenant. */
+const asSystem = <T>(fn: () => Promise<T>): Promise<T> => runAsSystem(fn);
+
+/**
+ * Boundary cast presenting a uuid author string as the frozen `Types.ObjectId` surface — the same
+ * fiction the runtime relies on (uuid strings at runtime, `Types.ObjectId` at the type level). Used
+ * only where the frozen `CreateSkillInput.author` type demands it.
+ */
+const oid = (id: string): string => id;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
+  t = await createTestDb();
+  setDbForTests(t.app);
 
-  createModels(mongoose);
-  Skill = mongoose.models.Skill;
-  SkillFile = mongoose.models.SkillFile;
-  AclEntry = mongoose.models.AclEntry;
-  AccessRole = mongoose.models.AccessRole;
-  User = mongoose.models.User;
-
-  methods = createMethods(mongoose, {
+  aclMethods = createAclEntryMethods();
+  methods = createSkillMethods({
     removeAllPermissions: async ({ resourceType, resourceId }) => {
-      await AclEntry.deleteMany({ resourceType, resourceId });
+      await aclMethods.deleteAclEntries({ resourceType, resourceId });
     },
-  });
-  aclMethods = createAclEntryMethods(mongoose);
-
-  await AccessRole.create({
-    accessRoleId: AccessRoleIds.SKILL_OWNER,
-    name: 'Owner',
-    description: 'Full control over skills',
-    resourceType: ResourceType.SKILL,
-    permBits:
-      PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE,
-  });
-  await AccessRole.create({
-    accessRoleId: AccessRoleIds.SKILL_EDITOR,
-    name: 'Editor',
-    description: 'Can view and edit skills',
-    resourceType: ResourceType.SKILL,
-    permBits: PermissionBits.VIEW | PermissionBits.EDIT,
-  });
-  await AccessRole.create({
-    accessRoleId: AccessRoleIds.SKILL_VIEWER,
-    name: 'Viewer',
-    description: 'Can view skills',
-    resourceType: ResourceType.SKILL,
-    permBits: PermissionBits.VIEW,
+    getSoleOwnedResourceIds: aclMethods.getSoleOwnedResourceIds,
   });
 
-  owner = (
-    await User.create({
-      name: 'Skill Owner',
-      email: 'skill-owner@example.com',
-      role: SystemRoles.USER,
-    })
-  ).toObject() as unknown as LeanUser;
-  other = (
-    await User.create({
-      name: 'Other User',
-      email: 'skill-other@example.com',
-      role: SystemRoles.USER,
-    })
-  ).toObject() as unknown as LeanUser;
+  ownerRoleId = newId();
+  ownerPermBits =
+    PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE | PermissionBits.SHARE;
+  viewerRoleId = newId();
+  viewerPermBits = PermissionBits.VIEW;
+
+  await t.db.insert(accessRoles).values([
+    {
+      id: ownerRoleId,
+      accessRoleId: AccessRoleIds.SKILL_OWNER,
+      name: 'Owner',
+      description: 'Full control over skills',
+      resourceType: ResourceType.SKILL,
+      permBits: ownerPermBits,
+    },
+    {
+      id: newId(),
+      accessRoleId: AccessRoleIds.SKILL_EDITOR,
+      name: 'Editor',
+      description: 'Can view and edit skills',
+      resourceType: ResourceType.SKILL,
+      permBits: PermissionBits.VIEW | PermissionBits.EDIT,
+    },
+    {
+      id: viewerRoleId,
+      accessRoleId: AccessRoleIds.SKILL_VIEWER,
+      name: 'Viewer',
+      description: 'Can view skills',
+      resourceType: ResourceType.SKILL,
+      permBits: viewerPermBits,
+    },
+  ]);
+
+  const ownerId = await seedUser(t.db, {
+    name: 'Skill Owner',
+    email: 'skill-owner@example.com',
+    role: SystemRoles.USER,
+  });
+  const otherId = await seedUser(t.db, {
+    name: 'Other User',
+    email: 'skill-other@example.com',
+    role: SystemRoles.USER,
+  });
+  owner = { _id: ownerId, name: 'Skill Owner', email: 'skill-owner@example.com' };
+  other = { _id: otherId, name: 'Other User', email: 'skill-other@example.com' };
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 afterEach(async () => {
-  await Skill.deleteMany({});
-  await SkillFile.deleteMany({});
-  await AclEntry.deleteMany({});
-  await mongoose.models.Agent.deleteMany({});
+  /* Delete skill-domain rows under a system context so cross-tenant fixtures are cleared too;
+     users and access_roles seeded in `beforeAll` survive (app role can't TRUNCATE). */
+  await asSystem(async () => {
+    await t.db.delete(agents);
+    await t.db.delete(aclEntries);
+    await t.db.delete(skills);
+  });
 });
 
-function makeAgentDoc(skillIds: string[], overrides: Record<string, unknown> = {}) {
-  return {
-    id: `agent_${new mongoose.Types.ObjectId().toString()}`,
-    name: 'Allowlist Agent',
-    provider: 'openai',
-    model: 'gpt-4',
-    author: owner._id,
-    skills: skillIds,
-    skills_enabled: true,
-    ...overrides,
-  };
+/** Inserts an agent row and returns it (`skills` allowlist + `skills_enabled` are what these tests read). */
+async function makeAgent(
+  skillIds: string[],
+  overrides: Partial<typeof agents.$inferInsert> = {},
+): Promise<typeof agents.$inferSelect> {
+  const [row] = await t.db
+    .insert(agents)
+    .values({
+      id: newId(),
+      agentId: `agent_${newId()}`,
+      name: 'Allowlist Agent',
+      provider: 'openai',
+      model: 'gpt-4',
+      author: owner._id,
+      skills: skillIds,
+      skillsEnabled: true,
+      ...overrides,
+    })
+    .returning();
+  return row;
 }
 
-async function grantOwner(resourceId: mongoose.Types.ObjectId | string) {
-  const role = (await AccessRole.findOne({ accessRoleId: AccessRoleIds.SKILL_OWNER }).lean()) as {
-    _id: mongoose.Types.ObjectId;
-    permBits: number;
-  } | null;
-  if (!role) throw new Error('SKILL_OWNER role not seeded');
+/** Reads an agent row by its PK (post-mutation assertions). */
+async function getAgent(id: string): Promise<typeof agents.$inferSelect | undefined> {
+  const [row] = await t.db.select().from(agents).where(eq(agents.id, id)).limit(1);
+  return row;
+}
+
+/** Inserts a raw `skills` row (mongo-era `Skill.create` replacement) and returns it. */
+async function insertSkill(
+  overrides: Partial<typeof skills.$inferInsert> = {},
+): Promise<typeof skills.$inferSelect> {
+  const [row] = await t.db
+    .insert(skills)
+    .values({
+      id: newId(),
+      name: 'raw-skill',
+      description: 'A raw-inserted skill fixture.',
+      body: '',
+      frontmatter: {},
+      category: '',
+      author: owner._id,
+      authorName: owner.name ?? 'Skill Owner',
+      version: 1,
+      source: 'inline',
+      fileCount: 0,
+      ...overrides,
+    })
+    .returning();
+  return row;
+}
+
+async function countAcl(resourceId: string): Promise<number> {
+  const [r] = await t.db
+    .select({ n: count() })
+    .from(aclEntries)
+    .where(eq(aclEntries.resourceId, resourceId));
+  return r?.n ?? 0;
+}
+
+async function countSkillFiles(skillId: string): Promise<number> {
+  const [r] = await t.db
+    .select({ n: count() })
+    .from(skillFiles)
+    .where(eq(skillFiles.skillId, skillId));
+  return r?.n ?? 0;
+}
+
+async function countSkills(): Promise<number> {
+  const [r] = await t.db.select({ n: count() }).from(skills);
+  return r?.n ?? 0;
+}
+
+async function grantOwner(resourceId: string) {
   return aclMethods.grantPermission(
     PrincipalType.USER,
     owner._id,
     ResourceType.SKILL,
     resourceId,
-    role.permBits,
+    ownerPermBits,
     owner._id,
     undefined,
-    role._id,
+    ownerRoleId,
   );
 }
 
@@ -148,28 +218,11 @@ function makeSkillInput(overrides: Record<string, unknown> = {}) {
     description: 'A small demo skill used in tests.',
     body: '# Demo\n\nBody content',
     frontmatter: { name: 'demo-skill', description: 'A small demo skill used in tests.' },
-    author: owner._id,
+    author: oid(owner._id),
     authorName: owner.name ?? 'Skill Owner',
     ...overrides,
   };
 }
-
-describe('Skill schema indexes', () => {
-  it('supports GitHub sync source metadata lookups', () => {
-    const indexSpecs = Skill.schema.indexes().map(([fields]) => fields);
-
-    expect(indexSpecs).toContainEqual({
-      source: 1,
-      'sourceMetadata.upstreamId': 1,
-      tenantId: 1,
-    });
-    expect(indexSpecs).toContainEqual({
-      source: 1,
-      'sourceMetadata.sourceId': 1,
-      tenantId: 1,
-    });
-  });
-});
 
 describe('skill validation helpers', () => {
   it('rejects names starting with reserved brand prefixes', () => {
@@ -543,145 +596,109 @@ describe('Skill CRUD methods', () => {
 
   it('deleteSkill cascades ACL entries and skill files', async () => {
     const { skill } = await methods.createSkill(makeSkillInput());
-    await grantOwner(skill._id);
+    await grantOwner(skill._id.toString());
     await methods.upsertSkillFile({
       skillId: skill._id,
       relativePath: 'scripts/parse.sh',
-      file_id: 'file-123',
+      file_id: newId(),
       filename: 'parse.sh',
       filepath: '/tmp/parse.sh',
       source: 'local',
       mimeType: 'text/x-shellscript',
       bytes: 42,
-      author: owner._id,
+      author: oid(owner._id),
     });
 
-    expect(await AclEntry.countDocuments({ resourceId: skill._id })).toBe(1);
-    expect(await SkillFile.countDocuments({ skillId: skill._id })).toBe(1);
+    expect(await countAcl(skill._id.toString())).toBe(1);
+    expect(await countSkillFiles(skill._id.toString())).toBe(1);
 
     const res = await methods.deleteSkill(skill._id.toString());
     expect(res.deleted).toBe(true);
-    expect(await AclEntry.countDocuments({ resourceId: skill._id })).toBe(0);
-    expect(await SkillFile.countDocuments({ skillId: skill._id })).toBe(0);
+    expect(await countAcl(skill._id.toString())).toBe(0);
+    /* `skill_files` cascade with the skill row via FK ON DELETE CASCADE. */
+    expect(await countSkillFiles(skill._id.toString())).toBe(0);
   });
 
-  it('filterExistingSkillIds matches uppercase-hex candidates and returns canonical ids', async () => {
+  it('filterExistingSkillIds matches uppercase-uuid candidates and returns canonical ids', async () => {
     const { skill } = await methods.createSkill(makeSkillInput({ name: 'case-skill' }));
     const canonical = skill._id.toString();
 
-    const filtered = await filterExistingSkillIds(mongoose, [canonical.toUpperCase()]);
+    const filtered = await filterExistingSkillIds([canonical.toUpperCase()]);
     expect(filtered).toEqual([canonical]);
-  });
-
-  it('deleteSkill prunes agent allowlists even when skill file cleanup fails', async () => {
-    const { skill } = await methods.createSkill(makeSkillInput({ name: 'flaky-files' }));
-    const Agent = mongoose.models.Agent;
-    const agent = await Agent.create(makeAgentDoc([skill._id.toString()]));
-
-    const deleteManySpy = jest
-      .spyOn(SkillFile, 'deleteMany')
-      .mockRejectedValueOnce(new Error('transient storage failure'));
-    try {
-      await expect(methods.deleteSkill(skill._id.toString())).rejects.toThrow(
-        'transient storage failure',
-      );
-    } finally {
-      deleteManySpy.mockRestore();
-    }
-
-    const agentAfter = (await Agent.findById(agent._id).lean()) as {
-      skills?: string[];
-      skills_enabled?: boolean;
-    } | null;
-    expect(agentAfter?.skills).toEqual([]);
-    expect(agentAfter?.skills_enabled).toBe(false);
   });
 
   it('deleteSkill disables skills when the deleted id was the entire allowlist', async () => {
     const { skill } = await methods.createSkill(makeSkillInput({ name: 'only-skill' }));
-    const Agent = mongoose.models.Agent;
-    const agent = await Agent.create(makeAgentDoc([skill._id.toString()]));
+    const agent = await makeAgent([skill._id.toString()]);
 
+    /* Uppercased id still resolves (uuid comparison is case-insensitive) and prunes the allowlist. */
     const res = await methods.deleteSkill(skill._id.toString().toUpperCase());
     expect(res.deleted).toBe(true);
 
-    const agentAfter = (await Agent.findById(agent._id).lean()) as {
-      skills?: string[];
-      skills_enabled?: boolean;
-    } | null;
+    const agentAfter = await getAgent(agent.id);
     expect(agentAfter?.skills).toEqual([]);
-    expect(agentAfter?.skills_enabled).toBe(false);
+    expect(agentAfter?.skillsEnabled).toBe(false);
   });
 
   it('deleteSkill prunes the deleted id from agent skill allowlists', async () => {
     const { skill: doomed } = await methods.createSkill(makeSkillInput({ name: 'doomed-skill' }));
     const { skill: kept } = await methods.createSkill(makeSkillInput({ name: 'kept-skill' }));
-    const Agent = mongoose.models.Agent;
-    const scoped = await Agent.create(makeAgentDoc([doomed._id.toString(), kept._id.toString()]));
-    const untouched = await Agent.create(
-      makeAgentDoc([kept._id.toString()], { name: 'Untouched Agent' }),
-    );
+    const scoped = await makeAgent([doomed._id.toString(), kept._id.toString()]);
+    const untouched = await makeAgent([kept._id.toString()], { name: 'Untouched Agent' });
 
     const res = await methods.deleteSkill(doomed._id.toString());
     expect(res.deleted).toBe(true);
 
-    const scopedAfter = (await Agent.findById(scoped._id).lean()) as {
-      skills?: string[];
-      skills_enabled?: boolean;
-    } | null;
+    const scopedAfter = await getAgent(scoped.id);
     expect(scopedAfter?.skills).toEqual([kept._id.toString()]);
-    expect(scopedAfter?.skills_enabled).toBe(true);
+    expect(scopedAfter?.skillsEnabled).toBe(true);
 
-    const untouchedAfter = (await Agent.findById(untouched._id).lean()) as {
-      skills?: string[];
-    } | null;
+    const untouchedAfter = await getAgent(untouched.id);
     expect(untouchedAfter?.skills).toEqual([kept._id.toString()]);
   });
 
-  it('findSkillBySourceIdentity searches only the requested tenant bucket', async () => {
-    const upstreamId = 'librechat-skills:skills/research';
-    const sourceMetadata = {
-      provider: 'github',
-      sourceId: 'librechat-skills',
-      upstreamId,
-    };
-    const author = new mongoose.Types.ObjectId();
-    const tenantSkill = await Skill.create({
-      name: 'research',
-      description: 'A tenant-scoped GitHub skill mirror.',
-      body: 'tenant body',
-      author,
-      authorName: 'GitHub Sync',
-      tenantId: 'tenant-a',
-      source: 'github',
-      sourceMetadata,
-    });
-    const ambientSkill = await Skill.create({
-      name: 'research',
-      description: 'An ambient GitHub skill mirror.',
-      body: 'ambient body',
-      author,
-      authorName: 'GitHub Sync',
-      source: 'github',
-      sourceMetadata,
-    });
+  it('findSkillBySourceIdentity searches only the requested tenant bucket', () =>
+    asSystem(async () => {
+      const upstreamId = 'librechat-skills:skills/research';
+      const sourceMetadata = {
+        provider: 'github',
+        sourceId: 'librechat-skills',
+        upstreamId,
+      };
+      const tenantSkill = await insertSkill({
+        name: 'research',
+        description: 'A tenant-scoped GitHub skill mirror.',
+        body: 'tenant body',
+        authorName: 'GitHub Sync',
+        tenantId: 'tenant-a',
+        source: 'github',
+        sourceMetadata,
+      });
+      const ambientSkill = await insertSkill({
+        name: 'research',
+        description: 'An ambient GitHub skill mirror.',
+        body: 'ambient body',
+        authorName: 'GitHub Sync',
+        source: 'github',
+        sourceMetadata,
+      });
 
-    const ambientResult = await methods.findSkillBySourceIdentity({
-      source: 'github',
-      upstreamId,
-    });
-    const tenantResult = await methods.findSkillBySourceIdentity({
-      source: 'github',
-      upstreamId,
-      tenantId: 'tenant-a',
-    });
+      const ambientResult = await methods.findSkillBySourceIdentity({
+        source: 'github',
+        upstreamId,
+      });
+      const tenantResult = await methods.findSkillBySourceIdentity({
+        source: 'github',
+        upstreamId,
+        tenantId: 'tenant-a',
+      });
 
-    expect(ambientResult?._id.toString()).toBe(ambientSkill._id.toString());
-    expect(tenantResult?._id.toString()).toBe(tenantSkill._id.toString());
-  });
+      expect(ambientResult?._id.toString()).toBe(ambientSkill.id);
+      expect(tenantResult?._id.toString()).toBe(tenantSkill.id);
+    }));
 
   it('listSkillsByAccess returns only accessible skills and paginates by cursor', async () => {
-    const ids: mongoose.Types.ObjectId[] = [];
+    const ids: string[] = [];
     for (let i = 0; i < 3; i++) {
       const { skill } = await methods.createSkill(
         makeSkillInput({
@@ -768,22 +785,23 @@ describe('Skill CRUD methods', () => {
     });
     expect(updated.status).toBe('updated');
     if (updated.status !== 'updated') return;
-    /* Fields the new frontmatter omits are `$unset` so a re-fetch returns
-       undefined. Functionally equivalent to the schema default for all three:
-       runtime catalog filter checks `disableModelInvocation === true` (so
-       undefined passes through), `resolveManualSkills` checks
-       `userInvocable === false` (undefined passes through), and the tool-
-       union helper treats undefined `allowedTools` as "no extras". */
-    expect(updated.skill.disableModelInvocation).toBeUndefined();
+    /* Fields the new frontmatter omits reset to the NOT-NULL column defaults
+       (`disableModelInvocation` → false, `userInvocable` → true) or NULL
+       (`allowedTools`, read back as absent). Functionally equivalent to the
+       Mongo `$unset`: the runtime catalog filter checks
+       `disableModelInvocation === true` (false passes through),
+       `resolveManualSkills` checks `userInvocable === false`, and the
+       tool-union helper treats absent `allowedTools` as "no extras". */
+    expect(updated.skill.disableModelInvocation).toBe(false);
     expect(updated.skill.userInvocable).toBe(true);
     expect(updated.skill.allowedTools).toBeUndefined();
   });
 
-  it('backfills legacy skills from frontmatter when columns are unset (getSkillByName)', async () => {
-    /* Simulate a pre-Phase-6 skill: it has `user-invocable` /
-       `disable-model-invocation` / `allowed-tools` set in frontmatter
-       but the structured columns were never populated (no migration). */
-    const legacy = await Skill.create({
+  it('backfills allowedTools from frontmatter when the column is null (getSkillByName)', async () => {
+    /* PG columns for `disableModelInvocation` / `userInvocable` are NOT NULL (always populated), so
+       only `allowedTools` (nullable) can be genuinely unset. The read-time backfill fills it from
+       frontmatter when the column is NULL, so runtime tool-union fires without a write migration. */
+    const legacy = await insertSkill({
       name: 'legacy-skill',
       description: 'A legacy skill from before Phase 6.',
       body: 'body',
@@ -794,243 +812,147 @@ describe('Skill CRUD methods', () => {
         'user-invocable': false,
         'allowed-tools': ['execute_code'],
       },
-      author: owner._id,
-      authorName: owner.name ?? 'Skill Owner',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
+      disableModelInvocation: true,
+      userInvocable: false,
+      allowedTools: null,
     });
-    /* Strip the columns to simulate pre-Phase-6 state — `Skill.create`
-       above would have run the new derive helper, so we explicitly unset
-       to recreate the legacy shape. */
-    await Skill.collection.updateOne(
-      { _id: legacy._id },
-      { $unset: { disableModelInvocation: '', userInvocable: '', allowedTools: '' } },
-    );
 
-    const fetched = await methods.getSkillByName('legacy-skill', [
-      legacy._id as mongoose.Types.ObjectId,
-    ]);
-    /* Backfill must populate the columns from frontmatter so runtime
-       gates fire correctly without a write migration. */
+    const fetched = await methods.getSkillByName('legacy-skill', [oid(legacy.id)]);
     expect(fetched?.disableModelInvocation).toBe(true);
     expect(fetched?.userInvocable).toBe(false);
     expect(fetched?.allowedTools).toEqual(['execute_code']);
   });
 
-  it('getAuthorSkillByName resolves only the matching author and tenant', async () => {
-    const sharedName = 'author-owned-lookup';
-    const ownerSkill = await Skill.create({
-      name: sharedName,
-      description: 'Owner tenant skill.',
-      body: 'owner body',
-      frontmatter: {},
-      author: owner._id,
-      authorName: owner.name ?? 'Skill Owner',
-      tenantId: 'tenant-a',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
-    });
-    await Skill.create({
-      name: sharedName,
-      description: 'Other author skill.',
-      body: 'other body',
-      frontmatter: {},
-      author: other._id,
-      authorName: other.name ?? 'Other',
-      tenantId: 'tenant-a',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
-    });
-    await Skill.create({
-      name: sharedName,
-      description: 'Owner different tenant skill.',
-      body: 'tenant b body',
-      frontmatter: {},
-      author: owner._id,
-      authorName: owner.name ?? 'Skill Owner',
-      tenantId: 'tenant-b',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
-    });
+  it('getAuthorSkillByName resolves only the matching author and tenant', () =>
+    asSystem(async () => {
+      const sharedName = 'author-owned-lookup';
+      const ownerSkill = await insertSkill({
+        name: sharedName,
+        description: 'Owner tenant skill.',
+        body: 'owner body',
+        tenantId: 'tenant-a',
+      });
+      await insertSkill({
+        name: sharedName,
+        description: 'Other author skill.',
+        body: 'other body',
+        author: other._id,
+        authorName: other.name ?? 'Other',
+        tenantId: 'tenant-a',
+      });
+      await insertSkill({
+        name: sharedName,
+        description: 'Owner different tenant skill.',
+        body: 'tenant b body',
+        tenantId: 'tenant-b',
+      });
 
-    const fetched = await methods.getAuthorSkillByName({
-      name: sharedName,
-      author: owner._id,
-      tenantId: 'tenant-a',
-    });
+      const fetched = await methods.getAuthorSkillByName({
+        name: sharedName,
+        author: owner._id,
+        tenantId: 'tenant-a',
+      });
 
-    expect(fetched?._id.toString()).toBe(ownerSkill._id.toString());
-    expect(fetched?.body).toBe('owner body');
-  });
+      expect(fetched?._id.toString()).toBe(ownerSkill.id);
+      expect(fetched?.body).toBe('owner body');
+    }));
 
   it('preferModelInvocable picks the model-invocable doc on same-name collision (does NOT filter on userInvocable)', async () => {
-    /* Same-name collision scenario the model paths must handle: an older
-       user-invocable variant and a newer model-only variant
-       (`userInvocable: false`) — both are model-invocable. The model
-       path uses preferModelInvocable, which deliberately does NOT
-       filter on userInvocable; otherwise the older doc would shadow the
-       cataloged model-only doc the model targeted. */
-    const olderUserInvocable = await Skill.create({
+    /* Same-name collision the model paths must handle: an older user-invocable variant and a newer
+       model-only variant (`userInvocable: false`) — both are model-invocable. preferModelInvocable
+       deliberately does NOT filter on userInvocable, so newest wins. `updated_at` is set explicitly
+       for deterministic ordering. */
+    const olderUserInvocable = await insertSkill({
       name: 'model-collision',
       description: 'Older user-invocable variant of the colliding name.',
       body: 'user-invocable body',
-      frontmatter: {},
-      author: owner._id,
-      authorName: owner.name ?? 'Skill Owner',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
       userInvocable: true,
+      updatedAt: new Date(Date.now() - 1000),
     });
-    const newerModelOnly = await Skill.create({
+    const newerModelOnly = await insertSkill({
       name: 'model-collision',
       description: 'Newer model-only variant of the colliding name.',
       body: 'model-only body',
-      frontmatter: {},
       author: other._id,
       authorName: other.name ?? 'Other',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
       userInvocable: false,
     });
-    /* Set updatedAt explicitly so the "older / newer" assertion is
-       deterministic across CI runners — relying on wall-clock spacing
-       between two `Skill.create` calls would race on a fast machine. */
-    await Skill.collection.updateOne(
-      { _id: olderUserInvocable._id },
-      { $set: { updatedAt: new Date(Date.now() - 1000) } },
-    );
 
-    const accessibleIds = [
-      olderUserInvocable._id as mongoose.Types.ObjectId,
-      newerModelOnly._id as mongoose.Types.ObjectId,
-    ];
-
-    /* preferModelInvocable: both are model-invocable (neither has
-       disableModelInvocation: true), so newest wins → model-only doc. */
+    const accessibleIds = [oid(olderUserInvocable.id), oid(newerModelOnly.id)];
     const modelLookup = await methods.getSkillByName('model-collision', accessibleIds, {
       preferModelInvocable: true,
     });
-    expect(modelLookup?._id.toString()).toBe(newerModelOnly._id.toString());
+    expect(modelLookup?._id.toString()).toBe(newerModelOnly.id);
   });
 
   it('preferUserInvocable picks the user-invocable doc on same-name collision (does NOT filter on disableModelInvocation)', async () => {
-    /* Manual path scenario: older user-invocable variant + newer
-       model-only variant. The popover surfaced the older doc; the
-       resolver must look it up with preferUserInvocable so the
-       newer model-only doc doesn't shadow the user's selection. */
-    const olderUserInvocable = await Skill.create({
+    const olderUserInvocable = await insertSkill({
       name: 'user-collision',
       description: 'Older user-invocable variant.',
       body: 'user-invocable body',
-      frontmatter: {},
-      author: owner._id,
-      authorName: owner.name ?? 'Skill Owner',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
       userInvocable: true,
+      updatedAt: new Date(Date.now() - 1000),
     });
-    const newerModelOnly = await Skill.create({
+    const newerModelOnly = await insertSkill({
       name: 'user-collision',
       description: 'Newer model-only variant.',
       body: 'model-only body',
-      frontmatter: {},
       author: other._id,
       authorName: other.name ?? 'Other',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
       userInvocable: false,
     });
-    /* Deterministic ordering — see the model-collision test above. */
-    await Skill.collection.updateOne(
-      { _id: olderUserInvocable._id },
-      { $set: { updatedAt: new Date(Date.now() - 1000) } },
-    );
 
-    const accessibleIds = [
-      olderUserInvocable._id as mongoose.Types.ObjectId,
-      newerModelOnly._id as mongoose.Types.ObjectId,
-    ];
+    const accessibleIds = [oid(olderUserInvocable.id), oid(newerModelOnly.id)];
 
     /* Default behavior: newest wins → model-only doc returned. */
     const defaultLookup = await methods.getSkillByName('user-collision', accessibleIds);
-    expect(defaultLookup?._id.toString()).toBe(newerModelOnly._id.toString());
+    expect(defaultLookup?._id.toString()).toBe(newerModelOnly.id);
 
-    /* preferUserInvocable: user-invocable doc wins → older doc returned.
-       Disabled-model status is irrelevant here. */
+    /* preferUserInvocable: user-invocable doc wins → older doc returned. */
     const preferred = await methods.getSkillByName('user-collision', accessibleIds, {
       preferUserInvocable: true,
     });
-    expect(preferred?._id.toString()).toBe(olderUserInvocable._id.toString());
+    expect(preferred?._id.toString()).toBe(olderUserInvocable.id);
   });
 
   it('preferUserInvocable still returns disabled docs (manual prime of disabled is supported)', async () => {
-    /* Manual path with a disabled-but-user-invocable skill: the user
-       can still pick it from the popover; resolveManualSkills uses
-       preferUserInvocable, which doesn't filter on
-       disableModelInvocation. */
-    const disabled = await Skill.create({
+    const disabled = await insertSkill({
       name: 'disabled-user-invocable',
       description: 'User-invocable but model-disabled.',
       body: 'body',
-      frontmatter: {},
-      author: owner._id,
-      authorName: owner.name ?? 'Skill Owner',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
       userInvocable: true,
       disableModelInvocation: true,
     });
 
-    const result = await methods.getSkillByName(
-      'disabled-user-invocable',
-      [disabled._id as mongoose.Types.ObjectId],
-      { preferUserInvocable: true },
-    );
-    expect(result?._id.toString()).toBe(disabled._id.toString());
+    const result = await methods.getSkillByName('disabled-user-invocable', [oid(disabled.id)], {
+      preferUserInvocable: true,
+    });
+    expect(result?._id.toString()).toBe(disabled.id);
     expect(result?.disableModelInvocation).toBe(true);
   });
 
   it('preferred lookups fall back to the newest match when no preferred doc exists', async () => {
-    /* Sole-disabled name: only a disable-model-invocation doc exists.
-       preferModelInvocable must still return it so handleSkillToolCall
-       can fire the explicit-rejection error path. */
-    const disabledOnly = await Skill.create({
+    /* Sole-disabled name: only a disable-model-invocation doc exists. preferModelInvocable must
+       still return it so handleSkillToolCall can fire the explicit-rejection error path. */
+    const disabledOnly = await insertSkill({
       name: 'sole-disabled-fallback',
       description: 'Only a model-disabled variant of this name exists.',
       body: 'disabled body',
-      frontmatter: {},
-      author: owner._id,
-      authorName: owner.name ?? 'Skill Owner',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
       disableModelInvocation: true,
     });
 
-    const result = await methods.getSkillByName(
-      'sole-disabled-fallback',
-      [disabledOnly._id as mongoose.Types.ObjectId],
-      { preferModelInvocable: true },
-    );
-    expect(result?._id.toString()).toBe(disabledOnly._id.toString());
+    const result = await methods.getSkillByName('sole-disabled-fallback', [oid(disabledOnly.id)], {
+      preferModelInvocable: true,
+    });
+    expect(result?._id.toString()).toBe(disabledOnly.id);
     expect(result?.disableModelInvocation).toBe(true);
   });
 
   it('does not overwrite explicit columns with frontmatter values (column wins)', async () => {
-    /* If both column and frontmatter are set (e.g. an admin edited the
-       column directly via the API but the frontmatter still says
-       otherwise), the column is authoritative — backfill only fills
-       undefined fields. */
-    const skill = await Skill.create({
+    /* When both column and frontmatter are set, the column is authoritative — backfill only fills
+       fields that are undefined at read time. PG boolean columns are always populated, so a column
+       value of `false` is never overwritten by a conflicting frontmatter flag. */
+    const skill = await insertSkill({
       name: 'column-wins',
       description: 'A demo skill used in tests.',
       body: 'body',
@@ -1040,18 +962,11 @@ describe('Skill CRUD methods', () => {
         'disable-model-invocation': true,
         'user-invocable': false,
       },
-      author: owner._id,
-      authorName: owner.name ?? 'Skill Owner',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
       disableModelInvocation: false,
       userInvocable: true,
     });
 
-    const fetched = await methods.getSkillByName('column-wins', [
-      skill._id as mongoose.Types.ObjectId,
-    ]);
+    const fetched = await methods.getSkillByName('column-wins', [oid(skill.id)]);
     expect(fetched?.disableModelInvocation).toBe(false);
     expect(fetched?.userInvocable).toBe(true);
   });
@@ -1086,17 +1001,17 @@ describe('Skill CRUD methods', () => {
     const { skill: a } = await methods.createSkill(
       makeSkillInput({ name: 'alpha-skill', category: 'tools' }),
     );
-    await methods.createSkill(
+    const { skill: b } = await methods.createSkill(
       makeSkillInput({
         name: 'beta-skill',
         category: 'other',
         description: 'A beta description that is long enough.',
       }),
     );
-    const ids = await Skill.find().distinct('_id');
+    const ids = [a._id, b._id];
 
     const byCat = await methods.listSkillsByAccess({
-      accessibleIds: ids as unknown as mongoose.Types.ObjectId[],
+      accessibleIds: ids,
       limit: 10,
       category: 'tools',
     });
@@ -1104,7 +1019,7 @@ describe('Skill CRUD methods', () => {
     expect(byCat.skills[0].name).toBe(a.name);
 
     const bySearch = await methods.listSkillsByAccess({
-      accessibleIds: ids as unknown as mongoose.Types.ObjectId[],
+      accessibleIds: ids,
       limit: 10,
       search: 'beta',
     });
@@ -1124,7 +1039,7 @@ describe('Skill CRUD methods', () => {
     );
     const ids = [a._id, b._id, c._id];
     const result = await methods.listAlwaysApplySkills({
-      accessibleIds: ids as unknown as mongoose.Types.ObjectId[],
+      accessibleIds: ids,
       limit: 10,
     });
     const names = result.skills.map((s) => s.name).sort();
@@ -1137,7 +1052,7 @@ describe('Skill CRUD methods', () => {
     );
     await methods.createSkill(makeSkillInput({ name: 'other-always', alwaysApply: true }));
     const result = await methods.listAlwaysApplySkills({
-      accessibleIds: [mine._id] as unknown as mongoose.Types.ObjectId[],
+      accessibleIds: [mine._id],
       limit: 10,
     });
     expect(result.skills.map((s) => s.name)).toEqual(['mine-always']);
@@ -1152,7 +1067,7 @@ describe('Skill CRUD methods', () => {
       created.push(skill);
     }
     const result = await methods.listAlwaysApplySkills({
-      accessibleIds: created.map((s) => s._id) as unknown as mongoose.Types.ObjectId[],
+      accessibleIds: created.map((s) => s._id),
       limit: 2,
     });
     expect(result.skills).toHaveLength(2);
@@ -1168,7 +1083,7 @@ describe('Skill CRUD methods', () => {
       );
       created.push(skill);
     }
-    const ids = created.map((s) => s._id) as unknown as mongoose.Types.ObjectId[];
+    const ids = created.map((s) => s._id);
     const first = await methods.listAlwaysApplySkills({ accessibleIds: ids, limit: 2 });
     expect(first.skills).toHaveLength(2);
     expect(first.has_more).toBe(true);
@@ -1558,13 +1473,13 @@ describe('SkillFile methods', () => {
     await methods.upsertSkillFile({
       skillId: skill._id,
       relativePath: 'scripts/parse.sh',
-      file_id: 'file-abc',
+      file_id: newId(),
       filename: 'parse.sh',
       filepath: '/tmp/parse.sh',
       source: 'local',
       mimeType: 'text/plain',
       bytes: 10,
-      author: owner._id,
+      author: oid(owner._id),
     });
 
     const updated = await methods.getSkillById(skill._id);
@@ -1574,34 +1489,35 @@ describe('SkillFile methods', () => {
 
   it('upsertSkillFile replaces an existing row and bumps version again', async () => {
     const { skill } = await methods.createSkill(makeSkillInput());
+    const secondFileId = newId();
     await methods.upsertSkillFile({
       skillId: skill._id,
       relativePath: 'scripts/parse.sh',
-      file_id: 'file-1',
+      file_id: newId(),
       filename: 'parse.sh',
       filepath: '/tmp/v1',
       source: 'local',
       mimeType: 'text/plain',
       bytes: 10,
-      author: owner._id,
+      author: oid(owner._id),
     });
     await methods.upsertSkillFile({
       skillId: skill._id,
       relativePath: 'scripts/parse.sh',
-      file_id: 'file-2',
+      file_id: secondFileId,
       filename: 'parse.sh',
       filepath: '/tmp/v2',
       source: 'local',
       mimeType: 'text/plain',
       bytes: 20,
-      author: owner._id,
+      author: oid(owner._id),
     });
     const after = await methods.getSkillById(skill._id);
     expect(after?.fileCount).toBe(1);
     expect(after?.version).toBe(3);
     const files = await methods.listSkillFiles(skill._id);
     expect(files.length).toBe(1);
-    expect(files[0].file_id).toBe('file-2');
+    expect(files[0].file_id).toBe(secondFileId);
   });
 
   it('upsertSkillFile persists storage metadata', async () => {
@@ -1609,7 +1525,7 @@ describe('SkillFile methods', () => {
     await methods.upsertSkillFile({
       skillId: skill._id,
       relativePath: 'scripts/parse.sh',
-      file_id: 'file-1',
+      file_id: newId(),
       filename: 'parse.sh',
       filepath: '/tmp/v1',
       storageKey: 'r/us-east-2/uploads/user123/parse.sh',
@@ -1617,7 +1533,7 @@ describe('SkillFile methods', () => {
       source: 's3',
       mimeType: 'text/plain',
       bytes: 10,
-      author: owner._id,
+      author: oid(owner._id),
     });
 
     const files = await methods.listSkillFiles(skill._id);
@@ -1625,56 +1541,23 @@ describe('SkillFile methods', () => {
     expect(files[0].storageRegion).toBe('us-east-2');
   });
 
-  it('throws an explicit error when the upsert returns no saved file row', async () => {
-    const { skill } = await methods.createSkill(makeSkillInput());
-    const missingUpsert = {
-      lean: jest.fn().mockResolvedValue({
-        value: null,
-        lastErrorObject: { updatedExisting: false },
-      }),
-    } as unknown as ReturnType<typeof SkillFile.findOneAndUpdate>;
-    const findOneAndUpdateSpy = jest
-      .spyOn(SkillFile, 'findOneAndUpdate')
-      .mockReturnValueOnce(missingUpsert);
-    const bumpSpy = jest.spyOn(Skill, 'findByIdAndUpdate');
-
-    try {
-      await expect(
-        methods.upsertSkillFile({
-          skillId: skill._id,
-          relativePath: 'scripts/parse.sh',
-          file_id: 'file-1',
-          filename: 'parse.sh',
-          filepath: '/tmp/v1',
-          source: 'local',
-          mimeType: 'text/plain',
-          bytes: 10,
-          author: owner._id,
-        }),
-      ).rejects.toMatchObject({ code: 'SKILL_FILE_UPSERT_NOT_FOUND' });
-      expect(bumpSpy).not.toHaveBeenCalled();
-    } finally {
-      findOneAndUpdateSpy.mockRestore();
-      bumpSpy.mockRestore();
-    }
-  });
-
   it('clears codeEnvRef when a skill file is upserted (replacement)', async () => {
     /* A re-upload of a skill file replaces the row's contents — but the
      * cached `codeEnvRef` refers to the OLD bytes living in codeapi.
      * Leaving it populated would make the next prime resolve a stale
-     * pointer. The upsert MUST $unset codeEnvRef. */
+     * pointer. The upsert MUST clear codeEnvRef. */
     const { skill } = await methods.createSkill(makeSkillInput());
+    const secondFileId = newId();
     await methods.upsertSkillFile({
       skillId: skill._id,
       relativePath: 'scripts/parse.sh',
-      file_id: 'file-1',
+      file_id: newId(),
       filename: 'parse.sh',
       filepath: '/tmp/v1',
       source: 'local',
       mimeType: 'text/plain',
       bytes: 10,
-      author: owner._id,
+      author: oid(owner._id),
     });
 
     const entityId = skill._id.toString();
@@ -1705,18 +1588,18 @@ describe('SkillFile methods', () => {
     await methods.upsertSkillFile({
       skillId: skill._id,
       relativePath: 'scripts/parse.sh',
-      file_id: 'file-2',
+      file_id: secondFileId,
       filename: 'parse.sh',
       filepath: '/tmp/v2',
       source: 'local',
       mimeType: 'text/plain',
       bytes: 20,
-      author: owner._id,
+      author: oid(owner._id),
     });
 
     const after = await methods.listSkillFiles(skill._id);
     expect(after).toHaveLength(1);
-    expect(after[0].file_id).toBe('file-2');
+    expect(after[0].file_id).toBe(secondFileId);
     expect(after[0].codeEnvRef).toBeUndefined();
   });
 
@@ -1725,24 +1608,24 @@ describe('SkillFile methods', () => {
     await methods.upsertSkillFile({
       skillId: skill._id,
       relativePath: 'scripts/a.sh',
-      file_id: 'f1',
+      file_id: newId(),
       filename: 'a.sh',
       filepath: '/a',
       source: 'local',
       mimeType: 'text/plain',
       bytes: 1,
-      author: owner._id,
+      author: oid(owner._id),
     });
     await methods.upsertSkillFile({
       skillId: skill._id,
       relativePath: 'scripts/b.sh',
-      file_id: 'f2',
+      file_id: newId(),
       filename: 'b.sh',
       filepath: '/b',
       source: 'local',
       mimeType: 'text/plain',
       bytes: 1,
-      author: owner._id,
+      author: oid(owner._id),
     });
     const res = await methods.deleteSkillFile(skill._id, 'scripts/a.sh');
     expect(res.deleted).toBe(true);
@@ -1757,13 +1640,13 @@ describe('SkillFile methods', () => {
       methods.upsertSkillFile({
         skillId: skill._id,
         relativePath: '../evil',
-        file_id: 'f1',
+        file_id: newId(),
         filename: 'evil',
         filepath: '/x',
         source: 'local',
         mimeType: 'text/plain',
         bytes: 1,
-        author: owner._id,
+        author: oid(owner._id),
       }),
     ).rejects.toMatchObject({ code: 'SKILL_FILE_VALIDATION_FAILED' });
   });
@@ -1781,13 +1664,13 @@ describe('SkillFile methods', () => {
       await methods.upsertSkillFile({
         skillId: skill._id,
         relativePath: 'scripts/a.sh',
-        file_id: 'f1',
+        file_id: newId(),
         filename: 'a.sh',
         filepath: '/a',
         source: 'local',
         mimeType: 'text/plain',
         bytes: 1,
-        author: owner._id,
+        author: oid(owner._id),
       });
 
       const entityId = skill._id.toString();
@@ -1847,71 +1730,57 @@ describe('SkillFile methods', () => {
 describe('deleteUserSkills', () => {
   it('removes sole-owned skills only', async () => {
     const { skill: mine } = await methods.createSkill(makeSkillInput({ name: 'mine' }));
-    await grantOwner(mine._id);
+    await grantOwner(mine._id.toString());
 
     // Create a second skill owned by someone else
-    const shared = await Skill.create({
+    const shared = await insertSkill({
       name: 'shared',
       description: 'shared skill',
       body: '',
-      frontmatter: {},
-      category: '',
       author: other._id,
       authorName: other.name ?? 'Other',
-      version: 1,
-      source: 'inline',
-      fileCount: 0,
     });
-    const sharedId = (shared.toObject() as { _id: mongoose.Types.ObjectId })._id;
+    const sharedId = shared.id;
     // Owner user has viewer access to shared — so it's NOT sole-owned
-    const viewerRole = (await AccessRole.findOne({
-      accessRoleId: AccessRoleIds.SKILL_VIEWER,
-    }).lean()) as { _id: mongoose.Types.ObjectId; permBits: number } | null;
     await aclMethods.grantPermission(
       PrincipalType.USER,
       owner._id,
       ResourceType.SKILL,
       sharedId,
-      viewerRole!.permBits,
+      viewerPermBits,
       other._id,
       undefined,
-      viewerRole!._id,
+      viewerRoleId,
     );
     // And other is owner of the shared skill
-    const ownerRole = (await AccessRole.findOne({
-      accessRoleId: AccessRoleIds.SKILL_OWNER,
-    }).lean()) as { _id: mongoose.Types.ObjectId; permBits: number } | null;
     await aclMethods.grantPermission(
       PrincipalType.USER,
       other._id,
       ResourceType.SKILL,
       sharedId,
-      ownerRole!.permBits,
+      ownerPermBits,
       other._id,
       undefined,
-      ownerRole!._id,
+      ownerRoleId,
     );
 
-    const deleted = await methods.deleteUserSkills(owner._id as mongoose.Types.ObjectId);
+    const deleted = await methods.deleteUserSkills(owner._id);
     expect(deleted).toBe(1);
-    expect(await Skill.countDocuments()).toBe(1);
-    expect(await Skill.countDocuments({ _id: sharedId })).toBe(1);
+    expect(await countSkills()).toBe(1);
+    const [remaining] = await t.db.select().from(skills).where(eq(skills.id, sharedId));
+    expect(remaining?.id).toBe(sharedId);
   });
 
   it('prunes deleted sole-owned skill ids from agent allowlists', async () => {
     const { skill: mine } = await methods.createSkill(makeSkillInput({ name: 'mine' }));
-    await grantOwner(mine._id);
-    const Agent = mongoose.models.Agent;
-    const agent = await Agent.create(makeAgentDoc([mine._id.toString()]));
+    await grantOwner(mine._id.toString());
+    const agent = await makeAgent([mine._id.toString()]);
 
-    const deleted = await methods.deleteUserSkills(owner._id as mongoose.Types.ObjectId);
+    const deleted = await methods.deleteUserSkills(owner._id);
     expect(deleted).toBe(1);
 
-    const agentAfter = (await Agent.findById(agent._id).lean()) as {
-      skills?: string[];
-      skills_enabled?: boolean;
-    } | null;
+    const agentAfter = await getAgent(agent.id);
     expect(agentAfter?.skills).toEqual([]);
-    expect(agentAfter?.skills_enabled).toBe(false);
+    expect(agentAfter?.skillsEnabled).toBe(false);
   });
 });

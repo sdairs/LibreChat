@@ -39,7 +39,7 @@ jest.mock('@librechat/api', () => ({
     }
     return false;
   },
-  keyvMongo: {},
+  KeyvPostgres: jest.fn().mockImplementation(() => ({})),
   removePorts: jest.fn((req) => req.ip),
 }));
 
@@ -76,7 +76,6 @@ describe('checkBan middleware', () => {
   beforeEach(() => {
     originalEnv = { ...process.env };
     process.env.BAN_VIOLATIONS = 'true';
-    delete process.env.USE_REDIS;
     mockBanLogs.opts.ttl = 7200000;
   });
 
@@ -270,19 +269,15 @@ describe('checkBan middleware', () => {
     });
   });
 
-  describe('Redis key paths (Finding 2 regression)', () => {
-    beforeEach(() => {
-      process.env.USE_REDIS = 'true';
-    });
-
-    it('uses cache-prefixed keys for banCache.get', async () => {
+  describe('cache key paths', () => {
+    it('uses raw keys for banCache.get', async () => {
       await checkBan(createReq(), createRes(), jest.fn());
 
-      expect(mockBanCacheGet).toHaveBeenCalledWith('ban_cache:ip:192.168.1.1');
-      expect(mockBanCacheGet).toHaveBeenCalledWith('ban_cache:user:user123');
+      expect(mockBanCacheGet).toHaveBeenCalledWith('192.168.1.1');
+      expect(mockBanCacheGet).toHaveBeenCalledWith('user123');
     });
 
-    it('uses raw keys (not cache-prefixed) for banLogs.delete on cleanup', async () => {
+    it('uses raw keys for banLogs.delete on cleanup', async () => {
       const expiresAt = Date.now() - 1000;
       mockBanLogsGet
         .mockResolvedValueOnce({ expiresAt, type: 'ban' })
@@ -292,24 +287,21 @@ describe('checkBan middleware', () => {
 
       expect(mockBanLogsDelete).toHaveBeenCalledWith('192.168.1.1');
       expect(mockBanLogsDelete).toHaveBeenCalledWith('user123');
-      for (const call of mockBanLogsDelete.mock.calls) {
-        expect(call[0]).not.toMatch(/^ban_cache:/);
-      }
     });
 
-    it('uses cache-prefixed keys for banCache.set on active ban', async () => {
+    it('uses raw keys for banCache.set on active ban', async () => {
       const expiresAt = Date.now() + 3600000;
       mockBanLogsGet.mockResolvedValueOnce({ expiresAt, type: 'ban' });
 
       await checkBan(createReq(), createRes(), jest.fn());
 
       expect(mockBanCacheSet).toHaveBeenCalledWith(
-        'ban_cache:ip:192.168.1.1',
+        '192.168.1.1',
         expect.any(Object),
         expect.any(Number),
       );
       expect(mockBanCacheSet).toHaveBeenCalledWith(
-        'ban_cache:user:user123',
+        'user123',
         expect.any(Object),
         expect.any(Number),
       );
