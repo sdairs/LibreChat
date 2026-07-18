@@ -1,8 +1,8 @@
-const mongoose = require('mongoose');
 const express = require('express');
 const request = require('supertest');
 const { v4: uuidv4 } = require('uuid');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { setDbForTests, createMethods } = require('@librechat/data-schemas');
+const { createTestDb, seedUser, truncateAllTables } = require('@librechat/data-schemas/testing');
 
 jest.mock('@librechat/agents', () => ({
   sleep: jest.fn(),
@@ -74,88 +74,86 @@ jest.mock('~/server/middleware', () => {
   };
 });
 
-jest.mock('~/db/models', () => ({
-  Message: {
-    findOne: jest.fn(),
-    find: jest.fn(),
-  },
-}));
+/* ─── DAL-level tests: real Postgres, proves cross-user deletion is prevented ─── */
 
-/* ─── Model-level tests: real MongoDB, proves cross-user deletion is prevented ─── */
-
-const { messageSchema } = require('@librechat/data-schemas');
-
-describe('deleteMessages – model-level IDOR prevention', () => {
-  let mongoServer;
-  let Message;
-
-  const ownerUserId = 'user-owner-111';
-  const attackerUserId = 'user-attacker-222';
+describe('deleteMessages – DAL-level IDOR prevention', () => {
+  let t;
+  let saveMessage;
+  let deleteMessages;
+  let getMessages;
+  let ownerUserId;
+  let attackerUserId;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    Message = mongoose.models.Message || mongoose.model('Message', messageSchema);
-    await mongoose.connect(mongoServer.getUri());
+    t = await createTestDb();
+    setDbForTests(t.app);
+    // Build the real PG-backed message methods directly (avoids `~/models`, which pulls in
+    // getLogStores / the fully mocked `@librechat/api` the route-level suite needs stubbed).
+    ({ saveMessage, deleteMessages, getMessages } = createMethods());
   });
 
   afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer.stop();
+    setDbForTests(undefined);
+    await t.drop();
   });
 
   beforeEach(async () => {
-    await Message.deleteMany({});
+    await truncateAllTables(t);
+    ownerUserId = await seedUser(t.db);
+    attackerUserId = await seedUser(t.db);
   });
 
   it("should NOT delete another user's message when attacker supplies victim messageId", async () => {
     const conversationId = uuidv4();
-    const victimMsgId = 'victim-msg-001';
+    const victimMsgId = uuidv4();
 
-    await Message.create({
-      messageId: victimMsgId,
-      conversationId,
-      user: ownerUserId,
-      text: 'Sensitive owner data',
-    });
+    await saveMessage(
+      { userId: ownerUserId },
+      { messageId: victimMsgId, conversationId, user: ownerUserId, text: 'Sensitive owner data' },
+    );
 
-    await Message.deleteMany({ messageId: victimMsgId, user: attackerUserId });
+    await deleteMessages({ messageId: victimMsgId, user: attackerUserId });
 
-    const victimMsg = await Message.findOne({ messageId: victimMsgId }).lean();
-    expect(victimMsg).not.toBeNull();
-    expect(victimMsg.user).toBe(ownerUserId);
-    expect(victimMsg.text).toBe('Sensitive owner data');
+    const rows = await getMessages({ messageId: victimMsgId });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].user).toBe(ownerUserId);
+    expect(rows[0].text).toBe('Sensitive owner data');
   });
 
   it("should delete the user's own message", async () => {
     const conversationId = uuidv4();
-    const ownMsgId = 'own-msg-001';
+    const ownMsgId = uuidv4();
 
-    await Message.create({
-      messageId: ownMsgId,
-      conversationId,
-      user: ownerUserId,
-      text: 'My message',
-    });
+    await saveMessage(
+      { userId: ownerUserId },
+      { messageId: ownMsgId, conversationId, user: ownerUserId, text: 'My message' },
+    );
 
-    const result = await Message.deleteMany({ messageId: ownMsgId, user: ownerUserId });
+    const result = await deleteMessages({ messageId: ownMsgId, user: ownerUserId });
     expect(result.deletedCount).toBe(1);
 
-    const deleted = await Message.findOne({ messageId: ownMsgId }).lean();
-    expect(deleted).toBeNull();
+    const rows = await getMessages({ messageId: ownMsgId });
+    expect(rows).toHaveLength(0);
   });
 
   it('should scope deletion by conversationId, messageId, and user together', async () => {
     const convoA = uuidv4();
     const convoB = uuidv4();
+    const msgA1 = uuidv4();
+    const msgB1 = uuidv4();
 
-    await Message.create([
-      { messageId: 'msg-a1', conversationId: convoA, user: ownerUserId, text: 'A1' },
-      { messageId: 'msg-b1', conversationId: convoB, user: ownerUserId, text: 'B1' },
-    ]);
+    await saveMessage(
+      { userId: ownerUserId },
+      { messageId: msgA1, conversationId: convoA, user: ownerUserId, text: 'A1' },
+    );
+    await saveMessage(
+      { userId: ownerUserId },
+      { messageId: msgB1, conversationId: convoB, user: ownerUserId, text: 'B1' },
+    );
 
-    await Message.deleteMany({ messageId: 'msg-a1', conversationId: convoA, user: attackerUserId });
+    await deleteMessages({ messageId: msgA1, conversationId: convoA, user: attackerUserId });
 
-    const remaining = await Message.find({ user: ownerUserId }).lean();
+    const remaining = await getMessages({ user: ownerUserId });
     expect(remaining).toHaveLength(2);
   });
 });

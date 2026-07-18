@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 import type { IUser, UserDeleteResult } from '@librechat/data-schemas';
 import type { Response } from 'express';
@@ -15,10 +15,10 @@ jest.mock('@librechat/data-schemas', () => ({
 const validUserId = randomUUID();
 
 function mockUser(
-  overrides: Partial<Omit<IUser, '_id'>> & { _id?: Types.ObjectId | string } = {},
+  overrides: Partial<Omit<IUser, '_id'>> & { _id?: ObjectId | string } = {},
 ): IUser {
   return {
-    _id: new Types.ObjectId(),
+    _id: new ObjectId(),
     name: 'Test User',
     username: 'testuser',
     email: 'test@example.com',
@@ -35,14 +35,14 @@ function createReqRes(
   overrides: {
     params?: Record<string, string>;
     query?: Record<string, string | string[]>;
-    user?: { _id?: Types.ObjectId; id?: string; role?: string; tenantId?: string };
+    user?: { _id?: ObjectId; id?: string; role?: string; tenantId?: string };
   } = {},
 ) {
   const req = {
     params: overrides.params ?? {},
     query: overrides.query ?? {},
     body: {},
-    user: overrides.user ?? { _id: new Types.ObjectId(), role: 'admin' },
+    user: overrides.user ?? { _id: new ObjectId(), role: 'admin' },
   } as unknown as ServerRequest;
 
   const json = jest.fn();

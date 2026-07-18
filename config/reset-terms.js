@@ -1,6 +1,6 @@
 const path = require('path');
-const mongoose = require('mongoose');
-const { User } = require('@librechat/data-schemas').createModels(mongoose);
+const { sql } = require('drizzle-orm');
+const { getDb, closeDb } = require('@librechat/data-schemas');
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
 const { askQuestion, silentExit } = require('./helpers');
 const connect = require('./connect');
@@ -17,20 +17,22 @@ const connect = require('./connect');
 
   if (confirm.toLowerCase() !== 'y') {
     console.yellow('Operation cancelled.');
+    await closeDb();
     silentExit(0);
   }
 
   try {
-    const result = await User.updateMany(
-      {},
-      { $set: { termsAccepted: false, termsAcceptedAt: null } },
+    const result = await getDb().execute(
+      sql`UPDATE users SET terms_accepted = false, terms_accepted_at = NULL, updated_at = now()`,
     );
-    console.green(`Updated ${result.modifiedCount} user(s).`);
+    console.green(`Updated ${result.rowCount ?? 0} user(s).`);
   } catch (error) {
     console.red('Error resetting terms acceptance:', error);
+    await closeDb();
     silentExit(1);
   }
 
+  await closeDb();
   silentExit(0);
 })();
 

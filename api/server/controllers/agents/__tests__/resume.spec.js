@@ -2,7 +2,7 @@
  * Integration tests for the HITL resume controller (POST /agents/chat/resume).
  *
  * Drives the real `ResumeAgentController` end-to-end over supertest with the SDK
- * run, durable checkpointer, Mongo, and concurrency cache mocked out. The pure
+ * run, durable checkpointer, Postgres, and concurrency cache mocked out. The pure
  * decision/liveness helpers (`isPendingActionStale`, `mapToolApprovalResolutions`,
  * `findUndecidedToolCalls`, `findDisallowedDecisions`, `buildAbortedResponseMetadata`,
  * `sanitizeMessageForTransmit`) run for real via `requireActual`, so the test
@@ -218,7 +218,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
     app.use((req, _res, next) => {
       req.user = { id: USER_ID, tenantId: TENANT_ID };
       req.config = {
-        endpoints: { agents: { checkpointer: { type: 'mongo' } } },
+        endpoints: { agents: { checkpointer: { type: 'postgres' } } },
         interfaceConfig: {},
       };
       next();
@@ -733,7 +733,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       expect(typeof finalEvent.title).toBe('string');
 
       expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID);
-      expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(CONVO_ID, { type: 'mongo' });
+      expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(CONVO_ID, { type: 'postgres' });
       expect(mockDecrementPendingRequest).toHaveBeenCalledWith(USER_ID);
       expect(mockDisposeClient).toHaveBeenCalledTimes(1);
     });
@@ -1097,7 +1097,7 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
 
       expect(mockGenerationJobManager.emitError).toHaveBeenCalledWith(CONVO_ID, 'boom');
       expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, 'boom');
-      expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(CONVO_ID, { type: 'mongo' });
+      expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(CONVO_ID, { type: 'postgres' });
       expect(mockDecrementPendingRequest).toHaveBeenCalledWith(USER_ID);
       expect(mockSaveMessage).not.toHaveBeenCalled();
     });

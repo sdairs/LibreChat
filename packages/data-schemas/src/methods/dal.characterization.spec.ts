@@ -3,7 +3,7 @@
  *
  * These lock in the observable behavior of the public DAL surface. Every method they
  * exercise is now Postgres-backed (P2 waves a/c/e/f), so the suite runs entirely on the
- * PG harness — no MongoMemoryServer. They exercise ONLY methods returned by `createMethods`,
+ * PG harness. They exercise ONLY methods returned by `createMethods`,
  * treat every id as an opaque string, and seed FK-satisfying `users` rows (Mongo's synthetic
  * `user_<uuid>` / 24-hex fixtures no longer satisfy the `user_id uuid NOT NULL REFERENCES users`
  * columns).

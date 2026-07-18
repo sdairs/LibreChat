@@ -1,34 +1,21 @@
 const path = require('path');
-require('module-alias/register');
-const moduleAlias = require('module-alias');
-
-const basePath = path.resolve(__dirname, '..', 'api');
-moduleAlias.addAlias('~', basePath);
-
-const { connectDb } = require('~/db/connect');
+require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
+const { pingDb } = require('@librechat/data-schemas');
 require('./helpers');
 
+/**
+ * Assert `DATABASE_URL` is configured and warm the Postgres pool with a `SELECT 1`.
+ * Fails fast (same contract the Mongo boot had) so CLI scripts never run half-connected.
+ */
 async function connect() {
-  /**
-   * Connect to the database
-   * - If it takes a while, we'll warn the user
-   */
-  let timeout = setTimeout(() => {
-    console.orange(
-      'This is taking a while... You may need to check your connection if this fails.',
-    );
-    timeout = setTimeout(() => {
-      console.orange('Still going... Might as well assume the connection failed...');
-      timeout = setTimeout(() => {
-        console.orange('Error incoming in 3... 2... 1...');
-      }, 13000);
-    }, 10000);
-  }, 5000);
-  // Attempt to connect to the database
+  if (!process.env.DATABASE_URL) {
+    console.red('Error: DATABASE_URL is not set. Configure it in your .env file.');
+    process.exit(1);
+  }
+
   try {
     console.orange('Warming up the engines...');
-    await connectDb();
-    clearTimeout(timeout);
+    await pingDb();
   } catch (e) {
     console.error(e);
     process.exit(1);

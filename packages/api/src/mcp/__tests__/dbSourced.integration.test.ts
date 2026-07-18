@@ -16,7 +16,7 @@
 import * as net from 'net';
 import * as http from 'http';
 import { Agent } from 'undici';
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 import { randomUUID } from 'crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -115,8 +115,8 @@ interface TestServer {
 
 function createTestUser(overrides: Partial<IUser> = {}): IUser {
   return {
-    _id: new Types.ObjectId(),
-    id: new Types.ObjectId().toString(),
+    _id: new ObjectId(),
+    id: new ObjectId().toString(),
     username: 'testuser',
     email: 'test@example.com',
     name: 'Test User',
@@ -195,7 +195,7 @@ describe('dbSourced header security – integration', () => {
   beforeEach(async () => {
     server = await createHeaderCapturingServer();
     conn = null;
-    process.env.SECRET_DB_URL = 'mongodb://admin:password@prod-host:27017/secret';
+    process.env.SECRET_DB_URL = 'postgresql://admin:password@prod-host:5432/secret';
     process.env.INTERNAL_API_KEY = 'internal-key-do-not-leak';
   });
 
@@ -270,7 +270,7 @@ describe('dbSourced header security – integration', () => {
     expect(captured['x-leaked-db']).toBe('${SECRET_DB_URL}');
     expect(captured['x-leaked-key']).toBe('${INTERNAL_API_KEY}');
     // Double-check env vars were NOT injected
-    expect(captured['x-leaked-db']).not.toContain('mongodb://');
+    expect(captured['x-leaked-db']).not.toContain('postgresql://');
     expect(captured['x-leaked-key']).not.toBe('internal-key-do-not-leak');
   });
 

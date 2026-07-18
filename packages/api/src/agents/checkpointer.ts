@@ -312,8 +312,8 @@ export const DEFAULT_CHECKPOINT_TTL_SECONDS = 86400;
 
 /** Checkpointer settings with all defaults applied. */
 export interface ResolvedCheckpointerConfig {
-  /** `'mongo'` is the historical config value for the durable (now Postgres) saver. */
-  type: 'mongo' | 'memory';
+  /** `'postgres'` is the durable saver; `'memory'` is process-local only. */
+  type: 'postgres' | 'memory';
   /** Approval window / TTL in seconds. */
   ttlSeconds: number;
 }
@@ -321,14 +321,14 @@ export interface ResolvedCheckpointerConfig {
 /**
  * Apply defaults to the YAML `endpoints.agents.checkpointer` block. Mirrors
  * {@link resolveRecursionLimit} — the schema stays descriptive, defaults live here. The
- * Mongo-era `checkpoint*CollectionName` fields are no longer read (Postgres tables are
- * library-managed in {@link LANGGRAPH_SCHEMA}); `type: 'mongo'` selects the durable saver.
+ * legacy `checkpoint*CollectionName` fields are no longer read (Postgres tables are
+ * library-managed in {@link LANGGRAPH_SCHEMA}); `type: 'postgres'` selects the durable saver.
  */
 export function resolveCheckpointerConfig(
   cfg: TCheckpointerConfig | undefined,
 ): ResolvedCheckpointerConfig {
   return {
-    type: cfg?.type ?? 'mongo',
+    type: cfg?.type ?? 'postgres',
     ttlSeconds:
       typeof cfg?.ttl === 'number' && cfg.ttl > 0 ? cfg.ttl : DEFAULT_CHECKPOINT_TTL_SECONDS,
   };

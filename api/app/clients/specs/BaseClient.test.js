@@ -1,7 +1,6 @@
 const { Constants } = require('librechat-data-provider');
 const { FakeClient, initializeFakeClient } = require('./FakeClient');
 
-jest.mock('~/db/connect');
 jest.mock('~/server/services/Config', () => ({
   getAppConfig: jest.fn().mockResolvedValue({
     // Default app config for tests

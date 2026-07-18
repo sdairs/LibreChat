@@ -6,7 +6,7 @@ import { MCPServerInspector } from '~/mcp/registry/MCPServerInspector';
 // Mock MCPServerInspector to avoid actual server connections
 jest.mock('~/mcp/registry/MCPServerInspector');
 
-// Mock ServerConfigsDB to avoid mongoose dependency
+// Mock ServerConfigsDB to avoid a real database dependency
 jest.mock('~/mcp/registry/db/ServerConfigsDB', () => ({
   ServerConfigsDB: jest.fn().mockImplementation(() => ({
     get: jest.fn().mockResolvedValue(undefined),

@@ -79,27 +79,59 @@ jobs:
           docker run --rm librechat-api-smoke:ci \
             node -e "require('@librechat/api'); require('@librechat/api/telemetry'); console.log('module resolution OK')"
 
-      # Boot the real entrypoint against a real MongoDB so the *entire* server
-      # require graph loads (api/db throws at module scope without MONGO_URI, and
-      # is imported before models/services/routes), then gate on /readyz AND the
-      # container staying alive. /readyz only returns 200 after the post-listen
-      # startup (initializeMCPs + checkMigrations) sets serverReady, and those
-      # steps process.exit(1) on failure — so ANY startup crash (missing module,
-      # ReferenceError, bad config, post-listen failure) fails the smoke.
-      - name: Boot production image against MongoDB and poll /readyz
+      # Boot the real entrypoint against a fresh empty Postgres + ClickHouse so the
+      # *entire* server require graph AND the P7 boot sequence run: migrateDatabase()
+      # (owner role bootstraps the schema, app role, and RLS policies) -> pingDb()
+      # (SELECT 1 fails fast without DATABASE_URL) -> ensureSearchSchema() -> seed.
+      # Then gate on /readyz AND the container staying alive. /readyz only returns 200
+      # after the post-listen startup (initializeMCPs + checkMigrations) sets
+      # serverReady, and those steps process.exit(1) on failure — so ANY startup crash
+      # (missing module, failed migration, bad config, post-listen failure) fails here.
+      # This is the automated boot smoke for the Postgres + ClickHouse cutover.
+      - name: Boot production image against Postgres + ClickHouse and poll /readyz
         run: |
           set -u
           docker network create lc-smoke
-          docker run -d --name lc-mongo --network lc-smoke mongo:8.0.20
+          docker run -d --name lc-postgres --network lc-smoke \
+            -e POSTGRES_USER=librechat \
+            -e POSTGRES_PASSWORD=librechat \
+            -e POSTGRES_DB=librechat \
+            pgvector/pgvector:0.8.0-pg17-trixie
+          docker run -d --name lc-clickhouse --network lc-smoke \
+            -e CLICKHOUSE_DB=librechat \
+            --ulimit nofile=262144:262144 \
+            clickhouse/clickhouse-server:26.7
+
+          echo "Waiting for Postgres to accept connections..."
+          for i in $(seq 1 30); do
+            if docker exec lc-postgres pg_isready -U librechat >/dev/null 2>&1; then
+              echo "Postgres ready."
+              break
+            fi
+            sleep 2
+          done
+
+          echo "Waiting for ClickHouse to respond to /ping..."
+          for i in $(seq 1 30); do
+            if [ "$(docker run --rm --network lc-smoke curlimages/curl:8.8.0 -sS -o /dev/null -w '%{http_code}' http://lc-clickhouse:8123/ping 2>/dev/null || true)" = "200" ]; then
+              echo "ClickHouse ready."
+              break
+            fi
+            sleep 2
+          done
+
           docker run -d --name lc-api --network lc-smoke -p 3080:3080 \
             -e HOST=0.0.0.0 -e PORT=3080 \
             -e NODE_ENV=production \
-            -e MONGO_URI=mongodb://lc-mongo:27017/LibreChat \
+            -e DATABASE_URL=postgresql://librechat_app:librechat_app@lc-postgres:5432/librechat \
+            -e MIGRATE_DATABASE_URL=postgresql://librechat:librechat@lc-postgres:5432/librechat \
+            -e CLICKHOUSE_URL=http://lc-clickhouse:8123 \
+            -e CLICKHOUSE_DATABASE=librechat \
             -e CREDS_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
             -e CREDS_IV=0123456789abcdef0123456789abcdef \
             -e JWT_SECRET=docker-smoke-jwt-secret \
             -e JWT_REFRESH_SECRET=docker-smoke-jwt-refresh-secret \
-            -e SEARCH=false \
+            -e SEARCH=true \
             librechat-api-smoke:ci
 
           healthy=""
@@ -118,8 +150,10 @@ jobs:
 
           echo "----- last 100 lines of api container logs -----"
           docker logs lc-api 2>&1 | tail -100 || true
+          echo "----- last 50 lines of postgres container logs -----"
+          docker logs lc-postgres 2>&1 | tail -50 || true
           echo "------------------------------------------------"
-          docker rm -f lc-api lc-mongo >/dev/null 2>&1 || true
+          docker rm -f lc-api lc-clickhouse lc-postgres >/dev/null 2>&1 || true
           docker network rm lc-smoke >/dev/null 2>&1 || true
 
           if [ -z "$healthy" ]; then

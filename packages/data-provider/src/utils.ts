@@ -13,10 +13,10 @@ const SENSITIVE_ENV_VARS = new Set([
   'JWT_REFRESH_SECRET',
   'CREDS_KEY',
   'CREDS_IV',
-  'MEILI_MASTER_KEY',
-  'MONGO_URI',
-  'REDIS_URI',
-  'REDIS_PASSWORD',
+  'DATABASE_URL',
+  'MIGRATE_DATABASE_URL',
+  'CLICKHOUSE_URL',
+  'CLICKHOUSE_PASSWORD',
 ]);
 
 /** Returns true when `varName` refers to an infrastructure secret that must not leak. */

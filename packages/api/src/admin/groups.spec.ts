@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PrincipalType } from 'librechat-data-provider';
 import type { IGroup, IUser } from '@librechat/data-schemas';
-import type { Types } from 'mongoose';
+import type { ObjectId } from '~/testing/objectid';
 import type { Response } from 'express';
 import type { ServerRequest } from '~/types/http';
 import type { AdminGroupsDeps } from './groups';
@@ -22,7 +22,7 @@ describe('createAdminGroupsHandlers', () => {
   });
 
   function mockGroup(
-    overrides: Partial<Omit<IGroup, '_id'>> & { _id?: Types.ObjectId | string } = {},
+    overrides: Partial<Omit<IGroup, '_id'>> & { _id?: ObjectId | string } = {},
   ): IGroup {
     return {
       _id: validId,
@@ -36,7 +36,7 @@ describe('createAdminGroupsHandlers', () => {
   }
 
   function mockUser(
-    overrides: Partial<Omit<IUser, '_id'>> & { _id?: Types.ObjectId | string } = {},
+    overrides: Partial<Omit<IUser, '_id'>> & { _id?: ObjectId | string } = {},
   ): IUser {
     return {
       _id: validUserId,

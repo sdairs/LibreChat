@@ -1,9 +1,24 @@
 const path = require('path');
-const mongoose = require('mongoose');
+const { sql } = require('drizzle-orm');
+const { getDb, closeDb } = require('@librechat/data-schemas');
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
 const { silentExit } = require('./helpers');
-const { User, Conversation, Message } = require('@librechat/data-schemas').createModels(mongoose);
+const { findUsers } = require('~/models');
 const connect = require('./connect');
+
+async function countConversations(userId) {
+  const result = await getDb().execute(
+    sql`SELECT count(*)::int AS value FROM conversations WHERE user_id = ${userId}`,
+  );
+  return result.rows[0]?.value ?? 0;
+}
+
+async function countMessages(userId) {
+  const result = await getDb().execute(
+    sql`SELECT count(*)::int AS value FROM messages WHERE user_id = ${userId}`,
+  );
+  return result.rows[0]?.value ?? 0;
+}
 
 (async () => {
   await connect();
@@ -15,11 +30,11 @@ const connect = require('./connect');
   console.purple('Show the stats of all users');
   console.purple('-----------------------------');
 
-  let users = await User.find({});
-  let userData = [];
+  const users = await findUsers({});
+  const userData = [];
   for (const user of users) {
-    let conversationsCount = (await Conversation.countDocuments({ user: user._id })) ?? 0;
-    let messagesCount = (await Message.countDocuments({ user: user._id })) ?? 0;
+    const conversationsCount = await countConversations(user._id);
+    const messagesCount = await countMessages(user._id);
 
     userData.push({
       User: user.name,
@@ -39,6 +54,7 @@ const connect = require('./connect');
 
   console.table(userData);
 
+  await closeDb();
   silentExit(0);
 })();
 

@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 import {
   ResourceType,
   PrincipalType,
@@ -21,8 +21,8 @@ import { enrichRemoteAgentPrincipals } from './permissions';
  *       REMOTE_AGENT_OWNER principal and duplicates against the caller-supplied list are skipped.
  */
 describe('enrichRemoteAgentPrincipals', () => {
-  const resourceId = new Types.ObjectId().toString();
-  const ownerUserId = new Types.ObjectId().toString();
+  const resourceId = new ObjectId().toString();
+  const ownerUserId = new ObjectId().toString();
 
   function makeUserInfo(
     id: string,
@@ -128,7 +128,7 @@ describe('enrichRemoteAgentPrincipals', () => {
     test('prepends newly discovered owners to the supplied principals list', async () => {
       const stranger: Principal = {
         type: PrincipalType.USER,
-        id: new Types.ObjectId().toString(),
+        id: new ObjectId().toString(),
         name: 'stranger',
         accessRoleId: 'other_role',
       };

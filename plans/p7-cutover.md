@@ -110,6 +110,8 @@ Rewire pattern = p2-conventions §7 (already proven; `api/jest.config.js` and `p
 
 `dal.characterization.spec.ts` is already on the PG harness; its `import mongoose` exists only to satisfy the factory signature and dies with the P6 param drop.
 
+**Known gap (found in final verification, 2026-07-18):** the mock-config Playwright suite was missing from this inventory — `e2e/specs/mock/{db.ts,permissions,shared-links,model-spec-skills,agent-file-ownership}.spec.ts` still import the (now uninstalled) `mongodb` driver and seed via raw Mongo collections. `e2e/setup/start-server.js` (#17) plus `setup/env.ts`/`setup/record.js` are fully de-mongoed; the mock specs need a PG/DAL rewire as a follow-up task before `playwright.config.mock.ts` can run again. The default e2e config (`testIgnore: ['**/mock/**']`) is unaffected.
+
 **Gate:** `rg -l "mongodb-memory-server|MongoMemoryServer" .` (excluding lockfiles) → empty; `cd api && npx jest`, `cd packages/api && npx jest`, `cd packages/data-schemas && npx jest` all green.
 
 ---

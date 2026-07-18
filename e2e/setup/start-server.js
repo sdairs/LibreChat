@@ -1,159 +1,66 @@
 const fs = require('fs');
-const net = require('net');
 const path = require('path');
 require('dotenv').config();
 
-const DEFAULT_MONGO_URI = 'mongodb://127.0.0.1:27017/LibreChat-e2e';
 const DEFAULT_RUNTIME_ENV_PATH = path.resolve(__dirname, '../specs/.test-results/runtime-env.json');
-let mongoServer;
 
-function decodeMongoValue(value) {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
-}
+/**
+ * Fixed local-dev credentials for the app role, seeded by the bootstrap migration (mirrors
+ * `packages/data-schemas` testing `db.ts`). The e2e server connects as this non-owner role so RLS
+ * is enforced exactly as in production.
+ */
+const APP_ROLE = 'librechat_app';
+const APP_PASSWORD = 'librechat_app';
 
-function getMongoScheme(uri) {
-  const schemeEnd = uri.indexOf('://');
-  return schemeEnd === -1 ? '' : uri.slice(0, schemeEnd).toLowerCase();
-}
-
-function getMongoAuthority(uri) {
-  const schemeEnd = uri.indexOf('://');
-  if (schemeEnd === -1) {
-    return '';
-  }
-
-  const withoutScheme = uri.slice(schemeEnd + 3);
-  return withoutScheme.split(/[/?#]/, 1)[0];
-}
-
-function getMongoDbName(uri) {
-  const schemeEnd = uri.indexOf('://');
-  if (schemeEnd === -1) {
-    return 'LibreChat-e2e';
-  }
-
-  const withoutScheme = uri.slice(schemeEnd + 3);
-  const pathStart = withoutScheme.indexOf('/');
-  if (pathStart === -1) {
-    return 'LibreChat-e2e';
-  }
-
-  const pathname = withoutScheme.slice(pathStart + 1).split(/[?#]/, 1)[0];
-  const dbName = pathname.split('/', 1)[0];
-  return dbName ? decodeMongoValue(dbName) : 'LibreChat-e2e';
-}
-
-function normalizeMongoPort(port) {
-  const parsed = Number(port);
-  return Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 27017;
-}
-
-function parseMongoHost(hostEntry) {
-  if (!hostEntry) {
-    return null;
-  }
-
-  if (hostEntry.startsWith('[')) {
-    const hostEnd = hostEntry.indexOf(']');
-    if (hostEnd === -1) {
-      return null;
-    }
-
-    const host = hostEntry.slice(1, hostEnd);
-    const port = hostEntry[hostEnd + 1] === ':' ? hostEntry.slice(hostEnd + 2) : '';
-    return { host, port: normalizeMongoPort(port) };
-  }
-
-  const [host, port] = hostEntry.split(':');
-  return host ? { host, port: normalizeMongoPort(port) } : null;
-}
-
-function parseMongoUri(uri) {
-  const scheme = getMongoScheme(uri);
-  const authority = getMongoAuthority(uri);
-  const hosts = authority
-    .slice(authority.lastIndexOf('@') + 1)
-    .split(',')
-    .filter(Boolean);
-  const parsedHost =
-    scheme === 'mongodb+srv' || hosts.length !== 1 ? null : parseMongoHost(hosts[0]);
-
-  return {
-    dbName: getMongoDbName(uri),
-    host: parsedHost?.host ?? '',
-    port: parsedHost?.port ?? 27017,
-    canProbe: Boolean(parsedHost),
-  };
-}
-
-function isLocalHost(host) {
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
-}
-
-async function canConnect(host, port) {
-  return new Promise((resolve) => {
-    const socket = net.createConnection({ host, port });
-    const done = (result) => {
-      socket.destroy();
-      resolve(result);
-    };
-
-    socket.setTimeout(500);
-    socket.once('connect', () => done(true));
-    socket.once('timeout', () => done(false));
-    socket.once('error', () => done(false));
-  });
-}
-
-function withDbName(uri, dbName) {
-  const parsed = new URL(uri);
-  parsed.pathname = `/${dbName}`;
-  return parsed.toString();
-}
+let testDb;
 
 function writeRuntimeEnv() {
   const runtimeEnvPath = process.env.E2E_RUNTIME_ENV_PATH || DEFAULT_RUNTIME_ENV_PATH;
   fs.mkdirSync(path.dirname(runtimeEnvPath), { recursive: true });
-  fs.writeFileSync(runtimeEnvPath, JSON.stringify({ MONGO_URI: process.env.MONGO_URI }, null, 2));
+  fs.writeFileSync(
+    runtimeEnvPath,
+    JSON.stringify(
+      {
+        DATABASE_URL: process.env.DATABASE_URL,
+        CLICKHOUSE_URL: process.env.CLICKHOUSE_URL,
+      },
+      null,
+      2,
+    ),
+  );
 }
 
-async function maybeStartMemoryMongo() {
-  const mongoUri = process.env.MONGO_URI ?? DEFAULT_MONGO_URI;
-  const mode = process.env.E2E_USE_MEMORY_MONGO ?? 'auto';
+/**
+ * Boots the shared embedded-postgres cluster (+ ephemeral ClickHouse) and migrates a template DB —
+ * the same mechanism the jest harness uses — then clones an isolated app database for this run and
+ * publishes `DATABASE_URL`/`CLICKHOUSE_URL` for the spawned server. The clone is already migrated
+ * from the template, so the server skips its in-process migrator.
+ */
+async function startDatabases() {
+  const setup = require('@librechat/data-schemas/testing/setup');
+  await setup.default();
 
-  if (mode === 'false') {
-    process.env.MONGO_URI = mongoUri;
-    writeRuntimeEnv();
-    return;
+  const { createTestDb } = require('@librechat/data-schemas/testing');
+  testDb = await createTestDb();
+
+  const adminUrl = new URL(process.env.PG_TEST_URL);
+  process.env.DATABASE_URL = `postgres://${APP_ROLE}:${APP_PASSWORD}@${adminUrl.hostname}:${adminUrl.port}/${testDb.name}`;
+  process.env.SKIP_DB_MIGRATIONS = 'true';
+
+  if (process.env.CLICKHOUSE_TEST_URL) {
+    process.env.CLICKHOUSE_URL = process.env.CLICKHOUSE_TEST_URL;
   }
 
-  const { dbName, host, port, canProbe } = parseMongoUri(mongoUri);
-  if (mode === 'auto' && (!canProbe || !isLocalHost(host) || (await canConnect(host, port)))) {
-    process.env.MONGO_URI = mongoUri;
-    writeRuntimeEnv();
-    return;
-  }
-
-  const { MongoMemoryServer } = require('mongodb-memory-server');
-  mongoServer = await MongoMemoryServer.create({
-    instance: {
-      dbName,
-      ip: '127.0.0.1',
-    },
-  });
-  process.env.MONGO_URI = withDbName(mongoServer.getUri(), dbName);
   writeRuntimeEnv();
-  console.log(`[e2e] Started memory MongoDB at ${process.env.MONGO_URI}`);
 }
 
 async function shutdown() {
-  if (mongoServer) {
-    await mongoServer.stop();
+  if (testDb) {
+    await testDb.drop().catch(() => undefined);
+    testDb = undefined;
   }
+  const teardown = require('@librechat/data-schemas/testing/teardown');
+  await teardown.default().catch(() => undefined);
 }
 
 process.once('SIGINT', async () => {
@@ -167,7 +74,7 @@ process.once('SIGTERM', async () => {
 });
 
 function startServer() {
-  return maybeStartMemoryMongo()
+  return startDatabases()
     .then(() => {
       require(path.resolve(__dirname, '../../api/server/index.js'));
     })
@@ -182,6 +89,5 @@ if (require.main === module) {
 }
 
 module.exports = {
-  parseMongoUri,
   startServer,
 };

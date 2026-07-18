@@ -20,6 +20,7 @@ jest.mock('~/server/services/Config', () => ({
 let mockIdCounter = 0;
 jest.mock('uuid', () => {
   return {
+    ...jest.requireActual('uuid'),
     v4: jest.fn(() => {
       mockIdCounter++;
       return mockIdCounter.toString();

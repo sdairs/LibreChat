@@ -5,7 +5,7 @@ services:
       dockerfile: .devcontainer/Dockerfile
     # restart: always
     links:
-      - mongodb
+      - postgres
       - clickhouse
     # ports:
     #   - 3080:3080               # Change it to 9000:3080 to use nginx
@@ -19,7 +19,8 @@ services:
       # - /var/run/docker.sock:/var/run/docker.sock 
     environment:
       - HOST=0.0.0.0
-      - MONGO_URI=mongodb://mongodb:27017/LibreChat
+      - DATABASE_URL=postgresql://librechat_app:librechat_app@postgres:5432/librechat
+      - MIGRATE_DATABASE_URL=postgresql://librechat:librechat@postgres:5432/librechat
       # - OPENAI_REVERSE_PROXY=http://host.docker.internal:8070/v1
       - CLICKHOUSE_URL=http://clickhouse:8123
 
@@ -35,17 +36,20 @@ services:
     # Overrides default command so things don't shut down after the process ends.
     command: /bin/sh -c "while sleep 1000; do :; done"  
 
-  mongodb:
-    container_name: chat-mongodb
+  postgres:
+    container_name: chat-postgres
     expose:
-      - 27017
+      - 5432
     # ports:
-    #   - 27018:27017
-    image: mongo
+    #   - 5432:5432
+    image: pgvector/pgvector:0.8.0-pg17-trixie
     # restart: always
+    environment:
+      POSTGRES_USER: librechat
+      POSTGRES_PASSWORD: librechat
+      POSTGRES_DB: librechat
     volumes:
-      - ./data-node:/data/db
-    command: mongod --noauth
+      - ./pgdata:/var/lib/postgresql/data
   clickhouse:
     container_name: chat-clickhouse
     image: clickhouse/clickhouse-server:26.7

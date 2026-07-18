@@ -1,8 +1,8 @@
 const path = require('path');
-const mongoose = require('mongoose');
-const { User, Balance } = require('@librechat/data-schemas').createModels(mongoose);
+const { closeDb } = require('@librechat/data-schemas');
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
 const { silentExit } = require('./helpers');
+const { findUsers, findBalanceByUser } = require('~/models');
 const connect = require('./connect');
 
 (async () => {
@@ -15,9 +15,9 @@ const connect = require('./connect');
   console.purple('Show the balance of all users');
   console.purple('-----------------------------');
 
-  let users = await User.find({});
+  const users = await findUsers({});
   for (const user of users) {
-    let balance = await Balance.findOne({ user: user._id });
+    const balance = await findBalanceByUser(user._id);
     if (balance !== null) {
       console.green(`User ${user.name} (${user.email}) has a balance of ${balance.tokenCredits}`);
     } else {
@@ -25,6 +25,7 @@ const connect = require('./connect');
     }
   }
 
+  await closeDb();
   silentExit(0);
 })();
 

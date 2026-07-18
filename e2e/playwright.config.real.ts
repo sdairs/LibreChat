@@ -5,7 +5,7 @@ import { getLocalE2EEnv, getE2EBaseURL } from './setup/env';
 
 /**
  * LOCAL-ONLY real-provider config: boots the same self-contained harness as
- * the mock config (in-memory Mongo, seeded user, generated secrets) but runs
+ * the mock config (embedded Postgres, seeded user, generated secrets) but runs
  * real Anthropic calls — no fake-model hook. The API key is consumed from the
  * invoking environment only; every other credential-like variable is blanked
  * before the server boots, and nothing secret is written to disk.

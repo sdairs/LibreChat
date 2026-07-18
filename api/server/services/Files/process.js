@@ -719,7 +719,7 @@ const processAgentFileUpload = async ({ req, res, metadata }) => {
      * post-cutover schema (`metadata.codeEnvRef`) and downstream readers
      * (`primeFiles`, `getCodeFilesByIds`, `categorizeFileForToolResources`,
      * controller filtering) accept. Storing under the legacy
-     * `fileIdentifier` key would be silently dropped by mongoose strict
+     * `fileIdentifier` key would be silently dropped by the strict metadata schema
      * mode and the file would lose its sandbox reference on subsequent
      * priming turns. */
     fileInfoMetadata = {

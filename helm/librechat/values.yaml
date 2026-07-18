@@ -14,6 +14,10 @@ global:
    # - CREDS_IV
    # - JWT_SECRET
    # - JWT_REFRESH_SECRET
+   # - DATABASE_URL           (app-role Postgres connection; RLS-scoped)
+   # - MIGRATE_DATABASE_URL   (owner-role Postgres connection for boot migrations)
+   # - CLICKHOUSE_URL         (ClickHouse HTTP endpoint)
+   # - CLICKHOUSE_PASSWORD    (ClickHouse password, if the user requires one)
   librechat:
     existingSecretName: "librechat-credentials-env"
     # Used for Setting the Right Key, can be something like AZURE_API_KEY, if Azure OpenAI is used
@@ -363,16 +367,18 @@ additionalConfigMaps: {}
 #     immutable: false
 #   # ... add more ConfigMaps as needed
 
-# MongoDB Parameters
-mongodb:
-  enabled: true
-  # Bitnami moved versioned image tags to docker.io/bitnamilegacy on 2025-08-28.
-  # See https://github.com/bitnami/charts/issues/35164
-  image:
-    repository: bitnamilegacy/mongodb
-  auth:
-    enabled: false
-  databases:
-   - LibreChat
-#  persistence:
-#    size: 8Gi
+# Database endpoints (Postgres + ClickHouse).
+# This chart bundles NO database subcharts: the deployment model is external managed
+# endpoints (Managed Postgres + ClickHouse Cloud). Supply the connection strings and
+# credentials via the existing Secret referenced by `global.librechat.existingSecretName`:
+#   DATABASE_URL          - app-role Postgres connection (required, RLS-scoped)
+#   MIGRATE_DATABASE_URL  - owner-role Postgres connection used for boot migrations
+#   CLICKHOUSE_URL        - ClickHouse HTTP endpoint (required)
+#   CLICKHOUSE_USER       - ClickHouse user
+#   CLICKHOUSE_PASSWORD   - ClickHouse password
+#   CLICKHOUSE_DATABASE   - ClickHouse database name
+# Non-secret values (e.g. CLICKHOUSE_DATABASE) may instead be set under `librechat.configEnv`.
+database:
+  # Set to true and run `npm run db:migrate` out of band when the runtime role
+  # cannot create roles/policies (managed Postgres).
+  skipMigrations: false

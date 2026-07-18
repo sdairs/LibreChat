@@ -18,7 +18,7 @@ jest.mock('./utils', () => ({
 
 import { validatePdf, validateBedrockDocument } from '~/files/validation';
 import { getFileStream, getConfiguredFileSizeLimit } from './utils';
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 
 const mockedValidatePdf = validatePdf as jest.MockedFunction<typeof validatePdf>;
 const mockedValidateBedrockDocument = validateBedrockDocument as jest.MockedFunction<
@@ -77,9 +77,9 @@ describe('encodeAndFormatDocuments - fileConfig integration', () => {
   /** Helper to create a mock PDF file */
   const createMockFile = (sizeInMB: number): IMongoFile =>
     ({
-      _id: new Types.ObjectId(),
-      user: new Types.ObjectId(),
-      file_id: new Types.ObjectId().toString(),
+      _id: new ObjectId(),
+      user: new ObjectId(),
+      file_id: new ObjectId().toString(),
       filename: 'test.pdf',
       type: 'application/pdf',
       bytes: Math.floor(sizeInMB * 1024 * 1024),
@@ -93,9 +93,9 @@ describe('encodeAndFormatDocuments - fileConfig integration', () => {
 
   const createMockDocFile = (sizeInMB: number, mimeType: string, filename: string): IMongoFile =>
     ({
-      _id: new Types.ObjectId(),
-      user: new Types.ObjectId(),
-      file_id: new Types.ObjectId().toString(),
+      _id: new ObjectId(),
+      user: new ObjectId(),
+      file_id: new ObjectId().toString(),
       filename,
       type: mimeType,
       bytes: Math.floor(sizeInMB * 1024 * 1024),

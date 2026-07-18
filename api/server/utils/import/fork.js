@@ -64,7 +64,7 @@ function cloneMessagesWithTimestamps(messagesToClone, importBatchBuilder) {
       createdAt,
     };
     // Imports carry raw ISO-string timestamps; the PG timestamp binding needs real Dates
-    // (mongoose used to cast). `createdAt` is coerced above; coerce `updatedAt` when present.
+    // (the legacy driver used to cast). `createdAt` is coerced above; coerce `updatedAt` when present.
     if (message.updatedAt !== undefined) {
       clonedMessage.updatedAt = ensureDate(message.updatedAt);
     }

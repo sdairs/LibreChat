@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { ObjectId } from '~/testing/objectid';
 import { Providers } from '@librechat/agents';
 import { EModelEndpoint } from 'librechat-data-provider';
 import type { IMongoFile } from '@librechat/data-schemas';
@@ -9,9 +9,9 @@ describe('filterFilesByEndpointConfig', () => {
   /** Helper to create a mock file */
   const createMockFile = (filename: string): IMongoFile =>
     ({
-      _id: new Types.ObjectId(),
-      user: new Types.ObjectId(),
-      file_id: new Types.ObjectId().toString(),
+      _id: new ObjectId(),
+      user: new ObjectId(),
+      file_id: new ObjectId().toString(),
       filename,
       type: 'application/pdf',
       bytes: 1024,

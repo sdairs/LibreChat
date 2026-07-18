@@ -54,12 +54,11 @@ const ensureLocalGroupPrincipalExists = async (principalId) => {
  * Grant a permission to a principal for a resource using a role
  * @param {Object} params - Parameters for granting role-based permission
  * @param {string} params.principalType - PrincipalType.USER, PrincipalType.GROUP, or PrincipalType.PUBLIC
- * @param {string|mongoose.Types.ObjectId|null} params.principalId - The ID of the principal (null for PrincipalType.PUBLIC)
+ * @param {string|null} params.principalId - The ID of the principal (null for PrincipalType.PUBLIC)
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @param {string} params.accessRoleId - The ID of the role (e.g., AccessRoleIds.AGENT_VIEWER, AccessRoleIds.AGENT_EDITOR)
- * @param {string|mongoose.Types.ObjectId} params.grantedBy - User ID granting the permission
- * @param {mongoose.ClientSession} [params.session] - Optional MongoDB session for transactions
+ * @param {string} params.grantedBy - User ID granting the permission
  * @returns {Promise<Object>} The created or updated ACL entry
  */
 const grantPermission = async ({
@@ -69,7 +68,6 @@ const grantPermission = async ({
   resourceId,
   accessRoleId,
   grantedBy,
-  session,
 }) => {
   try {
     if (!Object.values(PrincipalType).includes(principalType)) {
@@ -116,7 +114,7 @@ const grantPermission = async ({
       resourceId,
       role.permBits,
       grantedBy,
-      session,
+      undefined,
       role._id,
     );
   } catch (error) {
@@ -128,10 +126,10 @@ const grantPermission = async ({
 /**
  * Check if a user has specific permission bits on a resource
  * @param {Object} params - Parameters for checking permissions
- * @param {string|mongoose.Types.ObjectId} params.userId - The ID of the user
+ * @param {string} params.userId - The ID of the user
  * @param {string} [params.role] - Optional user role (if not provided, will query from DB)
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @param {number} params.requiredPermissions - The permission bits required (e.g., 1 for VIEW, 3 for VIEW+EDIT)
  * @returns {Promise<boolean>} Whether the user has the required permission bits
  */
@@ -162,10 +160,10 @@ const checkPermission = async ({ userId, role, resourceType, resourceId, require
 /**
  * Get effective permission bitmask for a user on a resource
  * @param {Object} params - Parameters for getting effective permissions
- * @param {string|mongoose.Types.ObjectId} params.userId - The ID of the user
+ * @param {string} params.userId - The ID of the user
  * @param {string} [params.role] - Optional user role (if not provided, will query from DB)
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @returns {Promise<number>} Effective permission bitmask
  */
 const getEffectivePermissions = async ({ userId, role, resourceType, resourceId }) => {
@@ -190,10 +188,10 @@ const getEffectivePermissions = async ({ userId, role, resourceType, resourceId 
  * Returns map of resourceId → effectivePermissionBits
  *
  * @param {Object} params - Parameters
- * @param {string|mongoose.Types.ObjectId} params.userId - User ID
+ * @param {string} params.userId - User ID
  * @param {string} [params.role] - User role (for group membership)
  * @param {string} params.resourceType - Resource type (must be valid ResourceType)
- * @param {Array<mongoose.Types.ObjectId>} params.resourceIds - Array of resource IDs
+ * @param {Array<string>} params.resourceIds - Array of resource IDs
  * @returns {Promise<Map<string, number>>} Map of resourceId string → permission bits
  * @throws {Error} If resourceType is invalid
  */
@@ -231,7 +229,7 @@ const getResourcePermissionsMap = async ({ userId, role, resourceType, resourceI
 /**
  * Find all resources of a specific type that a user has access to with specific permission bits
  * @param {Object} params - Parameters for finding accessible resources
- * @param {string|mongoose.Types.ObjectId} params.userId - The ID of the user
+ * @param {string} params.userId - The ID of the user
  * @param {string} [params.role] - Optional user role (if not provided, will query from DB)
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
  * @param {number} params.requiredPermissions - The minimum permission bits required (e.g., 1 for VIEW, 3 for VIEW+EDIT)
@@ -647,7 +645,7 @@ const performEntraGroupMembershipSync = async (user, accessToken) => {
  * Check if public has a specific permission on a resource
  * @param {Object} params - Parameters for checking public permission
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @param {number} params.requiredPermissions - The permission bits required (e.g., 1 for VIEW, 3 for VIEW+EDIT)
  * @returns {Promise<boolean>} Whether public has the required permission bits
  */
@@ -686,10 +684,10 @@ const hasPublicPermission = async ({ resourceType, resourceId, requiredPermissio
  *
  * @param {Object} params - Parameters for bulk permission update
  * @param {string} params.resourceType - Type of resource (e.g., 'agent')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @param {Array<TPrincipal>} params.updatedPrincipals - Array of principals to grant/update permissions for
  * @param {Array<TPrincipal>} params.revokedPrincipals - Array of principals to revoke permissions from
- * @param {string|mongoose.Types.ObjectId} params.grantedBy - User ID making the changes
+ * @param {string} params.grantedBy - User ID making the changes
  * @returns {Promise<Object>} Results object with granted, updated, revoked arrays and error details
  */
 const bulkUpdateResourcePermissions = async ({
@@ -867,7 +865,7 @@ const bulkUpdateResourcePermissions = async ({
  * Remove all permissions for a resource (cleanup when resource is deleted)
  * @param {Object} params - Parameters for removing all permissions
  * @param {string} params.resourceType - Type of resource (e.g., 'agent', 'prompt')
- * @param {string|mongoose.Types.ObjectId} params.resourceId - The ID of the resource
+ * @param {string} params.resourceId - The ID of the resource
  * @returns {Promise<Object>} Result of the deletion operation
  */
 const removeAllPermissions = async ({ resourceType, resourceId }) => {

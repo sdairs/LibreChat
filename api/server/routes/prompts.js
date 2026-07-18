@@ -502,7 +502,7 @@ router.get('/', async (req, res) => {
  *
  * @param {ServerRequest} req - The request object.
  * @param {TDeletePromptVariables} req.params - The request parameters
- * @param {import('mongoose').ObjectId} req.params.promptId - The prompt ID
+ * @param {string} req.params.promptId - The prompt ID
  * @param {Express.Response} res - The response object.
  * @return {TDeletePromptResponse} A promise that resolves when the prompt is deleted.
  */

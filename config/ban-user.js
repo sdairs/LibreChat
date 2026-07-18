@@ -1,10 +1,10 @@
 const path = require('path');
-const mongoose = require('mongoose');
-const { User } = require('@librechat/data-schemas').createModels(mongoose);
 const { ViolationTypes } = require('librechat-data-provider');
+const { closeDb } = require('@librechat/data-schemas');
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
 const { askQuestion, silentExit } = require('./helpers');
 const banViolation = require('~/cache/banViolation');
+const { findUser } = require('~/models');
 const connect = require('./connect');
 
 (async () => {
@@ -38,17 +38,20 @@ const connect = require('./connect');
 
   if (isNaN(duration) || duration <= 0) {
     console.red('Error: Invalid duration!');
+    await closeDb();
     silentExit(1);
   }
 
   if (!email.includes('@')) {
     console.red('Error: Invalid email address!');
+    await closeDb();
     silentExit(1);
   }
 
-  const user = await User.findOne({ email }).lean();
+  const user = await findUser({ email });
   if (!user) {
     console.red('Error: No user with that email was found!');
+    await closeDb();
     silentExit(1);
   } else {
     console.purple(`Found user: ${user.email}`);
@@ -75,6 +78,7 @@ const connect = require('./connect');
 
   await banViolation(req, res, errorMessage);
 
+  await closeDb();
   silentExit(0);
 })();
 

@@ -31,7 +31,7 @@ afterAll(() => {
 describe('resolveCheckpointerConfig', () => {
   test('applies defaults when nothing is configured', () => {
     expect(resolveCheckpointerConfig(undefined)).toEqual({
-      type: 'mongo',
+      type: 'postgres',
       ttlSeconds: DEFAULT_CHECKPOINT_TTL_SECONDS,
     });
   });

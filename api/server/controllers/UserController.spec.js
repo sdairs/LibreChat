@@ -1,5 +1,6 @@
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { v7: uuidv7 } = require('uuid');
+const { setDbForTests } = require('@librechat/data-schemas');
+const { createTestDb, truncateAllTables } = require('@librechat/data-schemas/testing');
 
 jest.mock('@librechat/data-schemas', () => {
   const actual = jest.requireActual('@librechat/data-schemas');
@@ -14,42 +15,39 @@ jest.mock('@librechat/data-schemas', () => {
   };
 });
 
-jest.mock('~/models', () => {
-  const _mongoose = require('mongoose');
-  return {
-    deleteAllUserSessions: jest.fn().mockResolvedValue(undefined),
-    deleteAllSharedLinks: jest.fn().mockResolvedValue(undefined),
-    deleteAllAgentApiKeys: jest.fn().mockResolvedValue(undefined),
-    deleteConversationTags: jest.fn().mockResolvedValue(undefined),
-    deleteAllUserMemories: jest.fn().mockResolvedValue(undefined),
-    deleteTransactions: jest.fn().mockResolvedValue(undefined),
-    deleteAclEntries: jest.fn().mockResolvedValue(undefined),
-    updateUserPlugins: jest.fn(),
-    deleteAssistants: jest.fn().mockResolvedValue(undefined),
-    deleteUserById: jest.fn().mockResolvedValue(undefined),
-    deleteUserPrompts: jest.fn().mockResolvedValue(undefined),
-    deleteUserSkills: jest.fn().mockResolvedValue(undefined),
-    deleteMessages: jest.fn().mockResolvedValue(undefined),
-    deleteBalances: jest.fn().mockResolvedValue(undefined),
-    deleteActions: jest.fn().mockResolvedValue(undefined),
-    deletePresets: jest.fn().mockResolvedValue(undefined),
-    deleteUserKey: jest.fn().mockResolvedValue(undefined),
-    deleteToolCalls: jest.fn().mockResolvedValue(undefined),
-    deleteUserAgents: jest.fn().mockResolvedValue(undefined),
-    deleteTokens: jest.fn().mockResolvedValue(undefined),
-    deleteConvos: jest.fn().mockResolvedValue(undefined),
-    deleteFiles: jest.fn().mockResolvedValue(undefined),
-    updateUser: jest.fn(),
-    acceptTerms: jest.fn(),
-    getUserById: jest.fn().mockResolvedValue(null),
-    findToken: jest.fn(),
-    getFiles: jest.fn().mockResolvedValue([]),
-    removeUserFromAllGroups: jest.fn().mockImplementation(async (userId) => {
-      const Group = _mongoose.models.Group;
-      await Group.updateMany({ memberIds: userId }, { $pullAll: { memberIds: [userId] } });
-    }),
-  };
-});
+// Keep the real DAL (PG-backed) for group reads/writes and `removeUserFromAllGroups`; only the
+// per-domain delete/read cascades the controller fans out to are mocked so the tests can drive
+// their success/throw behavior without seeding every owned resource.
+jest.mock('~/models', () => ({
+  ...jest.requireActual('~/models'),
+  deleteAllUserSessions: jest.fn().mockResolvedValue(undefined),
+  deleteAllSharedLinks: jest.fn().mockResolvedValue(undefined),
+  deleteAllAgentApiKeys: jest.fn().mockResolvedValue(undefined),
+  deleteConversationTags: jest.fn().mockResolvedValue(undefined),
+  deleteAllUserMemories: jest.fn().mockResolvedValue(undefined),
+  deleteTransactions: jest.fn().mockResolvedValue(undefined),
+  deleteAclEntries: jest.fn().mockResolvedValue(undefined),
+  updateUserPlugins: jest.fn(),
+  deleteAssistants: jest.fn().mockResolvedValue(undefined),
+  deleteUserById: jest.fn().mockResolvedValue(undefined),
+  deleteUserPrompts: jest.fn().mockResolvedValue(undefined),
+  deleteUserSkills: jest.fn().mockResolvedValue(undefined),
+  deleteMessages: jest.fn().mockResolvedValue(undefined),
+  deleteBalances: jest.fn().mockResolvedValue(undefined),
+  deleteActions: jest.fn().mockResolvedValue(undefined),
+  deletePresets: jest.fn().mockResolvedValue(undefined),
+  deleteUserKey: jest.fn().mockResolvedValue(undefined),
+  deleteToolCalls: jest.fn().mockResolvedValue(undefined),
+  deleteUserAgents: jest.fn().mockResolvedValue(undefined),
+  deleteTokens: jest.fn().mockResolvedValue(undefined),
+  deleteConvos: jest.fn().mockResolvedValue(undefined),
+  deleteFiles: jest.fn().mockResolvedValue(undefined),
+  updateUser: jest.fn(),
+  acceptTerms: jest.fn(),
+  getUserById: jest.fn().mockResolvedValue(null),
+  findToken: jest.fn(),
+  getFiles: jest.fn().mockResolvedValue([]),
+}));
 
 jest.mock('~/server/services/PluginService', () => ({
   updateUserPluginAuth: jest.fn(),
@@ -90,23 +88,20 @@ jest.mock('~/cache', () => ({
   getLogStores: jest.fn(),
 }));
 
-let mongoServer;
+let t;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
+  t = await createTestDb();
+  setDbForTests(t.app);
 });
 
 afterAll(async () => {
-  await mongoose.disconnect();
-  await mongoServer.stop();
+  setDbForTests(undefined);
+  await t.drop();
 });
 
 afterEach(async () => {
-  const collections = mongoose.connection.collections;
-  for (const key in collections) {
-    await collections[key].deleteMany({});
-  }
+  await truncateAllTables(t);
 });
 
 const {
@@ -116,8 +111,7 @@ const {
   resendVerificationController,
   verifyEmailController,
 } = require('./UserController');
-const { Group } = require('~/db/models');
-const { deleteConvos, acceptTerms } = require('~/models');
+const { deleteConvos, acceptTerms, createGroup, findGroupByQuery } = require('~/models');
 const { verifyEmail, resendVerificationEmail } = require('~/server/services/AuthService');
 
 describe('verifyEmailController', () => {
@@ -314,8 +308,8 @@ describe('deleteUserController', () => {
   });
 
   it('should return 200 on successful deletion', async () => {
-    const userId = new mongoose.Types.ObjectId();
-    const req = { user: { id: userId.toString(), _id: userId, email: 'test@test.com' } };
+    const userId = uuidv7();
+    const req = { user: { id: userId, _id: userId, email: 'test@test.com' } };
 
     await deleteUserController(req, mockRes);
 
@@ -323,60 +317,58 @@ describe('deleteUserController', () => {
     expect(mockRes.send).toHaveBeenCalledWith({ message: 'User deleted' });
   });
 
-  it('should remove the user from all groups via $pullAll', async () => {
-    const userId = new mongoose.Types.ObjectId();
-    const userIdStr = userId.toString();
-    const otherUser = new mongoose.Types.ObjectId().toString();
+  it('should remove the user from all groups', async () => {
+    const userId = uuidv7();
+    const otherUser = uuidv7();
 
-    await Group.create([
-      { name: 'Group A', memberIds: [userIdStr, otherUser], source: 'local' },
-      { name: 'Group B', memberIds: [userIdStr], source: 'local' },
-      { name: 'Group C', memberIds: [otherUser], source: 'local' },
-    ]);
+    await createGroup({ name: 'Group A', memberIds: [userId, otherUser], source: 'local' });
+    await createGroup({ name: 'Group B', memberIds: [userId], source: 'local' });
+    await createGroup({ name: 'Group C', memberIds: [otherUser], source: 'local' });
 
-    const req = { user: { id: userIdStr, _id: userId, email: 'del@test.com' } };
+    const req = { user: { id: userId, _id: userId, email: 'del@test.com' } };
     await deleteUserController(req, mockRes);
 
-    const groups = await Group.find({}).sort({ name: 1 }).lean();
-    expect(groups[0].memberIds).toEqual([otherUser]);
-    expect(groups[1].memberIds).toEqual([]);
-    expect(groups[2].memberIds).toEqual([otherUser]);
+    const groupA = await findGroupByQuery({ name: 'Group A' });
+    const groupB = await findGroupByQuery({ name: 'Group B' });
+    const groupC = await findGroupByQuery({ name: 'Group C' });
+    expect(groupA.memberIds).toEqual([otherUser]);
+    expect(groupB.memberIds).toEqual([]);
+    expect(groupC.memberIds).toEqual([otherUser]);
   });
 
   it('should handle user that exists in no groups', async () => {
-    const userId = new mongoose.Types.ObjectId();
-    await Group.create({ name: 'Empty', memberIds: ['someone-else'], source: 'local' });
+    const userId = uuidv7();
+    await createGroup({ name: 'Empty', memberIds: ['someone-else'], source: 'local' });
 
-    const req = { user: { id: userId.toString(), _id: userId, email: 'no-groups@test.com' } };
+    const req = { user: { id: userId, _id: userId, email: 'no-groups@test.com' } };
     await deleteUserController(req, mockRes);
 
     expect(mockRes.status).toHaveBeenCalledWith(200);
-    const group = await Group.findOne({ name: 'Empty' }).lean();
+    const group = await findGroupByQuery({ name: 'Empty' });
     expect(group.memberIds).toEqual(['someone-else']);
   });
 
   it('should remove duplicate memberIds if the user appears more than once', async () => {
-    const userId = new mongoose.Types.ObjectId();
-    const userIdStr = userId.toString();
+    const userId = uuidv7();
 
-    await Group.create({
+    await createGroup({
       name: 'Dupes',
-      memberIds: [userIdStr, 'other', userIdStr],
+      memberIds: [userId, 'other', userId],
       source: 'local',
     });
 
-    const req = { user: { id: userIdStr, _id: userId, email: 'dupe@test.com' } };
+    const req = { user: { id: userId, _id: userId, email: 'dupe@test.com' } };
     await deleteUserController(req, mockRes);
 
-    const group = await Group.findOne({ name: 'Dupes' }).lean();
+    const group = await findGroupByQuery({ name: 'Dupes' });
     expect(group.memberIds).toEqual(['other']);
   });
 
   it('should still succeed when deleteConvos throws', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = uuidv7();
     deleteConvos.mockRejectedValueOnce(new Error('no convos'));
 
-    const req = { user: { id: userId.toString(), _id: userId, email: 'convos@test.com' } };
+    const req = { user: { id: userId, _id: userId, email: 'convos@test.com' } };
     await deleteUserController(req, mockRes);
 
     expect(mockRes.status).toHaveBeenCalledWith(200);
@@ -384,33 +376,33 @@ describe('deleteUserController', () => {
   });
 
   it('should return 500 when a critical operation fails', async () => {
-    const userId = new mongoose.Types.ObjectId();
+    const userId = uuidv7();
     const { deleteMessages } = require('~/models');
     deleteMessages.mockRejectedValueOnce(new Error('db down'));
 
-    const req = { user: { id: userId.toString(), _id: userId, email: 'fail@test.com' } };
+    const req = { user: { id: userId, _id: userId, email: 'fail@test.com' } };
     await deleteUserController(req, mockRes);
 
     expect(mockRes.status).toHaveBeenCalledWith(500);
     expect(mockRes.json).toHaveBeenCalledWith({ message: 'Something went wrong.' });
   });
 
-  it('should use string user.id (not ObjectId user._id) for memberIds removal', async () => {
-    const userId = new mongoose.Types.ObjectId();
-    const userIdStr = userId.toString();
+  it('should use string user.id (not user._id) for memberIds removal', async () => {
+    const userId = uuidv7();
+    const differentId = uuidv7();
     const otherUser = 'other-user-id';
 
-    await Group.create({
+    await createGroup({
       name: 'StringCheck',
-      memberIds: [userIdStr, otherUser],
+      memberIds: [userId, otherUser],
       source: 'local',
     });
 
-    const req = { user: { id: userIdStr, _id: userId, email: 'stringcheck@test.com' } };
+    const req = { user: { id: userId, _id: differentId, email: 'stringcheck@test.com' } };
     await deleteUserController(req, mockRes);
 
-    const group = await Group.findOne({ name: 'StringCheck' }).lean();
+    const group = await findGroupByQuery({ name: 'StringCheck' });
     expect(group.memberIds).toEqual([otherUser]);
-    expect(group.memberIds).not.toContain(userIdStr);
+    expect(group.memberIds).not.toContain(userId);
   });
 });

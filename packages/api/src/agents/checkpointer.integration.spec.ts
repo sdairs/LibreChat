@@ -26,8 +26,8 @@ import {
  * `test:agents-integration` (`--runInBand`).
  */
 
-// `type: 'mongo'` is the historical config value that selects the durable (now Postgres) saver.
-const DURABLE_CFG = { type: 'mongo' as const, ttl: 3600 };
+// `type: 'postgres'` selects the durable Postgres saver.
+const DURABLE_CFG = { type: 'postgres' as const, ttl: 3600 };
 
 /** Fixed local-dev credentials seeded by the harness bootstrap (mirrors testing/db.ts). */
 const APP_ROLE = 'librechat_app';

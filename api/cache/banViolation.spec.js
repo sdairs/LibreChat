@@ -1,5 +1,4 @@
-const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { v7: uuidv7 } = require('uuid');
 const { setDbForTests } = require('@librechat/data-schemas');
 const { createTestDb, truncateAllTables } = require('@librechat/data-schemas/testing');
 const banViolation = require('./banViolation');
@@ -11,14 +10,10 @@ jest.mock('~/models', () => ({
 }));
 
 describe('banViolation', () => {
-  let mongoServer;
   let t;
   let req, res, errorMessage;
 
   beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
     t = await createTestDb();
     setDbForTests(t.app);
   });
@@ -26,8 +21,6 @@ describe('banViolation', () => {
   afterAll(async () => {
     setDbForTests(undefined);
     await t.drop();
-    await mongoose.disconnect();
-    await mongoServer.stop();
   });
 
   beforeEach(async () => {
@@ -43,7 +36,7 @@ describe('banViolation', () => {
     };
     errorMessage = {
       type: 'someViolation',
-      user_id: new mongoose.Types.ObjectId().toString(), // Use valid ObjectId
+      user_id: uuidv7(),
       prev_count: 0,
       violation_count: 0,
     };

@@ -9,8 +9,8 @@ data:
   {{- if (index .Values "librechat-rag-api" "enabled") }}
   RAG_API_URL: http://{{ include "rag.fullname" (index .Subcharts "librechat-rag-api") | lower }}.{{ .Release.Namespace | lower }}.svc.cluster.local:8000 
   {{- end }}
-  {{- if and (not (dig "configEnv" "MONGO_URI" "" .Values.librechat)) .Values.mongodb.enabled }}
-  MONGO_URI: mongodb://{{ include "mongodb.service.nameOverride" .Subcharts.mongodb }}.{{ .Release.Namespace | lower }}.svc.cluster.local:27017/LibreChat
+  {{- if and .Values.database.skipMigrations (not (dig "configEnv" "SKIP_DB_MIGRATIONS" "" .Values.librechat)) }}
+  SKIP_DB_MIGRATIONS: "true"
   {{- end }}
   {{- if and $adminPanelUrl (not $configAdminPanelUrl) }}
   ADMIN_PANEL_URL: {{ $adminPanelUrl | quote }}

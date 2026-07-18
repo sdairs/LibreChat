@@ -28,7 +28,7 @@ jest.mock('@librechat/data-schemas', () => ({
   },
 }));
 
-// Mock ServerConfigsDB to avoid mongoose dependency
+// Mock ServerConfigsDB to avoid a real database dependency
 jest.mock('~/mcp/registry/db/ServerConfigsDB', () => ({
   ServerConfigsDB: jest.fn().mockImplementation(() => ({
     get: jest.fn().mockResolvedValue(undefined),

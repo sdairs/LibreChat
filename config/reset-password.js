@@ -1,9 +1,9 @@
 const path = require('path');
 const bcrypt = require('bcryptjs');
 const readline = require('readline');
-const mongoose = require('mongoose');
-const { User } = require('@librechat/data-schemas').createModels(mongoose);
+const { closeDb } = require('@librechat/data-schemas');
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
+const { findUser, updateUser } = require('~/models');
 const connect = require('./connect');
 
 const rl = readline.createInterface({
@@ -18,10 +18,11 @@ const resetPassword = async () => {
     await connect();
 
     const email = await question('Enter user email: ');
-    const user = await User.findOne({ email });
+    const user = await findUser({ email });
 
     if (!user) {
       console.error('User not found!');
+      await closeDb();
       process.exit(1);
     }
 
@@ -47,18 +48,16 @@ const resetPassword = async () => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(newPassword, salt);
 
-    await User.updateOne(
-      { email },
-      {
-        password: hashedPassword,
-        passwordVersion: Date.now(), // Invalidate old sessions
-      },
-    );
+    await updateUser(user._id, {
+      password: hashedPassword,
+    });
 
     console.log('Password successfully reset!');
+    await closeDb();
     process.exit(0);
   } catch (err) {
     console.error('Error resetting password:', err);
+    await closeDb();
     process.exit(1);
   } finally {
     rl.close();

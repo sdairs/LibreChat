@@ -61,8 +61,8 @@ const {
 const ResumeAgentController = require('~/server/controllers/agents/resume');
 
 const USER_ID = 'ask-e2e-user';
-// `type: 'mongo'` is the historical config value that selects the durable (now Postgres) saver.
-const DURABLE_CFG = { type: 'mongo', ttl: 3600 };
+// `type: 'postgres'` selects the durable Postgres saver.
+const DURABLE_CFG = { type: 'postgres', ttl: 3600 };
 const ASK_TOOL = 'ask_user_question';
 
 /** Fixed local-dev credentials seeded by the PG jest harness bootstrap (mirrors testing/db.ts). */
