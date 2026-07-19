@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LibreChat</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --fg: #1f2328;
+        --muted: #6b7280;
+        --border: #d0d7de;
+        --surface: #f6f8fa;
+        --accent: #2563eb;
+        --accent-fg: #ffffff;
+        --danger: #b42318;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #1c2128;
+          --fg: #e6edf3;
+          --muted: #9198a1;
+          --border: #30363d;
+          --surface: #22272e;
+          --accent: #3b82f6;
+          --accent-fg: #ffffff;
+          --danger: #ff7b72;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: var(--bg);
+        color: var(--fg);
+        font-size: 14px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      main {
+        width: 100%;
+        max-width: 440px;
+        padding: 32px 28px;
+        text-align: center;
+      }
+      .spinner {
+        width: 26px;
+        height: 26px;
+        margin: 0 auto 18px;
+        border: 3px solid var(--border);
+        border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 17px;
+      }
+      p {
+        margin: 0 0 4px;
+        color: var(--muted);
+      }
+      .url {
+        font-size: 12px;
+        word-break: break-all;
+        color: var(--muted);
+      }
+      .detail {
+        margin-top: 10px;
+        font-size: 12px;
+        color: var(--danger);
+        min-height: 15px;
+      }
+      .actions {
+        margin-top: 22px;
+        display: flex;
+        gap: 10px;
+        justify-content: center;
+      }
+      button {
+        font: inherit;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--fg);
+        border-radius: 6px;
+        padding: 8px 16px;
+        cursor: pointer;
+      }
+      button:hover {
+        border-color: var(--accent);
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-fg);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      [hidden] {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section id="connecting">
+        <div class="spinner"></div>
+        <h1 id="connecting-title">Connecting…</h1>
+        <p class="url" id="connecting-url"></p>
+      </section>
+      <section id="error" hidden>
+        <h1 id="error-title">Can't reach server</h1>
+        <p id="error-name"></p>
+        <p class="url" id="error-url"></p>
+        <div class="detail" id="error-detail"></div>
+        <div class="actions">
+          <button class="primary" id="retry" type="button">Retry</button>
+          <button id="switch" type="button">Switch server</button>
+        </div>
+      </section>
+    </main>
+    <script>
+      const invoke = window.__TAURI__.core.invoke;
+
+      const connecting = document.getElementById("connecting");
+      const connectingTitle = document.getElementById("connecting-title");
+      const connectingUrl = document.getElementById("connecting-url");
+      const errorSection = document.getElementById("error");
+      const errorName = document.getElementById("error-name");
+      const errorUrl = document.getElementById("error-url");
+      const errorDetail = document.getElementById("error-detail");
+      const retryButton = document.getElementById("retry");
+      const switchButton = document.getElementById("switch");
+
+      const errorMessage = (err) =>
+        typeof err === "string" ? err : err?.message ?? "Something went wrong";
+
+      function showConnecting(server) {
+        errorSection.hidden = true;
+        connecting.hidden = false;
+        connectingTitle.textContent = server
+          ? `Connecting to ${server.name}…`
+          : "Connecting…";
+        connectingUrl.textContent = server ? server.url : "";
+      }
+
+      function showError(server, detail) {
+        connecting.hidden = true;
+        errorSection.hidden = false;
+        errorName.textContent = server
+          ? `${server.name} is not responding.`
+          : "The active server is not responding.";
+        errorUrl.textContent = server ? server.url : "";
+        errorDetail.textContent = detail ?? "";
+        retryButton.disabled = false;
+        retryButton.textContent = "Retry";
+      }
+
+      async function connect() {
+        let server = null;
+        try {
+          server = await invoke("active_server");
+          showConnecting(server);
+          const result = await invoke("check_server", { url: server.url });
+          if (result.reachable) {
+            window.location.replace(server.url);
+            return;
+          }
+          showError(server, result.detail ?? "The server did not respond.");
+        } catch (err) {
+          showError(server, errorMessage(err));
+        }
+      }
+
+      retryButton.addEventListener("click", () => {
+        retryButton.disabled = true;
+        retryButton.textContent = "Retrying…";
+        connect();
+      });
+
+      switchButton.addEventListener("click", () => {
+        invoke("open_picker").catch(() => {});
+      });
+
+      connect();
+    </script>
+  </body>
+</html>

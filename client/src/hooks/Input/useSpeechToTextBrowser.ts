@@ -4,6 +4,7 @@ import { useToastContext } from '@librechat/client';
 import { useGetCustomConfigSpeechQuery } from 'librechat-data-provider/react-query';
 import SpeechRecognitionImport, { useSpeechRecognition } from 'react-speech-recognition';
 import useGetAudioSettings from './useGetAudioSettings';
+import { isDesktop } from '~/utils/desktop';
 import { useLocalize } from '~/hooks';
 import store from '~/store';
 
@@ -50,8 +51,16 @@ const useSpeechToTextBrowser = (
     resetTranscript,
     interimTranscript,
     isMicrophoneAvailable,
-    browserSupportsSpeechRecognition,
+    browserSupportsSpeechRecognition: nativeSpeechRecognitionSupport,
   } = useSpeechRecognition();
+  /**
+   * The macOS desktop shell (WKWebView) exposes a `webkitSpeechRecognition`
+   * constructor that is non-functional for embedded apps: it never reaches the
+   * capture pipeline, so listening flips true and shows a misleading red mic
+   * without ever transcribing. Treat the browser engine as unsupported in the
+   * shell so users are routed to the external STT engine instead.
+   */
+  const browserSupportsSpeechRecognition = nativeSpeechRecognitionSupport && !isDesktop();
   const isListening = listening;
 
   useEffect(() => {

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Baseline capability for the main window. It alternates between the bundled local shell (connecting/error screen) and remote server content; no plugin capabilities are exposed to the webview. Local-origin app commands (active_server, check_server, open_picker) are callable from the shell without a capability entry, while Tauri's ACL blocks the remote origin from reaching any command. The shell drives opener, dialog, and downloads from Rust.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

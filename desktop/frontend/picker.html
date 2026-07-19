@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LibreChat Servers</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --fg: #1f2328;
+        --muted: #6b7280;
+        --border: #d0d7de;
+        --surface: #f6f8fa;
+        --accent: #2563eb;
+        --accent-fg: #ffffff;
+        --danger: #b42318;
+        --ok: #1a7f37;
+        --warn: #9a6700;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #1c2128;
+          --fg: #e6edf3;
+          --muted: #9198a1;
+          --border: #30363d;
+          --surface: #22272e;
+          --accent: #3b82f6;
+          --accent-fg: #ffffff;
+          --danger: #ff7b72;
+          --ok: #3fb950;
+          --warn: #d29922;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: var(--bg);
+        color: var(--fg);
+        font-size: 14px;
+      }
+      header {
+        padding: 16px 20px 8px;
+      }
+      header h1 {
+        margin: 0;
+        font-size: 16px;
+      }
+      header p {
+        margin: 4px 0 0;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      main {
+        padding: 8px 20px 20px;
+      }
+      ul {
+        list-style: none;
+        margin: 0 0 16px;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      li {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 12px;
+        background: var(--surface);
+      }
+      li.active {
+        border-color: var(--accent);
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .info {
+        flex: 1;
+        min-width: 0;
+      }
+      .name {
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .url {
+        color: var(--muted);
+        font-size: 12px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .tag {
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        border-radius: 999px;
+        padding: 1px 7px;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .tag.active {
+        color: var(--accent);
+        border-color: var(--accent);
+      }
+      .badge {
+        font-size: 12px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .badge::before {
+        content: "";
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--muted);
+      }
+      .badge.ready::before {
+        background: var(--ok);
+      }
+      .badge.reachable::before {
+        background: var(--warn);
+      }
+      .badge.down::before {
+        background: var(--danger);
+      }
+      .actions {
+        display: flex;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      button {
+        font: inherit;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--fg);
+        border-radius: 6px;
+        padding: 5px 10px;
+        cursor: pointer;
+      }
+      button:hover {
+        border-color: var(--accent);
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-fg);
+      }
+      button.link {
+        border: none;
+        background: none;
+        color: var(--muted);
+        padding: 4px 6px;
+      }
+      button.link:hover {
+        color: var(--fg);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      form {
+        border-top: 1px solid var(--border);
+        padding-top: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      form h2 {
+        margin: 0;
+        font-size: 13px;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .fields {
+        display: flex;
+        gap: 8px;
+      }
+      input {
+        font: inherit;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--fg);
+        border-radius: 6px;
+        padding: 7px 9px;
+        width: 100%;
+      }
+      input:focus {
+        outline: none;
+        border-color: var(--accent);
+      }
+      .name-field {
+        flex: 0 0 40%;
+      }
+      .url-field {
+        flex: 1;
+      }
+      .error {
+        color: var(--danger);
+        font-size: 12px;
+        min-height: 16px;
+      }
+      .edit {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .hint {
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .empty {
+        color: var(--muted);
+        text-align: center;
+        padding: 24px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Servers</h1>
+      <p>Choose which LibreChat backend this app connects to.</p>
+    </header>
+    <main>
+      <ul id="list"></ul>
+      <form id="add-form">
+        <h2>Add a server</h2>
+        <div class="fields">
+          <input
+            id="add-name"
+            class="name-field"
+            type="text"
+            placeholder="Name"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <input
+            id="add-url"
+            class="url-field"
+            type="text"
+            placeholder="https://chat.example.com"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button class="primary" type="submit">Add</button>
+        </div>
+        <div class="error" id="add-error"></div>
+        <p class="hint">
+          Remote servers must use https. Plain http is allowed for localhost only.
+        </p>
+      </form>
+    </main>
+    <script>
+      const invoke = window.__TAURI__.core.invoke;
+      const listEl = document.getElementById("list");
+      const addForm = document.getElementById("add-form");
+      const addName = document.getElementById("add-name");
+      const addUrl = document.getElementById("add-url");
+      const addError = document.getElementById("add-error");
+
+      let editing = null;
+
+      const errorMessage = (err) =>
+        typeof err === "string" ? err : err?.message ?? "Something went wrong";
+
+      async function loadServers() {
+        const [servers, active] = await Promise.all([
+          invoke("list_servers"),
+          invoke("active_server"),
+        ]);
+        render(servers, active.name);
+        servers.forEach((server) => checkReachability(server));
+      }
+
+      function render(servers, activeName) {
+        listEl.replaceChildren();
+        if (servers.length === 0) {
+          const empty = document.createElement("li");
+          empty.className = "empty";
+          empty.textContent = "No servers configured.";
+          listEl.append(empty);
+          return;
+        }
+        for (const server of servers) {
+          listEl.append(
+            editing === server.name
+              ? renderEditRow(server)
+              : renderRow(server, activeName),
+          );
+        }
+      }
+
+      function renderRow(server, activeName) {
+        const isActive = server.name === activeName;
+        const li = document.createElement("li");
+        if (isActive) li.classList.add("active");
+
+        const row = document.createElement("div");
+        row.className = "row";
+
+        const info = document.createElement("div");
+        info.className = "info";
+
+        const name = document.createElement("div");
+        name.className = "name";
+        name.append(document.createTextNode(server.name));
+        if (isActive) {
+          const tag = document.createElement("span");
+          tag.className = "tag active";
+          tag.textContent = "Active";
+          name.append(tag);
+        }
+
+        const url = document.createElement("div");
+        url.className = "url";
+        url.textContent = server.url;
+
+        const badge = document.createElement("div");
+        badge.className = "badge";
+        badge.dataset.badgeFor = server.name;
+        badge.textContent = "Checking…";
+
+        info.append(name, url, badge);
+
+        const actions = document.createElement("div");
+        actions.className = "actions";
+
+        const connect = document.createElement("button");
+        connect.className = "primary";
+        connect.textContent = isActive ? "Reconnect" : "Connect";
+        connect.addEventListener("click", () => connectServer(server.name));
+
+        const edit = document.createElement("button");
+        edit.className = "link";
+        edit.textContent = "Edit";
+        edit.addEventListener("click", () => startEditing(server.name));
+
+        const remove = document.createElement("button");
+        remove.className = "link";
+        remove.textContent = "Remove";
+        remove.addEventListener("click", () => removeServer(server.name));
+
+        actions.append(connect, edit, remove);
+        row.append(info, actions);
+        li.append(row);
+        return li;
+      }
+
+      function renderEditRow(server) {
+        const li = document.createElement("li");
+        const wrap = document.createElement("div");
+        wrap.className = "edit";
+
+        const fields = document.createElement("div");
+        fields.className = "fields";
+
+        const nameInput = document.createElement("input");
+        nameInput.className = "name-field";
+        nameInput.value = server.name;
+        nameInput.placeholder = "Name";
+
+        const urlInput = document.createElement("input");
+        urlInput.className = "url-field";
+        urlInput.value = server.url;
+        urlInput.placeholder = "https://chat.example.com";
+
+        fields.append(nameInput, urlInput);
+
+        const actions = document.createElement("div");
+        actions.className = "actions";
+
+        const save = document.createElement("button");
+        save.className = "primary";
+        save.textContent = "Save";
+        save.addEventListener("click", () =>
+          saveEdit(server.name, nameInput.value, urlInput.value),
+        );
+
+        const cancel = document.createElement("button");
+        cancel.className = "link";
+        cancel.textContent = "Cancel";
+        cancel.addEventListener("click", () => {
+          editing = null;
+          loadServers();
+        });
+
+        actions.append(save, cancel);
+
+        const error = document.createElement("div");
+        error.className = "error";
+        error.id = "edit-error";
+
+        wrap.append(fields, actions, error);
+        li.append(wrap);
+        return li;
+      }
+
+      async function checkReachability(server) {
+        const badge = listEl.querySelector(
+          `[data-badge-for="${CSS.escape(server.name)}"]`,
+        );
+        if (!badge) return;
+        try {
+          const result = await invoke("check_server", { url: server.url });
+          if (result.ready) {
+            badge.className = "badge ready";
+            badge.textContent = "Ready";
+          } else if (result.reachable) {
+            badge.className = "badge reachable";
+            badge.textContent =
+              result.status === 503 ? "Starting up…" : `Reachable (${result.status})`;
+          } else {
+            badge.className = "badge down";
+            badge.textContent = "Unreachable";
+          }
+        } catch {
+          badge.className = "badge down";
+          badge.textContent = "Unreachable";
+        }
+      }
+
+      async function connectServer(name) {
+        try {
+          await invoke("set_active_server", { name });
+        } catch (err) {
+          addError.textContent = errorMessage(err);
+        }
+      }
+
+      async function removeServer(name) {
+        try {
+          await invoke("remove_server", { name });
+          await loadServers();
+        } catch (err) {
+          addError.textContent = errorMessage(err);
+        }
+      }
+
+      function startEditing(name) {
+        editing = name;
+        loadServers();
+      }
+
+      async function saveEdit(current, name, url) {
+        const errorEl = document.getElementById("edit-error");
+        try {
+          await invoke("update_server", {
+            current,
+            name: name.trim(),
+            url: url.trim(),
+          });
+          editing = null;
+          await loadServers();
+        } catch (err) {
+          if (errorEl) errorEl.textContent = errorMessage(err);
+        }
+      }
+
+      addForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        addError.textContent = "";
+        try {
+          await invoke("add_server", {
+            name: addName.value.trim(),
+            url: addUrl.value.trim(),
+          });
+          addName.value = "";
+          addUrl.value = "";
+          await loadServers();
+        } catch (err) {
+          addError.textContent = errorMessage(err);
+        }
+      });
+
+      loadServers();
+    </script>
+  </body>
+</html>
