@@ -51,7 +51,15 @@ All D1 slices landed on `desktop`; review pass found no bugs (cargo check, cargo
 - **C3 connection-failure screen** — `92cacc90c`. Main window boots a bundled shell page running a `/readyz` pre-check ("Connecting…" → forward on success); failure shows which server failed + Retry + Switch server; covers startup and mid-session failures.
 - **C4 native menus** — `bd021d582`. `menu.rs`: standard App/File/Edit/View/Window roles; New Chat ⌘N, Settings ⌘,, Toggle Sidebar, Switch Server… dispatching `desktop:action` ids into the webview.
 
-**Smoke test (2026-07-19, screenshots verified):** debug build launched against live backend; shell window rendered the real login page; File menu correct; no panics; shell quit cleanly. **Untested (needs a registered user):** menu-action end-to-end dispatch (bridge mounts inside authenticated Root), mic/getUserMedia, downloads, external-link routing. Test these first once a user exists.
+**Smoke test (2026-07-19, screenshots verified):** debug build launched against live backend; shell window rendered the real login page; File menu correct; no panics; shell quit cleanly.
+
+**Human manual test (2026-07-19): 9/12 pass** (signup, menu dispatch + modal guard, session persistence across relaunch, SSE streaming, picker validation, failure screen, clipboard, KaTeX/code/virtualized scrolling). Three failures fixed same day:
+
+- **Download deadlock** (`f36e9d216`): `blocking_save_file()` inside the synchronous `DownloadEvent::Requested` callback deadlocked the main thread. Now: auto-save to `~/Downloads` (collision-deduped, prefers WKWebView's suggested filename), reveal in Finder on completion via `run_on_main_thread` — no dialog on the delegate path.
+- **Plain-click external links dead in chat** (`7185c1582`): chat markdown anchors are `target="_blank"`; WebKit's popup policy never invokes the UI delegate for unmodified clicks (wry sets `javaScriptCanOpenWindowsAutomatically` only on Android), so no Rust handler ever ran — cmd+click bypasses the policy, hence the split. No pure-Rust fix exists; an injected capture-phase click listener converts plain external clicks into top-frame navigations, which flow through `route_navigation` → system browser. Modified clicks keep their native path; exactly one open either way.
+- **Mic silently denied** (`4ac9bcbd0`): `tauri build --no-bundle` (release) neither embeds `Info.plist` (embed_plist is dev-only) nor produces an `.app` — no usage string → TCC denies without prompting. wry 0.55 unconditionally grants at the WKWebView layer and defers to TCC, so the fix is bundle+plist only. Removed unjustified camera key/entitlement (LibreChat's only `getUserMedia` call is `audio: true, video: false`). **Mic testing requires the bundled `.app`** (`cargo tauri build --debug --bundles app` → `desktop/src-tauri/target/debug/bundle/macos/LibreChat.app`; ad-hoc signing suffices for TCC).
+
+Parked as won't-fix-now: ⌘A selects the whole webview outside inputs (standard browser behavior). Artifacts untested — needs `librechat.yaml` backend config, unrelated to the shell.
 
 **Operational gotcha:** the backend caches `index.html` once at boot (`api/server/index.js:189`) — after any client rebuild the running server serves a stale index whose hashed JS 404s. **Restart the backend after every client rebuild.**
 
