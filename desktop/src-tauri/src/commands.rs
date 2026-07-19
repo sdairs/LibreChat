@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -18,6 +18,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 pub struct AppState {
     config: Mutex<AppConfig>,
     config_dir: PathBuf,
+    shell_url: OnceLock<Url>,
 }
 
 impl AppState {
@@ -25,11 +26,23 @@ impl AppState {
         Self {
             config: Mutex::new(config),
             config_dir,
+            shell_url: OnceLock::new(),
         }
     }
 
     pub fn active_origin(&self) -> Option<Url> {
         Url::parse(&self.config.lock().unwrap().active_url()).ok()
+    }
+
+    /// The resolved URL of the bundled shell page (connecting/error screen),
+    /// captured once the main window is built. Reloading it re-runs the
+    /// reachability pre-check for the active server.
+    pub fn set_shell_url(&self, url: Url) {
+        let _ = self.shell_url.set(url);
+    }
+
+    pub fn shell_url(&self) -> Option<Url> {
+        self.shell_url.get().cloned()
     }
 
     fn persist(&self, config: &AppConfig) -> Result<(), String> {
@@ -96,9 +109,10 @@ pub fn set_active_server(
         state.persist(&config)?;
         config.active_server().clone()
     };
-    let url = Url::parse(&active.url).map_err(|err| err.to_string())?;
+    let remote = Url::parse(&active.url).map_err(|err| err.to_string())?;
+    let target = state.shell_url().unwrap_or(remote);
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        window.navigate(url).map_err(|err| err.to_string())?;
+        window.navigate(target).map_err(|err| err.to_string())?;
         let _ = window.set_focus();
     }
     if let Some(picker) = app.get_webview_window(PICKER_WINDOW_LABEL) {

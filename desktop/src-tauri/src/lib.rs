@@ -2,8 +2,8 @@ mod commands;
 mod config;
 mod nav;
 
-use tauri::webview::{DownloadEvent, NewWindowResponse};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, Wry};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PageLoadPayload};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
@@ -14,6 +14,7 @@ pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 pub(crate) const PICKER_WINDOW_LABEL: &str = "picker";
 const WINDOW_TITLE: &str = "LibreChat";
 const PICKER_TITLE: &str = "LibreChat Servers";
+const SHELL_PAGE: &str = "index.html";
 
 pub fn run() {
     tauri::Builder::default()
@@ -33,31 +34,73 @@ pub fn run() {
             let config_dir = app.path().app_config_dir()?;
             let app_config = config::load(&config_dir);
             config::save(&config_dir, &app_config)?;
-            let active_url = Url::parse(&app_config.active_url())
-                .expect("active server url is validated on config load");
             app.manage(AppState::new(config_dir, app_config));
-            open_main_window(app.handle(), active_url.clone())?;
-            open_picker_when_unreachable(app.handle(), active_url);
+            open_main_window(app.handle())?;
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error while running LibreChat desktop shell");
 }
 
-fn open_main_window(app: &AppHandle, url: Url) -> tauri::Result<()> {
+/// Builds the main window on the bundled local shell page. The shell runs a
+/// reachability pre-check for the active server and either forwards the webview
+/// to the remote app or renders the connection-error screen — so a backend that
+/// is down at launch surfaces our UI instead of the raw WKWebView failure.
+fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let nav_handle = app.clone();
     let new_window_handle = app.clone();
     let download_handle = app.clone();
 
-    WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::External(url))
-        .title(WINDOW_TITLE)
-        .inner_size(1200.0, 820.0)
-        .min_inner_size(760.0, 560.0)
-        .on_navigation(move |url| route_navigation(&nav_handle, url))
-        .on_new_window(move |url, _features| route_new_window(&new_window_handle, url))
-        .on_download(move |_webview, event| handle_download(&download_handle, event))
-        .build()?;
+    let window =
+        WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App(SHELL_PAGE.into()))
+            .title(WINDOW_TITLE)
+            .inner_size(1200.0, 820.0)
+            .min_inner_size(760.0, 560.0)
+            .on_navigation(move |url| route_navigation(&nav_handle, url))
+            .on_new_window(move |url, _features| route_new_window(&new_window_handle, url))
+            .on_download(move |_webview, event| handle_download(&download_handle, event))
+            .on_page_load(watch_active_load)
+            .build()?;
+
+    if let Ok(shell_url) = window.url() {
+        app.state::<AppState>().set_shell_url(shell_url);
+    }
     Ok(())
+}
+
+/// WKWebView reports no failure callback for a dead origin, so the shell's
+/// pre-check cannot cover a server that dies mid-session (a hard reload then
+/// shows the native error page). When a load of the active origin starts, probe
+/// the server; if it is unreachable, fall back to the shell's error screen.
+fn watch_active_load(window: WebviewWindow, payload: PageLoadPayload<'_>) {
+    if !matches!(payload.event(), PageLoadEvent::Started) {
+        return;
+    }
+    let target = payload.url().clone();
+    let app = window.app_handle().clone();
+    if !nav::is_web_url(&target) || !is_active_origin(&app, &target) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        if commands::is_reachable(target.as_str()).await {
+            return;
+        }
+        show_connection_error(&app);
+    });
+}
+
+/// Navigates the main window back to the bundled shell page, which renders the
+/// connection-error screen for the active server.
+fn show_connection_error(app: &AppHandle) {
+    let Some(shell_url) = app.state::<AppState>().shell_url() else {
+        return;
+    };
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = handle.get_webview_window(MAIN_WINDOW_LABEL) {
+            let _ = window.navigate(shell_url);
+        }
+    });
 }
 
 /// Opens the shell-owned server picker, focusing it if already open. The picker
@@ -81,26 +124,11 @@ pub(crate) fn open_picker(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Surfaces the picker on launch when the active server does not answer, so the
-/// user always has a path to switch or fix servers even though the main window
-/// (remote content) cannot open it itself.
-fn open_picker_when_unreachable(app: &AppHandle, active_url: Url) {
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        if commands::is_reachable(active_url.as_str()).await {
-            return;
-        }
-        let picker_handle = handle.clone();
-        let _ = handle.run_on_main_thread(move || {
-            let _ = open_picker(&picker_handle);
-        });
-    });
-}
-
-/// Keeps in-webview navigation on the active server's origin; sends every other
-/// web URL to the system browser and cancels the in-webview load.
+/// Keeps in-webview navigation on the shell's own pages and the active server's
+/// origin; sends every other web URL to the system browser and cancels the
+/// in-webview load.
 fn route_navigation(app: &AppHandle, target: &Url) -> bool {
-    if is_active_origin(app, target) {
+    if nav::is_local_asset(target) || is_active_origin(app, target) {
         return true;
     }
     open_externally(app, target);
