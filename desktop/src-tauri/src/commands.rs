@@ -19,6 +19,7 @@ pub struct AppState {
     config: Mutex<AppConfig>,
     config_dir: PathBuf,
     shell_url: OnceLock<Url>,
+    pending_downloads: Mutex<Vec<(String, PathBuf)>>,
 }
 
 impl AppState {
@@ -27,6 +28,7 @@ impl AppState {
             config: Mutex::new(config),
             config_dir,
             shell_url: OnceLock::new(),
+            pending_downloads: Mutex::new(Vec::new()),
         }
     }
 
@@ -43,6 +45,24 @@ impl AppState {
 
     pub fn shell_url(&self) -> Option<Url> {
         self.shell_url.get().cloned()
+    }
+
+    /// Records the destination chosen for an accepted download so the finish
+    /// handler can reveal it — macOS omits the path from the finish callback.
+    pub fn track_download(&self, url: &Url, path: PathBuf) {
+        self.pending_downloads
+            .lock()
+            .unwrap()
+            .push((url.to_string(), path));
+    }
+
+    /// Reclaims the destination recorded for a download by its request URL,
+    /// oldest first when several share a URL.
+    pub fn take_download(&self, url: &Url) -> Option<PathBuf> {
+        let mut pending = self.pending_downloads.lock().unwrap();
+        let key = url.as_str();
+        let index = pending.iter().position(|(tracked, _)| tracked == key)?;
+        Some(pending.remove(index).1)
     }
 
     fn persist(&self, config: &AppConfig) -> Result<(), String> {

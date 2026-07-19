@@ -3,9 +3,10 @@ mod config;
 mod menu;
 mod nav;
 
+use std::path::{Path, PathBuf};
+
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PageLoadPayload};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
-use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
@@ -174,35 +175,93 @@ fn open_externally(app: &AppHandle, target: &Url) {
     }
 }
 
-/// WKWebView silently no-ops downloads, so route them through a native save dialog.
+/// WKWebView silently no-ops downloads unless the shell picks a destination, and
+/// the download delegate that asks for one runs synchronously on the main thread —
+/// blocking it on a save dialog there deadlocks the app. So accept downloads
+/// straight into the user's Downloads directory, then reveal the finished file in
+/// Finder. Nothing in this path blocks the delegate.
 fn handle_download(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
     match event {
         DownloadEvent::Requested { url, destination } => {
-            match prompt_download_destination(app, &url) {
-                Some(path) => {
-                    *destination = path;
-                    true
-                }
-                None => false,
-            }
+            let Some(path) = download_destination(app, &url, destination) else {
+                return false;
+            };
+            app.state::<AppState>().track_download(&url, path.clone());
+            *destination = path;
+            true
+        }
+        DownloadEvent::Finished { url, success, .. } => {
+            finish_download(app, &url, success);
+            true
         }
         _ => true,
     }
 }
 
-fn prompt_download_destination(app: &AppHandle, url: &Url) -> Option<std::path::PathBuf> {
-    let suggested = suggested_file_name(url);
-    app.dialog()
-        .file()
-        .set_file_name(&suggested)
-        .blocking_save_file()
-        .and_then(|path| path.into_path().ok())
+/// Resolves a collision-free path in the Downloads directory (home directory as a
+/// last resort) for an accepted download.
+fn download_destination(app: &AppHandle, url: &Url, suggested: &Path) -> Option<PathBuf> {
+    let dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().home_dir())
+        .ok()?;
+    Some(unique_path(dir, &suggested_file_name(url, suggested)))
 }
 
-fn suggested_file_name(url: &Url) -> String {
-    url.path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .filter(|segment| !segment.is_empty())
-        .map(|segment| segment.to_string())
+/// Reveals a completed download in Finder, or logs a failed one. Revealing must
+/// run on the main thread (AppKit) and never blocks the caller.
+fn finish_download(app: &AppHandle, url: &Url, success: bool) {
+    let Some(path) = app.state::<AppState>().take_download(url) else {
+        return;
+    };
+    if !success {
+        eprintln!("LibreChat: download failed for {}", path.display());
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let _ = handle.opener().reveal_item_in_dir(&path);
+    });
+}
+
+/// Prefers the webview-suggested destination filename, falling back to the URL's
+/// last path segment and finally a generic name.
+fn suggested_file_name(url: &Url, suggested: &Path) -> String {
+    suggested
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            url.path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .filter(|segment| !segment.is_empty())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "download".to_string())
+}
+
+/// Appends `" (n)"` before the extension until the path is free, mirroring how
+/// browsers de-duplicate downloads.
+fn unique_path(dir: PathBuf, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let name = Path::new(file_name);
+    let stem = name.file_stem().and_then(|stem| stem.to_str()).unwrap_or(file_name);
+    let ext = name.extension().and_then(|ext| ext.to_str());
+    let mut counter = 1;
+    loop {
+        let next = match ext {
+            Some(ext) => format!("{stem} ({counter}).{ext}"),
+            None => format!("{stem} ({counter})"),
+        };
+        let candidate = dir.join(next);
+        if !candidate.exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
 }
