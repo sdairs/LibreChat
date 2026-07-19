@@ -41,16 +41,24 @@ Git history confirms the migration never touched `csrf.ts` or the `AuthService.j
 
 `desktop/` has no package.json → invisible to npm workspaces (explicit globs `api`, `client`, `packages/*`), turbo, and eslint-ci path filters. `.gitignore` now covers `desktop/src-tauri/target/` and `desktop/src-tauri/gen/`. If JS/TS ever lands under `desktop/`, add `desktop/**/*` to `eslint.config.mjs` ignores (root lint glob would sweep it). Beware global ignores `dist/`, `build/`, `data/`, `*.pem`, `*.db` swallowing desktop files. Commit `Cargo.lock`.
 
-## 6. Implementation state (as of stopping the workflow 2026-07-18)
+## 6. Implementation state — D1 COMPLETE (2026-07-19)
 
-- **C5 client bridge: DONE** — commit `d11393827`. `client/src/hooks/useDesktopBridge.ts` (generic Map dispatch, skew-tolerant, reuses now-exported `anyModalOpen()` + shortcuts-dialog gate, typed `WindowEventMap` augmentation); `client/src/utils/desktop.ts` (`isDesktop()`, `getDesktopVersion()`, typed global); mounted in `routes/Root.tsx` beside `useKeyboardShortcuts()`. tsc + eslint clean. Parity caveat: mounts only inside Root (chat/search routes), same as keyboard shortcuts today.
-- **C1 shell scaffold: PARTIAL** — WIP commit `a897244ad` (agent stopped mid-task). Has `config.rs`, `nav.rs`, `lib.rs`, `main.rs`, `tauri.conf.json`, capabilities, entitlements, Info.plist, generated icons, `desktop/frontend/index.html`. **Unverified:** cargo check status; completeness of download handler, mic permission handling, external-link policy. First step on restart: audit + complete + verify this scaffold, don't rescaffold.
-- **C2 (picker), C3 (failure screen), C4 (menus), review, smoke test: NOT STARTED.**
+All D1 slices landed on `desktop`; review pass found no bugs (cargo check, cargo test 15/15, clippy, client tsc/eslint all clean):
 
-## 7. Restarting the workflow
+- **C5 client bridge** — `d11393827`. `client/src/hooks/useDesktopBridge.ts` (generic Map dispatch, skew-tolerant, reuses now-exported `anyModalOpen()` + shortcuts-dialog gate); `client/src/utils/desktop.ts` (`isDesktop()`, `getDesktopVersion()`); mounted in `routes/Root.tsx`. Parity caveat: mounts only inside Root (chat/search routes), same as keyboard shortcuts today.
+- **C1 shell scaffold** — `a897244ad` (WIP) completed by `289458ee6`. Remote-URL shell (`WebviewUrl::External`, no bundled SPA), config module with named-servers JSON + URL policy (https-only remotes, exact-host localhost exemption), nav policy (external origins → system browser), downloads → native save dialog, mic/Info.plist keys, icons.
+- **C2 server picker** — `3a35c7ca7`. Shell-owned local-origin `picker.html` window: add/remove/edit servers, `/readyz` reachability ping, connect swaps main window URL, `open_picker` command exported.
+- **C3 connection-failure screen** — `92cacc90c`. Main window boots a bundled shell page running a `/readyz` pre-check ("Connecting…" → forward on success); failure shows which server failed + Retry + Switch server; covers startup and mid-session failures.
+- **C4 native menus** — `bd021d582`. `menu.rs`: standard App/File/Edit/View/Window roles; New Chat ⌘N, Settings ⌘,, Toggle Sidebar, Switch Server… dispatching `desktop:action` ids into the webview.
 
-- Script persisted at `~/.claude/projects/-Users-al-ch-ai-LibreChat/7eb0450d-27d8-42ed-a48e-be48ecb63bc2/workflows/scripts/desktop-d1-wf_b5d3433f-77e.js` (run `wf_b5d3433f-77e`). Workflow resume-from-cache is **same-session only** — in a new session, edit the script instead:
-  1. Delete the research phase and C5; source the digest/contract constants from this file.
-  2. Rewrite C1's prompt: "audit and complete the WIP scaffold at `a897244ad`" (verify cargo check, downloads, mic, nav policy) rather than create-from-scratch.
-  3. Keep C2 → C3 → C4 → review → smoke test as written (C2 depends on C1's `config.rs` API).
-- Environment: backend must be running on `:3080` (with CH `:8123`, PG `:5432` via OrbStack) for the smoke test; rustc 1.93 + tauri-cli 2.11.4 installed.
+**Smoke test (2026-07-19, screenshots verified):** debug build launched against live backend; shell window rendered the real login page; File menu correct; no panics; shell quit cleanly. **Untested (needs a registered user):** menu-action end-to-end dispatch (bridge mounts inside authenticated Root), mic/getUserMedia, downloads, external-link routing. Test these first once a user exists.
+
+**Operational gotcha:** the backend caches `index.html` once at boot (`api/server/index.js:189`) — after any client rebuild the running server serves a stale index whose hashed JS 404s. **Restart the backend after every client rebuild.**
+
+## 7. What's next
+
+- Verify the untested-behind-auth items above (register a user, exercise New Chat/downloads/mic/external links from the shell).
+- **D2** (signing/notarization/updater/CI) — needs the user's Apple Developer account; unsigned local build already works.
+- **D3** (system-browser OAuth) — only if social login gets enabled; template refs in §1.
+- **D4** niceties — notifications, dock badge, launch-at-login, per-server window title.
+- Environment for any of this: backend on `:3080` with CH `:8123` + PG `:5432` (`clickhousectl local server start --name librechat` / `clickhousectl local postgres start --name librechat`), then `npm run backend`.
