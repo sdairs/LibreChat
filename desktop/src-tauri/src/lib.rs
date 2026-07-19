@@ -1,5 +1,6 @@
 mod commands;
 mod config;
+mod menu;
 mod nav;
 
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PageLoadPayload};
@@ -20,6 +21,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .menu(menu::build)
+        .on_menu_event(menu::on_menu_event)
         .invoke_handler(tauri::generate_handler![
             commands::list_servers,
             commands::active_server,
@@ -56,6 +59,7 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
             .title(WINDOW_TITLE)
             .inner_size(1200.0, 820.0)
             .min_inner_size(760.0, 560.0)
+            .initialization_script(desktop_marker_script(app))
             .on_navigation(move |url| route_navigation(&nav_handle, url))
             .on_new_window(move |url, _features| route_new_window(&new_window_handle, url))
             .on_download(move |_webview, event| handle_download(&download_handle, event))
@@ -66,6 +70,15 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         app.state::<AppState>().set_shell_url(shell_url);
     }
     Ok(())
+}
+
+/// Injected before every page's own scripts (shell and remote alike) so the SPA's
+/// `isDesktop()` detects the shell and reads the app version. Matches the client
+/// contract exactly: `window.__LIBRECHAT_DESKTOP__ = { version }`.
+fn desktop_marker_script(app: &AppHandle) -> String {
+    let version = app.package_info().version.to_string();
+    let version = serde_json::to_string(&version).unwrap_or_else(|_| "\"\"".to_string());
+    format!("window.__LIBRECHAT_DESKTOP__ = {{ version: {version} }};")
 }
 
 /// WKWebView reports no failure callback for a dead origin, so the shell's
