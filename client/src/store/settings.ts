@@ -2,6 +2,7 @@ import { atom } from 'recoil';
 import { SettingsViews, LocalStorageKeys } from 'librechat-data-provider';
 import type { TOptionSettings } from '~/common';
 import { atomWithLocalStorage } from '~/store/utils';
+import { isDesktop } from '~/utils/desktop';
 
 // Static atoms without localStorage
 const staticAtoms = {
@@ -62,7 +63,7 @@ const localStorageAtoms = {
   advancedMode: atomWithLocalStorage('advancedMode', false),
 
   speechToText: atomWithLocalStorage('speechToText', true),
-  engineSTT: atomWithLocalStorage('engineSTT', 'browser'),
+  engineSTT: atomWithLocalStorage('engineSTT', isDesktop() ? 'external' : 'browser'),
   languageSTT: atomWithLocalStorage('languageSTT', ''),
   autoTranscribeAudio: atomWithLocalStorage('autoTranscribeAudio', false),
   decibelValue: atomWithLocalStorage('decibelValue', -45),
