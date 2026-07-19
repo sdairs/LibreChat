@@ -1,11 +1,16 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
+use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use url::Url;
 
 use crate::config::{self, AppConfig, Server};
-use crate::MAIN_WINDOW_LABEL;
+use crate::{MAIN_WINDOW_LABEL, PICKER_WINDOW_LABEL};
+
+const HEALTH_PATH: &str = "/readyz";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Runtime configuration state shared across commands and the navigation
 /// closures. The persisted config file is the source of truth; this holds the
@@ -65,6 +70,21 @@ pub fn remove_server(state: State<'_, AppState>, name: String) -> Result<Vec<Ser
 }
 
 #[tauri::command]
+pub fn update_server(
+    state: State<'_, AppState>,
+    current: String,
+    name: String,
+    url: String,
+) -> Result<Vec<Server>, String> {
+    let mut config = state.config.lock().unwrap();
+    config
+        .update_server(&current, &name, &url)
+        .map_err(|err| err.to_string())?;
+    state.persist(&config)?;
+    Ok(config.servers.clone())
+}
+
+#[tauri::command]
 pub fn set_active_server(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -79,6 +99,63 @@ pub fn set_active_server(
     let url = Url::parse(&active.url).map_err(|err| err.to_string())?;
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         window.navigate(url).map_err(|err| err.to_string())?;
+        let _ = window.set_focus();
+    }
+    if let Some(picker) = app.get_webview_window(PICKER_WINDOW_LABEL) {
+        let _ = picker.close();
     }
     Ok(active)
+}
+
+/// Reachability of a server's unauthenticated readiness endpoint. `reachable`
+/// means the origin answered at all; `ready` means it returned 200 (the backend
+/// answers 503 on `/readyz` until fully booted).
+#[derive(Debug, Serialize)]
+pub struct Reachability {
+    reachable: bool,
+    ready: bool,
+    status: Option<u16>,
+    detail: Option<String>,
+}
+
+#[tauri::command]
+pub async fn check_server(url: String) -> Reachability {
+    match probe(&url).await {
+        Ok(status) => Reachability {
+            reachable: true,
+            ready: status == 200,
+            status: Some(status),
+            detail: None,
+        },
+        Err(detail) => Reachability {
+            reachable: false,
+            ready: false,
+            status: None,
+            detail: Some(detail),
+        },
+    }
+}
+
+#[tauri::command]
+pub fn open_picker(app: AppHandle) -> Result<(), String> {
+    crate::open_picker(&app).map_err(|err| err.to_string())
+}
+
+pub async fn is_reachable(raw: &str) -> bool {
+    probe(raw).await.is_ok()
+}
+
+async fn probe(raw: &str) -> Result<u16, String> {
+    let base = config::validate_server_url(raw).map_err(|err| err.to_string())?;
+    let target = base.join(HEALTH_PATH).map_err(|err| err.to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .build()
+        .map_err(|err| err.to_string())?;
+    let response = client
+        .get(target)
+        .send()
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(response.status().as_u16())
 }

@@ -11,7 +11,9 @@ use url::Url;
 use commands::AppState;
 
 pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
+pub(crate) const PICKER_WINDOW_LABEL: &str = "picker";
 const WINDOW_TITLE: &str = "LibreChat";
+const PICKER_TITLE: &str = "LibreChat Servers";
 
 pub fn run() {
     tauri::Builder::default()
@@ -22,7 +24,10 @@ pub fn run() {
             commands::active_server,
             commands::add_server,
             commands::remove_server,
+            commands::update_server,
             commands::set_active_server,
+            commands::check_server,
+            commands::open_picker,
         ])
         .setup(|app| {
             let config_dir = app.path().app_config_dir()?;
@@ -31,7 +36,8 @@ pub fn run() {
             let active_url = Url::parse(&app_config.active_url())
                 .expect("active server url is validated on config load");
             app.manage(AppState::new(config_dir, app_config));
-            open_main_window(app.handle(), active_url)?;
+            open_main_window(app.handle(), active_url.clone())?;
+            open_picker_when_unreachable(app.handle(), active_url);
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -52,6 +58,43 @@ fn open_main_window(app: &AppHandle, url: Url) -> tauri::Result<()> {
         .on_download(move |_webview, event| handle_download(&download_handle, event))
         .build()?;
     Ok(())
+}
+
+/// Opens the shell-owned server picker, focusing it if already open. The picker
+/// is a local-origin window (bundled static content) so it can drive the app's
+/// server-config commands — the remote main window cannot.
+pub(crate) fn open_picker(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(PICKER_WINDOW_LABEL) {
+        window.show()?;
+        window.set_focus()?;
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        app,
+        PICKER_WINDOW_LABEL,
+        WebviewUrl::App("picker.html".into()),
+    )
+    .title(PICKER_TITLE)
+    .inner_size(520.0, 640.0)
+    .min_inner_size(420.0, 480.0)
+    .build()?;
+    Ok(())
+}
+
+/// Surfaces the picker on launch when the active server does not answer, so the
+/// user always has a path to switch or fix servers even though the main window
+/// (remote content) cannot open it itself.
+fn open_picker_when_unreachable(app: &AppHandle, active_url: Url) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if commands::is_reachable(active_url.as_str()).await {
+            return;
+        }
+        let picker_handle = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let _ = open_picker(&picker_handle);
+        });
+    });
 }
 
 /// Keeps in-webview navigation on the active server's origin; sends every other

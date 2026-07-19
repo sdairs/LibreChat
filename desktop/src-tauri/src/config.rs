@@ -182,6 +182,37 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn update_server(
+        &mut self,
+        current: &str,
+        new_name: &str,
+        new_url: &str,
+    ) -> Result<(), ConfigError> {
+        let index = self
+            .servers
+            .iter()
+            .position(|server| server.name == current)
+            .ok_or_else(|| ConfigError::UnknownServer(current.to_string()))?;
+        let candidate = Server {
+            name: new_name.to_string(),
+            url: new_url.to_string(),
+        };
+        validate_server(&candidate)?;
+        let duplicate = self
+            .servers
+            .iter()
+            .enumerate()
+            .any(|(i, server)| i != index && server.name == candidate.name);
+        if duplicate {
+            return Err(ConfigError::DuplicateName(candidate.name));
+        }
+        if self.active == self.servers[index].name {
+            self.active = candidate.name.clone();
+        }
+        self.servers[index] = candidate;
+        Ok(())
+    }
+
     pub fn remove_server(&mut self, name: &str) -> Result<(), ConfigError> {
         let exists = self.servers.iter().any(|server| server.name == name);
         if !exists {
@@ -284,6 +315,48 @@ mod tests {
             config.set_active("Missing"),
             Err(ConfigError::UnknownServer("Missing".to_string()))
         );
+    }
+
+    #[test]
+    fn update_server_edits_in_place_and_repairs_active() {
+        let mut config = default_config();
+        config
+            .add_server("Prod", "https://chat.example.com")
+            .unwrap();
+        config.set_active("Prod").unwrap();
+
+        config
+            .update_server("Prod", "Production", "https://prod.example.com")
+            .unwrap();
+        assert_eq!(config.servers[1].name, "Production");
+        assert_eq!(config.servers[1].url, "https://prod.example.com");
+        assert_eq!(config.active, "Production");
+    }
+
+    #[test]
+    fn update_server_validates_dedupes_and_checks_existence() {
+        let mut config = default_config();
+        config
+            .add_server("Prod", "https://chat.example.com")
+            .unwrap();
+
+        assert!(matches!(
+            config.update_server("Prod", "Prod", "http://chat.example.com"),
+            Err(ConfigError::InsecureRemote(_))
+        ));
+        assert_eq!(
+            config.update_server("Prod", DEFAULT_SERVER_NAME, "https://chat.example.com"),
+            Err(ConfigError::DuplicateName(DEFAULT_SERVER_NAME.to_string()))
+        );
+        assert_eq!(
+            config.update_server("Missing", "X", "https://x.example.com"),
+            Err(ConfigError::UnknownServer("Missing".to_string()))
+        );
+
+        config
+            .update_server("Prod", "Prod", "https://renamed.example.com")
+            .unwrap();
+        assert_eq!(config.servers[1].url, "https://renamed.example.com");
     }
 
     #[test]
