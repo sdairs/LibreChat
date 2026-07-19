@@ -63,6 +63,42 @@ Parked as won't-fix-now: ⌘A selects the whole webview outside inputs (standard
 
 **Operational gotcha:** the backend caches `index.html` once at boot (`api/server/index.js:189`) — after any client rebuild the running server serves a stale index whose hashed JS 404s. **Restart the backend after every client rebuild.**
 
+## 6.1 Mic follow-up — the button never used the (already-working) capture path (2026-07-19)
+
+The `4ac9bcbd0` bundle+plist fix made the **native capture path** work — a programmatic `getUserMedia({audio:true})` from inside the shell webview (origin `http://localhost:3080`) raises the real macOS Microphone prompt (the exact `NSMicrophoneUsageDescription` string), screenshot-confirmed. So bundle + `Info.plist` + wry's WKWebView grant + TCC are all correct. The mic **button** still did nothing useful, and this turned out to be a **client STT-engine-selection issue, not a shell/signing/TCC bug** — `desktop/src-tauri` is correct and was not touched.
+
+Why the button showed a red slashed mic that never transcribed:
+
+- `engineSTT` defaults to `'browser'` (`client/src/store/settings.ts:65`), so `useSpeechToText` → `useSpeechToTextBrowser` uses `react-speech-recognition` (`window.webkitSpeechRecognition`).
+- WKWebView **exposes** a `webkitSpeechRecognition` constructor (`typeof === "function"`), so `react-speech-recognition` reported `browserSupportsSpeechRecognition = true` and `startListening()` flipped `listening` → true → `AudioRecorder.renderIcon()` shows `<MicOff className="stroke-red-500"/>` (the red slash) instantly.
+- But WebKit's Web Speech API in an **embedded** WKWebView routes to the Speech Recognition service, **not** `getUserMedia`/Microphone — so it never touches the capture pipeline: no TCC prompt, no Microphone entry, no transcript. Exactly the human symptom.
+- The `'external'` engine (`useSpeechToTextExternal` → `getUserMedia({audio:true,video:false})` + `MediaRecorder` + POST to the backend STT endpoint) uses the proven-working capture path, but requires a configured STT provider, and there is no `librechat.yaml` (only `librechat.example.yaml`).
+
+**Code fix applied (client only):** `client/src/hooks/Input/useSpeechToTextBrowser.ts` now gates `browserSupportsSpeechRecognition` behind `!isDesktop()` (`client/src/utils/desktop.ts`). In the shell the browser engine is treated as unsupported, so `toggleListening()` shows the existing `com_ui_speech_not_supported` / `com_ui_speech_not_supported_use_external` toast instead of the misleading red-slash listening state. tsc + eslint clean on the touched file. **No `desktop/src-tauri` change → the bundled `.app` is unchanged; it does not need rebuilding.** The remote-URL shell serves the SPA from the backend, so retest = rebuild the client + restart the backend (per the §6 stale-index gotcha), not a `.app` rebuild.
+
+**What the human must configure to actually dictate in the shell** (the `engineSTT` default and provider config are deliberately left as config, not code):
+
+1. **Switch the STT engine to External** — Settings → Speech → Speech-to-Text → set engine to `External` (the stored `engineSTT` atom; default stays `'browser'`).
+2. **Give the backend an STT provider** — create `librechat.yaml` at repo root with an `speech.stt` stanza (none exists today). OpenAI Whisper example:
+
+   ```yaml
+   speech:
+     stt:
+       openai:
+         apiKey: '${STT_API_KEY}'
+         model: 'whisper-1'
+   ```
+
+   Set `STT_API_KEY` in the backend env. Without this the external path's POST to the STT endpoint returns "no provider configured".
+
+**Retest steps:**
+1. Rebuild the client (`npm run frontend` or a dev build) and **restart the backend** (stale-index gotcha).
+2. Add `librechat.yaml` (stanza above) + `STT_API_KEY`; restart the backend so it picks up the config.
+3. Launch the bundled debug `.app` (`desktop/src-tauri/target/debug/bundle/macos/LibreChat.app`), log in.
+4. Settings → Speech → set STT engine to External.
+5. Click the mic. **Expected:** one-time native macOS Microphone prompt → Allow → mic goes live and dictation posts to the backend STT and returns text (no red-slash-that-does-nothing).
+6. If you leave the engine on Browser in the shell, the mic button now shows a "speech not supported / use external" toast instead of the misleading red slash — that is the intended new behavior.
+
 ## 7. What's next
 
 - Verify the untested-behind-auth items above (register a user, exercise New Chat/downloads/mic/external links from the shell).
