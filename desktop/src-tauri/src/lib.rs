@@ -60,7 +60,11 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
             .title(WINDOW_TITLE)
             .inner_size(1200.0, 820.0)
             .min_inner_size(760.0, 560.0)
-            .initialization_script(desktop_marker_script(app))
+            .initialization_script(format!(
+                "{}\n{}",
+                desktop_marker_script(app),
+                EXTERNAL_LINK_SCRIPT
+            ))
             .on_navigation(move |url| route_navigation(&nav_handle, url))
             .on_new_window(move |url, _features| route_new_window(&new_window_handle, url))
             .on_download(move |_webview, event| handle_download(&download_handle, event))
@@ -72,6 +76,46 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     }
     Ok(())
 }
+
+/// Injected before every page's own scripts so an unmodified left-click on an
+/// external link reaches the shell's navigation policy. WebKit gates the
+/// `target="_blank"` / `window.open` new-window path behind its popup policy and
+/// never invokes the UI delegate (our `on_new_window`) for a plain click, so
+/// those links silently do nothing — only a modifier-click (⌘/ctrl), which uses
+/// WebKit's explicit "open in new window" command, reaches the delegate. Routing
+/// the plain click through a top-frame navigation instead makes it flow through
+/// `on_navigation`, which sends external origins to the system browser. Modified
+/// and non-primary clicks are left untouched so their native new-window path
+/// still reaches `on_new_window` — opening the link exactly once either way.
+const EXTERNAL_LINK_SCRIPT: &str = r#"(function () {
+  if (window.__LIBRECHAT_EXTERNAL_LINKS__) {
+    return;
+  }
+  window.__LIBRECHAT_EXTERNAL_LINKS__ = true;
+  document.addEventListener(
+    'click',
+    function (event) {
+      if (event.defaultPrevented || event.button !== 0) {
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      var target = event.target;
+      var anchor = target && target.closest ? target.closest('a[href]') : null;
+      if (!anchor) {
+        return;
+      }
+      var href = anchor.href;
+      if (!/^https?:\/\//i.test(href) || anchor.origin === window.location.origin) {
+        return;
+      }
+      event.preventDefault();
+      window.location.href = href;
+    },
+    true,
+  );
+})();"#;
 
 /// Injected before every page's own scripts (shell and remote alike) so the SPA's
 /// `isDesktop()` detects the shell and reads the app version. Matches the client
