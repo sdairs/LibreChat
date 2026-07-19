@@ -107,7 +107,9 @@ pub fn default_config() -> AppConfig {
 }
 
 fn sanitize(mut config: AppConfig) -> AppConfig {
-    config.servers.retain(|server| validate_server(server).is_ok());
+    config
+        .servers
+        .retain(|server| validate_server(server).is_ok());
     if config.servers.is_empty() {
         return default_config();
     }
@@ -137,8 +139,8 @@ pub fn load(dir: &Path) -> AppConfig {
 
 pub fn save(dir: &Path, config: &AppConfig) -> Result<(), ConfigError> {
     fs::create_dir_all(dir).map_err(|err| ConfigError::Io(err.to_string()))?;
-    let json =
-        serde_json::to_string_pretty(config).map_err(|err| ConfigError::Serialize(err.to_string()))?;
+    let json = serde_json::to_string_pretty(config)
+        .map_err(|err| ConfigError::Serialize(err.to_string()))?;
     fs::write(config_path(dir), json).map_err(|err| ConfigError::Io(err.to_string()))
 }
 
@@ -160,7 +162,10 @@ impl AppConfig {
             url: url.to_string(),
         };
         validate_server(&server)?;
-        let exists = self.servers.iter().any(|existing| existing.name == server.name);
+        let exists = self
+            .servers
+            .iter()
+            .any(|existing| existing.name == server.name);
         if exists {
             return Err(ConfigError::DuplicateName(server.name));
         }
@@ -174,6 +179,22 @@ impl AppConfig {
             return Err(ConfigError::UnknownServer(name.to_string()));
         }
         self.active = name.to_string();
+        Ok(())
+    }
+
+    pub fn remove_server(&mut self, name: &str) -> Result<(), ConfigError> {
+        let exists = self.servers.iter().any(|server| server.name == name);
+        if !exists {
+            return Err(ConfigError::UnknownServer(name.to_string()));
+        }
+        self.servers.retain(|server| server.name != name);
+        if self.servers.is_empty() {
+            *self = default_config();
+            return Ok(());
+        }
+        if self.active == name {
+            self.active = self.servers[0].name.clone();
+        }
         Ok(())
     }
 }
@@ -235,7 +256,9 @@ mod tests {
     #[test]
     fn add_server_validates_and_blocks_duplicates() {
         let mut config = default_config();
-        config.add_server("Prod", "https://chat.example.com").unwrap();
+        config
+            .add_server("Prod", "https://chat.example.com")
+            .unwrap();
         assert_eq!(config.servers.len(), 2);
 
         assert_eq!(
@@ -251,12 +274,35 @@ mod tests {
     #[test]
     fn set_active_switches_and_rejects_unknown() {
         let mut config = default_config();
-        config.add_server("Prod", "https://chat.example.com").unwrap();
+        config
+            .add_server("Prod", "https://chat.example.com")
+            .unwrap();
         config.set_active("Prod").unwrap();
         assert_eq!(config.active_url(), "https://chat.example.com");
 
         assert_eq!(
             config.set_active("Missing"),
+            Err(ConfigError::UnknownServer("Missing".to_string()))
+        );
+    }
+
+    #[test]
+    fn remove_server_repairs_active_and_reseeds_when_empty() {
+        let mut config = default_config();
+        config
+            .add_server("Prod", "https://chat.example.com")
+            .unwrap();
+        config.set_active("Prod").unwrap();
+
+        config.remove_server("Prod").unwrap();
+        assert_eq!(config.servers.len(), 1);
+        assert_eq!(config.active, DEFAULT_SERVER_NAME);
+
+        config.remove_server(DEFAULT_SERVER_NAME).unwrap();
+        assert_eq!(config, default_config());
+
+        assert_eq!(
+            config.remove_server("Missing"),
             Err(ConfigError::UnknownServer("Missing".to_string()))
         );
     }
@@ -272,7 +318,9 @@ mod tests {
     fn save_then_load_round_trips() {
         let dir = temp_dir();
         let mut config = default_config();
-        config.add_server("Prod", "https://chat.example.com").unwrap();
+        config
+            .add_server("Prod", "https://chat.example.com")
+            .unwrap();
         config.set_active("Prod").unwrap();
         save(&dir, &config).unwrap();
 
