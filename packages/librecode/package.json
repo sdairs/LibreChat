@@ -15,7 +15,8 @@
     "clean": "rimraf dist",
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/cli.ts",
-    "smoke": "tsx src/smoke.ts"
+    "smoke": "tsx src/smoke.ts",
+    "proof": "tsx src/proof.ts"
   },
   "repository": {
     "type": "git",

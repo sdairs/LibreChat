@@ -2,6 +2,17 @@ import axios from 'axios';
 
 import type { AxiosInstance, AxiosRequestConfig } from 'axios';
 
+/**
+ * The agents router gates every request through `uaParser`
+ * (`api/server/middleware/uaParser.js`), which rejects any caller whose
+ * User-Agent is not recognized as a browser with a `403 Illegal request`. A
+ * Node client must therefore present a browser-shaped User-Agent on both its
+ * axios requests and its fetch-based SSE stream.
+ */
+export const userAgent =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
 export interface HttpClient {
   readonly baseURL: string;
   setToken(token: string): void;
@@ -12,6 +23,7 @@ export interface HttpClient {
 
 export const createHttpClient = (baseURL: string): HttpClient => {
   const instance: AxiosInstance = axios.create({ baseURL, withCredentials: true });
+  instance.defaults.headers.common['User-Agent'] = userAgent;
 
   const setToken = (token: string): void => {
     instance.defaults.headers.common.Authorization = `Bearer ${token}`;

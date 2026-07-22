@@ -5,6 +5,16 @@ export const routes = {
   models: '/api/models',
   convos: '/api/convos',
   convoById: (id: string): string => `/api/convos/${encodeURIComponent(id)}`,
+  genTitle: (conversationId: string): string =>
+    `/api/convos/gen_title/${encodeURIComponent(conversationId)}`,
   messages: (conversationId: string): string =>
     `/api/messages/${encodeURIComponent(conversationId)}`,
+  agentsAbort: '/api/agents/chat/abort',
+  agentsActive: '/api/agents/chat/active',
+  agentsStatus: (conversationId: string): string =>
+    `/api/agents/chat/status/${encodeURIComponent(conversationId)}`,
+  agentsStream: (streamId: string, resume = false): string => {
+    const base = `/api/agents/chat/stream/${encodeURIComponent(streamId)}`;
+    return resume ? `${base}?resume=true` : base;
+  },
 } as const;

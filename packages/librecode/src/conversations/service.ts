@@ -1,11 +1,16 @@
 import type {
+  TMessage,
+  TConversation,
   ConversationListParams,
   ConversationListResponse,
-  TMessage,
 } from 'librechat-data-provider';
 import type { HttpClient } from '../http/client.js';
 
 import { routes } from '../http/routes.js';
+
+export interface GenTitleResponse {
+  title: string;
+}
 
 export interface ListConversationsParams extends ConversationListParams {
   limit?: number;
@@ -53,3 +58,14 @@ export const listConversations = (
 
 export const getMessages = (client: HttpClient, conversationId: string): Promise<TMessage[]> =>
   client.get<TMessage[]>(routes.messages(conversationId));
+
+export const getConversation = (
+  client: HttpClient,
+  conversationId: string,
+): Promise<TConversation> => client.get<TConversation>(routes.convoById(conversationId));
+
+/** Title-polling fallback; the server blocks with backoff (~15.5s) before answering. */
+export const getGenTitle = (
+  client: HttpClient,
+  conversationId: string,
+): Promise<GenTitleResponse> => client.get<GenTitleResponse>(routes.genTitle(conversationId));
