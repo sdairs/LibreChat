@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { isAxiosError } from 'axios';
 
 import type { AxiosInstance, AxiosRequestConfig } from 'axios';
 
@@ -19,7 +19,12 @@ export interface HttpClient {
   clearToken(): void;
   get<TResponse>(url: string, config?: AxiosRequestConfig): Promise<TResponse>;
   post<TResponse, TBody>(url: string, body: TBody, config?: AxiosRequestConfig): Promise<TResponse>;
+  del<TResponse>(url: string, config?: AxiosRequestConfig): Promise<TResponse>;
 }
+
+/** The HTTP status of a failed request, or undefined for non-HTTP failures. */
+export const httpStatus = (error: unknown): number | undefined =>
+  isAxiosError(error) ? error.response?.status : undefined;
 
 export const createHttpClient = (baseURL: string): HttpClient => {
   const instance: AxiosInstance = axios.create({ baseURL, withCredentials: true });
@@ -47,5 +52,10 @@ export const createHttpClient = (baseURL: string): HttpClient => {
     return response.data;
   };
 
-  return { baseURL, setToken, clearToken, get, post };
+  const del = async <TResponse>(url: string, config?: AxiosRequestConfig): Promise<TResponse> => {
+    const response = await instance.delete<TResponse>(url, config);
+    return response.data;
+  };
+
+  return { baseURL, setToken, clearToken, get, post, del };
 };

@@ -2,9 +2,7 @@ import type { MinimalConversation, TConfig, TEndpointsConfig } from 'librechat-d
 
 import { getEndpoints, getModels, getStartupConfig } from './bootstrap/service.js';
 import { getMessages, listConversations } from './conversations/service.js';
-import { createHttpClient } from './http/client.js';
-import { resolveEnv } from './config/env.js';
-import { login } from './auth/login.js';
+import { resolveSession } from './session.js';
 
 const line = (label: string, value: string | number): void => {
   process.stdout.write(`  ${label}: ${value}\n`);
@@ -30,14 +28,14 @@ const offerableEndpoints = (endpoints: TEndpointsConfig): Array<[string, TConfig
 };
 
 const run = async (): Promise<void> => {
-  const env = resolveEnv();
-  const client = createHttpClient(env.baseURL);
-  line('baseURL', env.baseURL);
+  const session = await resolveSession();
+  const client = session.client;
+  line('baseURL', session.baseURL);
 
-  heading('1. Auth (POST /api/auth/login)');
-  const { user } = await login(client, { email: env.email, password: env.password });
-  line('user.id', user.id);
-  line('user.email', user.email);
+  heading('1. Auth (profile PAT or env-credential fallback)');
+  line('source', session.profileName ? `profile "${session.profileName}"` : 'env credentials');
+  line('user.id', session.user?.id ?? '(unknown)');
+  line('user.email', session.user?.email ?? '(unknown)');
 
   heading('2. Bootstrap (GET /api/config, /api/endpoints, /api/models)');
   const config = await getStartupConfig(client);

@@ -1,4 +1,4 @@
-const DEFAULT_BASE_URL = 'http://localhost:3080';
+export const DEFAULT_BASE_URL = 'http://localhost:3080';
 
 export interface LibreCodeEnv {
   baseURL: string;

@@ -1,5 +1,10 @@
 export const routes = {
   login: '/api/auth/login',
+  twoFactorVerifyTemp: '/api/auth/2fa/verify-temp',
+  user: '/api/user',
+  pat: '/api/auth/pat',
+  patCurrent: '/api/auth/pat/current',
+  patById: (id: string): string => `/api/auth/pat/${encodeURIComponent(id)}`,
   config: '/api/config',
   endpoints: '/api/endpoints',
   models: '/api/models',

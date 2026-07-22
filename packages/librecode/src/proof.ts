@@ -19,8 +19,7 @@ import { contentPartsText, deltaText, dispatchFrame } from './stream/events.js';
 import { resolveParentMessageId } from './threading/leaf.js';
 import { subscribeStream } from './stream/client.js';
 import { createHttpClient } from './http/client.js';
-import { resolveEnv } from './config/env.js';
-import { login } from './auth/login.js';
+import { resolveSession } from './session.js';
 
 const CHEAP_MODEL = 'gpt-4o-mini';
 const ENDPOINT = 'openAI';
@@ -95,12 +94,20 @@ const stepLogin = async (): Promise<{
   userId: string;
   client: ReturnType<typeof createHttpClient>;
 }> => {
-  heading('Step A — login');
-  const env = resolveEnv();
-  const client = createHttpClient(env.baseURL);
-  const { token, user } = await login(client, { email: env.email, password: env.password });
-  record('A.login', Boolean(token) && Boolean(user.id), `user ${user.email} (${user.id})`);
-  return { baseURL: env.baseURL, token, userId: user.id, client };
+  heading('Step A — session');
+  const session = await resolveSession();
+  const source = session.profileName ? `profile "${session.profileName}"` : 'env credentials';
+  record(
+    'A.session',
+    Boolean(session.token) && Boolean(session.user?.id),
+    `${source}: ${session.user?.email ?? '(unknown)'} (${session.user?.id ?? '(unknown)'})`,
+  );
+  return {
+    baseURL: session.baseURL,
+    token: session.token,
+    userId: session.user?.id ?? '',
+    client: session.client,
+  };
 };
 
 const stepNewConversation = async (
