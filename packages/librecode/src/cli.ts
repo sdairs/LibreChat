@@ -10,11 +10,16 @@ import {
 } from './commands/auth.js';
 import { profileAdd, profileList, profileRemove, profileUse } from './commands/profile.js';
 import { parseArgs, stringFlag } from './args.js';
+import { startTui } from './tui/index.js';
 
 const HELP = [
   'librecode — LibreChat in the terminal',
   '',
-  'Usage: librecode <command> [options]',
+  'Usage: librecode [chat] [options]',
+  '       librecode <command> [options]',
+  '',
+  'Chat (default):',
+  '  chat [--endpoint <name>] [--model <name>]          open the interactive chat TUI',
   '',
   'Auth:',
   '  auth login [--profile <name>] [--base-url <url>]   log in and mint a token',
@@ -31,8 +36,6 @@ const HELP = [
   '',
   'Global:',
   '  --profile <name>                                   select a profile for a command',
-  '',
-  'The interactive chat TUI arrives in M2 (see plans/librecode.md).',
 ].join('\n');
 
 const runAuth = async (args: CliArgs, profileName?: string): Promise<void> => {
@@ -96,7 +99,20 @@ const main = async (): Promise<void> => {
     runProfile(args);
     return;
   }
+  if (command === 'help' || stringFlag(args, 'help') !== undefined || args.flags.has('help')) {
+    process.stdout.write(`${HELP}\n`);
+    return;
+  }
+  if (command === undefined || command === 'chat') {
+    await startTui({
+      profileName,
+      endpoint: stringFlag(args, 'endpoint'),
+      model: stringFlag(args, 'model'),
+    });
+    return;
+  }
   process.stdout.write(`${HELP}\n`);
+  process.exitCode = 1;
 };
 
 main().catch((error: unknown) => {
