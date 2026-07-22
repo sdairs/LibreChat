@@ -2,6 +2,8 @@ export {
   balances,
   expressSessions,
   keys,
+  personalAccessTokens,
+  publicPersonalAccessTokensColumns,
   publicUsersColumns,
   sessions,
   tokens,

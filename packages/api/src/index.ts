@@ -8,6 +8,8 @@ export * from './cdn';
 export * from './auth';
 /* API Keys */
 export * from './apiKeys';
+/* Personal Access Tokens */
+export * from './pat';
 /* MCP */
 export * from './mcp/mcpConfig';
 export * from './mcp/registry/MCPServersRegistry';

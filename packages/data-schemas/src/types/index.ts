@@ -14,6 +14,7 @@ export * from './transaction';
 export * from './message';
 export * from './agent';
 export * from './agentApiKey';
+export * from './pat';
 export * from './agentCategory';
 export * from './role';
 export * from './action';

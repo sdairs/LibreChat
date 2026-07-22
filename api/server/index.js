@@ -54,7 +54,7 @@ const { capabilityContextMiddleware } = require('./middleware/roles/capabilities
 const createValidateImageRequest = require('./middleware/validateImageRequest');
 const { startExpiredFileSweep } = require('./services/Files/process');
 const { initializeGitHubSkillSync } = require('./services/Skills/sync');
-const { jwtLogin, ldapLogin, passportLogin } = require('~/strategies');
+const { jwtLogin, patLogin, ldapLogin, passportLogin } = require('~/strategies');
 const optionalJwtAuth = require('./middleware/optionalJwtAuth');
 const initializeMCPs = require('./services/initializeMCPs');
 const configureSocialLogins = require('./socialLogins');
@@ -259,6 +259,7 @@ const startServer = async () => {
   /* OAUTH */
   app.use(passport.initialize());
   passport.use(jwtLogin());
+  passport.use('pat', patLogin());
   passport.use(passportLogin());
 
   /* LDAP Auth */

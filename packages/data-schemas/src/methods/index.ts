@@ -19,6 +19,8 @@ import {
 import { createAgentCategoryMethods, type AgentCategoryMethods } from './agentCategory';
 /* Agent API Keys */
 import { createAgentApiKeyMethods, type AgentApiKeyMethods } from './agentApiKey';
+/* Personal Access Tokens */
+import { createPatMethods, type PatMethods } from './pat';
 /* MCP Servers */
 import { createMCPServerMethods, type MCPServerMethods } from './mcpServer';
 /* Plugin Auth */
@@ -145,6 +147,7 @@ export type AllMethods = UserMethods &
   ToolFavoriteMethods &
   AgentCategoryMethods &
   AgentApiKeyMethods &
+  PatMethods &
   MCPServerMethods &
   UserGroupMethods &
   AclEntryMethods &
@@ -272,6 +275,7 @@ export function createMethods(deps: CreateMethodsDeps = {}): AllMethods {
     ...createToolFavoriteMethods(),
     ...createAgentCategoryMethods(),
     ...createAgentApiKeyMethods(),
+    ...createPatMethods(),
     ...createMCPServerMethods(),
     ...createAccessRoleMethods(),
     ...createUserGroupMethods(userGroupDeps),
@@ -320,6 +324,7 @@ export type {
   ToolFavoriteMethods,
   AgentCategoryMethods,
   AgentApiKeyMethods,
+  PatMethods,
   MCPServerMethods,
   UserGroupMethods,
   AclEntryMethods,

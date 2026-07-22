@@ -37,6 +37,15 @@ const refreshCloudFrontCookies =
   maybeRefreshCloudFrontAuthCookiesMiddleware ?? ((_req, _res, next) => next());
 
 const getAuthStrategies = (req) => {
+  if (req.headers.authorization?.startsWith('Bearer lcp_')) {
+    return {
+      tokenProvider: undefined,
+      openidReuseEnabled: false,
+      openidJwtAvailable: false,
+      openIdReuseUserId: null,
+      strategies: ['pat'],
+    };
+  }
   const cookieHeader = req.headers.cookie;
   const parsedCookies = cookieHeader ? cookies.parse(cookieHeader) : {};
   const tokenProvider = parsedCookies.token_provider;
