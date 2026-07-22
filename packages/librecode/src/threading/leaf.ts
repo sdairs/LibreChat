@@ -29,3 +29,22 @@ export const resolveActiveLeaf = (messages: TMessage[]): TMessage | null => {
 /** The `parentMessageId` to thread onto, or `null` when the conversation is empty. */
 export const resolveParentMessageId = (messages: TMessage[]): string | null =>
   resolveActiveLeaf(messages)?.messageId ?? null;
+
+/** The active branch from root to leaf (last sibling at every level), for transcript replay. */
+export const activeBranch = (messages: TMessage[]): TMessage[] => {
+  const tree = buildTree({ messages }) as ParentMessage[] | null;
+  if (!tree || tree.length === 0) {
+    return [];
+  }
+
+  const path: TMessage[] = [];
+  let siblings: ParentMessage[] = tree;
+
+  while (siblings.length > 0) {
+    const active = siblings[siblings.length - 1];
+    path.push(active);
+    siblings = (active.children ?? []) as ParentMessage[];
+  }
+
+  return path;
+};

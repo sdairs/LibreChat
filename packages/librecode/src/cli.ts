@@ -19,7 +19,7 @@ const HELP = [
   '       librecode <command> [options]',
   '',
   'Chat (default):',
-  '  chat [--endpoint <name>] [--model <name>]          open the interactive chat TUI',
+  '  chat [--endpoint <name>] [--model <name>] [--resume]  open the interactive chat TUI',
   '',
   'Auth:',
   '  auth login [--profile <name>] [--base-url <url>]   log in and mint a token',
@@ -108,6 +108,7 @@ const main = async (): Promise<void> => {
       profileName,
       endpoint: stringFlag(args, 'endpoint'),
       model: stringFlag(args, 'model'),
+      resume: args.flags.has('resume'),
     });
     return;
   }

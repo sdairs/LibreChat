@@ -14,6 +14,13 @@ export const routes = {
     `/api/convos/gen_title/${encodeURIComponent(conversationId)}`,
   messages: (conversationId: string): string =>
     `/api/messages/${encodeURIComponent(conversationId)}`,
+  keys: '/api/keys',
+  keyByName: (name: string): string => `/api/keys/${encodeURIComponent(name)}`,
+  keyQuery: (name: string): string => `/api/keys?name=${encodeURIComponent(name)}`,
+  presets: '/api/presets',
+  presetsDelete: '/api/presets/delete',
+  agents: '/api/agents',
+  agentById: (id: string): string => `/api/agents/${encodeURIComponent(id)}`,
   agentsAbort: '/api/agents/chat/abort',
   agentsActive: '/api/agents/chat/active',
   agentsStatus: (conversationId: string): string =>

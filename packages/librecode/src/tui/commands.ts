@@ -1,6 +1,6 @@
-import type { SlashCommand } from '@earendil-works/pi-tui';
+import type { SlashCommand, AutocompleteItem } from '@earendil-works/pi-tui';
 
-/** The surface a slash command drives. M2b pickers extend this (endpoint/model/agent). */
+/** The surface a slash command drives. */
 export interface CommandContext {
   stop(): void;
   newConversation(): void;
@@ -9,6 +9,14 @@ export interface CommandContext {
   quit(): void;
   notice(message: string): void;
   help(): void;
+  showModelPicker(): void;
+  setModel(name: string): void;
+  showAgentPicker(query: string): void;
+  showResumePicker(): void;
+  preset(args: string): void;
+  retry(): void;
+  edit(): void;
+  continueGeneration(): void;
 }
 
 export interface Command {
@@ -16,12 +24,14 @@ export interface Command {
   description: string;
   argumentHint?: string;
   run(ctx: CommandContext, args: string): void;
+  getArgumentCompletions?(argumentPrefix: string): AutocompleteItem[] | null;
 }
 
 /**
- * The M2-part-1 command set. M2b registers pickers (`/model`, `/agent`,
- * `/preset`, `/resume`) and `/retry` / `/edit` / `/continue` by pushing onto the
- * returned map; supply `getArgumentCompletions` on their `SlashCommand` entries.
+ * The full M2 command set. Pickers (`/model`, `/agent`, `/preset`, `/resume`)
+ * and resubmits (`/retry`, `/edit`, `/continue`) drive their flows through the
+ * {@link CommandContext}. `/model <name>` sets a model directly; bare `/model`
+ * opens the picker.
  */
 export const buildRegistry = (): Map<string, Command> => {
   const commands: Command[] = [
@@ -34,6 +44,44 @@ export const buildRegistry = (): Map<string, Command> => {
       name: 'new',
       description: 'Start a fresh conversation',
       run: (ctx) => ctx.newConversation(),
+    },
+    {
+      name: 'resume',
+      description: 'Resume a saved conversation (picker)',
+      run: (ctx) => ctx.showResumePicker(),
+    },
+    {
+      name: 'model',
+      description: 'Pick an endpoint + model (or /model <name>)',
+      argumentHint: '[name]',
+      run: (ctx, args) => (args ? ctx.setModel(args) : ctx.showModelPicker()),
+    },
+    {
+      name: 'agent',
+      description: 'Pick a saved agent (picker)',
+      argumentHint: '[search]',
+      run: (ctx, args) => ctx.showAgentPicker(args),
+    },
+    {
+      name: 'preset',
+      description: 'Apply a preset, or /preset save <name>',
+      argumentHint: '[save <name>]',
+      run: (ctx, args) => ctx.preset(args),
+    },
+    {
+      name: 'retry',
+      description: 'Regenerate the last assistant response',
+      run: (ctx) => ctx.retry(),
+    },
+    {
+      name: 'edit',
+      description: 'Edit and resend the last message',
+      run: (ctx) => ctx.edit(),
+    },
+    {
+      name: 'continue',
+      description: 'Continue last response (unsupported by this backend)',
+      run: (ctx) => ctx.continueGeneration(),
     },
     {
       name: 'temp',
@@ -66,6 +114,7 @@ export const toSlashCommands = (registry: Map<string, Command>): SlashCommand[] 
     name: command.name,
     description: command.description,
     argumentHint: command.argumentHint,
+    getArgumentCompletions: command.getArgumentCompletions?.bind(command),
   }));
 
 export interface ParsedCommand {

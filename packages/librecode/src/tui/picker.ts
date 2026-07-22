@@ -1,0 +1,176 @@
+import {
+  Key,
+  Text,
+  Container,
+  matchesKey,
+  SelectList,
+  fuzzyFilter,
+  decodeKittyPrintable,
+} from '@earendil-works/pi-tui';
+
+import type { Component, SelectItem, SelectListTheme } from '@earendil-works/pi-tui';
+
+import { cyan, gray, dim } from './ansi.js';
+
+const MAX_VISIBLE = 10;
+const LOAD_MORE = '__librecode_load_more__';
+
+const printableChar = (data: string): string | null => {
+  const decoded = decodeKittyPrintable(data);
+  if (decoded) {
+    return decoded;
+  }
+  if (data.length === 1 && data >= ' ' && data !== '\u007f') {
+    return data;
+  }
+  return null;
+};
+
+export interface PickerItem<T> {
+  value: string;
+  label: string;
+  description?: string;
+  data: T;
+}
+
+/**
+ * A modal picker: a query header over a type-to-fuzzy-filter {@link SelectList}.
+ * Swapped into the editor container (`showSelector` pattern). Arrow/Enter/Escape
+ * drive the list; printable keys build the query. Supports an optional
+ * "load more" sentinel row for cursor-paginated sources.
+ */
+export class Picker<T> extends Container implements Component {
+  private query = '';
+  private list: SelectList;
+  private loadMoreLabel: string | null = null;
+
+  onSubmit?: (item: PickerItem<T>) => void;
+  onCancel?: () => void;
+  onLoadMore?: () => void;
+
+  constructor(
+    private readonly title: string,
+    private items: PickerItem<T>[],
+    private readonly theme: SelectListTheme,
+  ) {
+    super();
+    this.list = new SelectList([], MAX_VISIBLE, theme);
+    this.rebuild();
+  }
+
+  setItems(items: PickerItem<T>[], loadMoreLabel: string | null = null): void {
+    this.items = items;
+    this.loadMoreLabel = loadMoreLabel;
+    this.rebuild();
+  }
+
+  private rebuild(): void {
+    const filtered = this.query
+      ? fuzzyFilter(this.items, this.query, (item) => `${item.label} ${item.description ?? ''}`)
+      : this.items;
+
+    const selectItems: SelectItem[] = filtered.map((item) => ({
+      value: item.value,
+      label: item.label,
+      description: item.description,
+    }));
+    if (this.loadMoreLabel) {
+      selectItems.push({ value: LOAD_MORE, label: this.loadMoreLabel });
+    }
+
+    this.list = new SelectList(selectItems, MAX_VISIBLE, this.theme, {
+      minPrimaryColumnWidth: 20,
+      maxPrimaryColumnWidth: 40,
+    });
+    this.list.onSelect = (selected) => {
+      if (selected.value === LOAD_MORE) {
+        this.onLoadMore?.();
+        return;
+      }
+      const item = this.items.find((candidate) => candidate.value === selected.value);
+      if (item) {
+        this.onSubmit?.(item);
+      }
+    };
+    this.list.onCancel = () => this.onCancel?.();
+
+    this.clear();
+    const heading = `${cyan(this.title)} ${gray('(type to filter · Enter select · Esc cancel)')}`;
+    this.addChild(new Text(heading, 1, 0));
+    this.addChild(new Text(`${gray('search:')} ${this.query}${dim('▎')}`, 1, 0));
+    this.addChild(this.list);
+  }
+
+  handleInput(data: string): void {
+    if (
+      matchesKey(data, Key.up) ||
+      matchesKey(data, Key.down) ||
+      matchesKey(data, Key.enter) ||
+      matchesKey(data, Key.escape)
+    ) {
+      this.list.handleInput(data);
+      return;
+    }
+    if (matchesKey(data, Key.backspace)) {
+      if (this.query.length > 0) {
+        this.query = this.query.slice(0, -1);
+        this.rebuild();
+      }
+      return;
+    }
+    const char = printableChar(data);
+    if (char) {
+      this.query += char;
+      this.rebuild();
+    }
+  }
+}
+
+/** A single-line modal text prompt, optionally masked (user-provided keys). */
+export class PromptInput extends Container implements Component {
+  private value = '';
+
+  onSubmit?: (value: string) => void;
+  onCancel?: () => void;
+
+  constructor(
+    private readonly label: string,
+    private readonly options: { mask?: boolean; hint?: string } = {},
+  ) {
+    super();
+    this.rebuild();
+  }
+
+  private rebuild(): void {
+    this.clear();
+    this.addChild(new Text(cyan(this.label), 1, 0));
+    if (this.options.hint) {
+      this.addChild(new Text(gray(this.options.hint), 1, 0));
+    }
+    const shown = this.options.mask ? '*'.repeat(this.value.length) : this.value;
+    this.addChild(new Text(`${gray('>')} ${shown}${dim('▎')}`, 1, 0));
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, Key.enter)) {
+      this.onSubmit?.(this.value);
+      return;
+    }
+    if (matchesKey(data, Key.escape)) {
+      this.onCancel?.();
+      return;
+    }
+    if (matchesKey(data, Key.backspace)) {
+      if (this.value.length > 0) {
+        this.value = this.value.slice(0, -1);
+        this.rebuild();
+      }
+      return;
+    }
+    const char = printableChar(data);
+    if (char) {
+      this.value += char;
+      this.rebuild();
+    }
+  }
+}

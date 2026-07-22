@@ -8,6 +8,7 @@ export interface StartTuiOptions {
   profileName?: string;
   endpoint?: string;
   model?: string;
+  resume?: boolean;
 }
 
 /** Resolves the session, bootstraps config, picks defaults, and opens the chat TUI. */
@@ -28,5 +29,5 @@ export const startTui = async (options: StartTuiOptions = {}): Promise<void> => 
   });
 
   const app = new App(session, config, selection);
-  app.start();
+  app.start({ resume: options.resume });
 };

@@ -19,6 +19,7 @@ export interface HttpClient {
   clearToken(): void;
   get<TResponse>(url: string, config?: AxiosRequestConfig): Promise<TResponse>;
   post<TResponse, TBody>(url: string, body: TBody, config?: AxiosRequestConfig): Promise<TResponse>;
+  put<TResponse, TBody>(url: string, body: TBody, config?: AxiosRequestConfig): Promise<TResponse>;
   del<TResponse>(url: string, config?: AxiosRequestConfig): Promise<TResponse>;
 }
 
@@ -52,10 +53,19 @@ export const createHttpClient = (baseURL: string): HttpClient => {
     return response.data;
   };
 
+  const put = async <TResponse, TBody>(
+    url: string,
+    body: TBody,
+    config?: AxiosRequestConfig,
+  ): Promise<TResponse> => {
+    const response = await instance.put<TResponse>(url, body, config);
+    return response.data;
+  };
+
   const del = async <TResponse>(url: string, config?: AxiosRequestConfig): Promise<TResponse> => {
     const response = await instance.delete<TResponse>(url, config);
     return response.data;
   };
 
-  return { baseURL, setToken, clearToken, get, post, del };
+  return { baseURL, setToken, clearToken, get, post, put, del };
 };

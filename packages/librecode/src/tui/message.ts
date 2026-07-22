@@ -18,6 +18,16 @@ export const makeUserMessage = (text: string): Component => {
   return container;
 };
 
+/** Static, compact rendering of a prior assistant turn when replaying a resumed transcript. */
+export const makeAssistantHistory = (text: string): Component => {
+  const container = new Container();
+  container.addChild(new Text(roles.assistant('assistant'), 1, 0));
+  if (text.trim() !== '') {
+    container.addChild(new Markdown(text, 1, 0, markdownTheme));
+  }
+  return container;
+};
+
 /**
  * The streaming assistant turn. `updateContent` rebuilds children from the
  * model snapshot each delta — cheap because Markdown caches per (text, width)

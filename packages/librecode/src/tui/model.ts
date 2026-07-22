@@ -1,6 +1,6 @@
-import { StepTypes } from 'librechat-data-provider';
+import { StepTypes, ContentTypes } from 'librechat-data-provider';
 
-import type { Agents } from 'librechat-data-provider';
+import type { Agents, TMessageContentParts } from 'librechat-data-provider';
 import type { RunStepData, MessageDeltaData } from '../stream/events.js';
 
 export interface TextPart {
@@ -171,6 +171,27 @@ export class AssistantModel {
     }
     part.output = call.output ?? part.output;
     part.status = 'completed';
+  }
+
+  /** Seeds text/reasoning parts from a resume snapshot's aggregated content. */
+  hydrate(parts?: TMessageContentParts[]): void {
+    if (!parts) {
+      return;
+    }
+    for (const part of parts) {
+      if (!part) {
+        continue;
+      }
+      if (part.type === ContentTypes.TEXT) {
+        const value = part[ContentTypes.TEXT];
+        this.appendFlow('text', typeof value === 'string' ? value : (value?.value ?? ''));
+        continue;
+      }
+      if (part.type === ContentTypes.THINK) {
+        const value = part[ContentTypes.THINK];
+        this.appendFlow('reasoning', typeof value === 'string' ? value : String(value ?? ''));
+      }
+    }
   }
 
   isEmpty(): boolean {
