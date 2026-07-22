@@ -1,6 +1,7 @@
 import { createMethods, setDbForTests } from '@librechat/data-schemas';
 import { createTestDb, seedUser, truncateAllTables } from '@librechat/data-schemas/testing';
 import type { Request, Response } from 'express';
+import type { ServerRequest } from '~/types';
 import { createPatHandlers } from './handlers';
 
 const injectTestDb = setDbForTests as (handle: unknown) => void;
@@ -34,7 +35,7 @@ const mockRes = (): { res: Response; captured: CapturedResponse } => {
 
 const mkReq = (
   over: Partial<Request> & { user?: { id: string }; patId?: string; authStrategy?: string },
-) => ({ body: {}, params: {}, ...over }) as unknown as Request;
+) => ({ body: {}, params: {}, ...over }) as unknown as ServerRequest;
 
 beforeAll(async () => {
   t = await createTestDb();

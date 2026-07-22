@@ -1,6 +1,7 @@
 const cookies = require('cookie');
 const passport = require('passport');
 const { isEnabled, tenantContextMiddleware } = require('@librechat/api');
+const { isPatBearer } = require('librechat-data-provider');
 
 const hasPassportStrategy = (strategy) =>
   typeof passport._strategy === 'function' && passport._strategy(strategy) != null;
@@ -9,7 +10,7 @@ const hasPassportStrategy = (strategy) =>
 // but if the user is authenticated, it will set the user object
 // and establish tenant ALS context.
 const optionalJwtAuth = (req, res, next) => {
-  const usePat = req.headers.authorization?.startsWith('Bearer lcp_');
+  const usePat = isPatBearer(req.headers.authorization);
   const cookieHeader = req.headers.cookie;
   const tokenProvider = cookieHeader ? cookies.parse(cookieHeader).token_provider : null;
   const useOpenIdJwt =

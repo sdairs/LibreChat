@@ -6,6 +6,12 @@ const mockForceRefreshCloudFrontAuthCookies = jest.fn();
 jest.mock('@librechat/api', () => ({
   createSetBalanceConfig: jest.fn(() => (req, res, next) => next()),
   forceRefreshCloudFrontAuthCookies: (...args) => mockForceRefreshCloudFrontAuthCookies(...args),
+  createPatHandlers: jest.fn(() => ({
+    createPat: (req, res) => res.status(204).end(),
+    listPats: (req, res) => res.status(204).end(),
+    deleteCurrentPat: (req, res) => res.status(204).end(),
+    deletePat: (req, res) => res.status(204).end(),
+  })),
 }));
 
 jest.mock('~/server/controllers/AuthController', () => ({
@@ -62,6 +68,7 @@ jest.mock('~/server/middleware', () => {
     resetPasswordLimiter: pass,
     resetPasswordSubmissionLimiter: pass,
     validatePasswordReset: pass,
+    sessionOnly: pass,
     requireJwtAuth: jest.fn((req, res, next) => {
       if (req.headers.authorization !== 'Bearer ok') {
         return res.status(401).json({ message: 'Unauthorized' });

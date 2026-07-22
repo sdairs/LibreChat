@@ -1,7 +1,6 @@
-import { SystemRoles } from 'librechat-data-provider';
+import { PAT_PREFIX, SystemRoles } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
 
-const PAT_PREFIX = 'lcp_';
 const USER_FIELDS_TO_SELECT = '-password -__v -totpSecret -backupCodes';
 
 export interface PatVerifyDependencies {
@@ -14,7 +13,10 @@ export interface PatVerifyDependencies {
  * Runtime user shape produced by verification: `id` is always set and `idOnTheSource` is coerced to
  * `null` for local users (parity with `jwtStrategy`, whose facade permits the null sentinel).
  */
-export type NormalizedPatUser = IUser & { id: string; idOnTheSource?: string | null };
+export type NormalizedPatUser = Omit<IUser, 'idOnTheSource'> & {
+  id: string;
+  idOnTheSource: string | null;
+};
 
 export interface PatVerifyResult {
   user: NormalizedPatUser;

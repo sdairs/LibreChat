@@ -1,47 +1,25 @@
 import { logger } from '@librechat/data-schemas';
-import type { Request, Response } from 'express';
+import type { PatCreateData, PatCreateResult, PatListItem } from '@librechat/data-schemas';
+import type { TCreatePatRequest } from 'librechat-data-provider';
+import type { Response } from 'express';
+import type { ServerRequest } from '~/types';
 
 export interface PatHandlerDependencies {
-  createPat: (params: { userId: string; name: string; expiresAt?: Date | null }) => Promise<{
-    id: string;
-    name: string;
-    token: string;
-    keyPrefix: string;
-    createdAt: Date;
-    expiresAt?: Date;
-  }>;
-  listPats: (userId: string) => Promise<
-    Array<{
-      id: string;
-      name: string;
-      keyPrefix: string;
-      lastUsedAt?: Date;
-      expiresAt?: Date;
-      createdAt: Date;
-    }>
-  >;
+  createPat: (params: PatCreateData) => Promise<PatCreateResult>;
+  listPats: (userId: string) => Promise<PatListItem[]>;
   deletePat: (patId: string, userId: string) => Promise<boolean>;
-}
-
-interface AuthenticatedRequest extends Request {
-  user?: { id: string };
-  authStrategy?: string;
-  patId?: string;
 }
 
 const paramString = (value: string | string[] | undefined): string =>
   Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
 
 export function createPatHandlers(deps: PatHandlerDependencies): {
-  createPat: (req: AuthenticatedRequest, res: Response) => Promise<Response | undefined>;
-  listPats: (req: AuthenticatedRequest, res: Response) => Promise<void>;
-  deleteCurrentPat: (req: AuthenticatedRequest, res: Response) => Promise<Response | undefined>;
-  deletePat: (req: AuthenticatedRequest, res: Response) => Promise<Response | undefined>;
+  createPat: (req: ServerRequest, res: Response) => Promise<Response | undefined>;
+  listPats: (req: ServerRequest, res: Response) => Promise<void>;
+  deleteCurrentPat: (req: ServerRequest, res: Response) => Promise<Response | undefined>;
+  deletePat: (req: ServerRequest, res: Response) => Promise<Response | undefined>;
 } {
-  async function createPat(
-    req: AuthenticatedRequest,
-    res: Response,
-  ): Promise<Response | undefined> {
+  async function createPat(req: ServerRequest, res: Response): Promise<Response | undefined> {
     try {
       if (req.authStrategy === 'pat') {
         return res.status(403).json({
@@ -49,7 +27,7 @@ export function createPatHandlers(deps: PatHandlerDependencies): {
         });
       }
 
-      const { name, expiresAt } = req.body;
+      const { name, expiresAt } = req.body as TCreatePatRequest;
 
       if (!name || typeof name !== 'string' || name.trim() === '') {
         return res.status(400).json({ error: 'Token name is required' });
@@ -84,7 +62,7 @@ export function createPatHandlers(deps: PatHandlerDependencies): {
     }
   }
 
-  async function listPats(req: AuthenticatedRequest, res: Response): Promise<void> {
+  async function listPats(req: ServerRequest, res: Response): Promise<void> {
     try {
       const tokens = await deps.listPats(req.user?.id || '');
       res.status(200).json({ tokens });
@@ -95,7 +73,7 @@ export function createPatHandlers(deps: PatHandlerDependencies): {
   }
 
   async function deleteCurrentPat(
-    req: AuthenticatedRequest,
+    req: ServerRequest,
     res: Response,
   ): Promise<Response | undefined> {
     try {
@@ -117,12 +95,10 @@ export function createPatHandlers(deps: PatHandlerDependencies): {
     }
   }
 
-  async function deletePat(
-    req: AuthenticatedRequest,
-    res: Response,
-  ): Promise<Response | undefined> {
+  async function deletePat(req: ServerRequest, res: Response): Promise<Response | undefined> {
     try {
-      const deleted = await deps.deletePat(paramString(req.params.id), req.user?.id || '');
+      const { id } = req.params as { id?: string };
+      const deleted = await deps.deletePat(paramString(id), req.user?.id || '');
       if (!deleted) {
         return res.status(404).json({ error: 'Personal access token not found' });
       }

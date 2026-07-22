@@ -1,9 +1,8 @@
 const passport = require('passport');
 const { logger } = require('@librechat/data-schemas');
 const { createPatVerify } = require('@librechat/api');
+const { extractBearerToken } = require('librechat-data-provider');
 const { validatePat, getUserById, updateUser } = require('~/models');
-
-const BEARER_PREFIX = 'Bearer ';
 
 /**
  * Passport strategy for personal access tokens (`lcp_` bearer). Reproduces jwtStrategy's user
@@ -18,11 +17,10 @@ class PatStrategy extends passport.Strategy {
   }
 
   authenticate(req) {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith(BEARER_PREFIX)) {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
       return this.fail(401);
     }
-    const token = authHeader.slice(BEARER_PREFIX.length);
     this.verify(token)
       .then((result) => {
         if (!result) {

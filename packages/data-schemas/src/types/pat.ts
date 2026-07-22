@@ -1,3 +1,5 @@
+import type { TCreatePatResponse, TPersonalAccessToken } from 'librechat-data-provider';
+
 export interface IPersonalAccessToken {
   _id: string;
   userId: string;
@@ -17,20 +19,15 @@ export interface PatCreateData {
   expiresAt?: Date | null;
 }
 
-export interface PatCreateResult {
-  id: string;
-  name: string;
-  keyPrefix: string;
-  token: string;
+/** Server-side mint result: the canonical wire response with `Date` timestamps before serialization. */
+export type PatCreateResult = Omit<TCreatePatResponse, 'createdAt' | 'expiresAt'> & {
   createdAt: Date;
   expiresAt?: Date;
-}
+};
 
-export interface PatListItem {
-  id: string;
-  name: string;
-  keyPrefix: string;
+/** Server-side list item: the canonical wire token with `Date` timestamps before serialization. */
+export type PatListItem = Omit<TPersonalAccessToken, 'lastUsedAt' | 'expiresAt' | 'createdAt'> & {
   lastUsedAt?: Date;
   expiresAt?: Date;
   createdAt: Date;
-}
+};

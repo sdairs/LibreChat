@@ -19,6 +19,7 @@ const {
 } = require('~/server/services/AuthService');
 const {
   deleteAllUserSessions,
+  deleteAllPats,
   getUserById,
   findSession,
   updateUser,
@@ -143,7 +144,10 @@ const resetPasswordController = async (req, res) => {
     if (resetPasswordService instanceof Error) {
       return res.status(400).json(resetPasswordService);
     } else {
-      await deleteAllUserSessions({ userId: req.body.userId });
+      await Promise.all([
+        deleteAllUserSessions({ userId: req.body.userId }),
+        deleteAllPats(req.body.userId),
+      ]);
       return res.status(200).json(resetPasswordService);
     }
   } catch (e) {

@@ -1,4 +1,5 @@
 import { and, desc, eq } from 'drizzle-orm';
+import { PAT_PREFIX } from 'librechat-data-provider';
 
 import type { PatCreateResult, PatCreateData, PatListItem } from '~/types';
 
@@ -7,7 +8,6 @@ import { getDb, getInsertTenantId, newId } from '~/db';
 import { hashToken, getRandomValues } from '~/crypto';
 import logger from '~/config/winston';
 
-const PAT_PREFIX = 'lcp_';
 const PAT_RANDOM_BYTES = 32;
 const PAT_PREFIX_DISPLAY_LENGTH = 12;
 
