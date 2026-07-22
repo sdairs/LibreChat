@@ -1,6 +1,6 @@
 # Plan: LibreCode — LibreChat in the terminal
 
-Status: implementation plan, drafted 2026-07-21. The research behind every claim here (API surface with file:line citations, framework survey, capability map) lives in `plans/cli.md` — this document records only the decisions and the build. Governing goals/principles: `plans/goals.md`.
+Status: **IMPLEMENTED 2026-07-22** on branch `librecode` (stacked on `desktop`). All milestones M0–M6 shipped and live-verified against a real Postgres+ClickHouse+rag_api backend (`npm run proof` + `npm run verify` green); adversarial review pass applied 22 confirmed fixes (PAT security hardening, TUI crash guards, client robustness). Per-milestone verified specs are in `plans/research/`. The research behind every claim here (API surface with file:line citations, framework survey, capability map) lives in `plans/cli.md` — this document records the decisions and the build. Governing goals/principles: `plans/goals.md`.
 
 This is a hard-fork prototype. Backwards compatibility with upstream LibreChat is not a constraint; where the existing backend makes a CLI awkward (auth), we change the backend.
 
