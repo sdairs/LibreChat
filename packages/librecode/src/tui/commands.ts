@@ -12,7 +12,7 @@ export interface CommandContext {
   showModelPicker(): void;
   setModel(name: string): void;
   showAgentPicker(query: string): void;
-  showResumePicker(): void;
+  showResumePicker(args?: string): void;
   preset(args: string): void;
   retry(): void;
   edit(): void;
@@ -20,6 +20,17 @@ export interface CommandContext {
   showToolsPicker(): void;
   showMcpMenu(): void;
   steer(args: string): void;
+  rename(title: string): void;
+  archive(archived: boolean): void;
+  pin(pinned: boolean): void;
+  delete(args: string): void;
+  fork(): void;
+  duplicate(): void;
+  tag(): void;
+  tags(): void;
+  share(args: string): void;
+  search(args: string): void;
+  export(args: string): void;
 }
 
 export interface Command {
@@ -50,8 +61,9 @@ export const buildRegistry = (): Map<string, Command> => {
     },
     {
       name: 'resume',
-      description: 'Resume a saved conversation (picker)',
-      run: (ctx) => ctx.showResumePicker(),
+      description: 'Resume a conversation · /resume archived | tag <name> | <search>',
+      argumentHint: '[archived | tag <name> | <search>]',
+      run: (ctx, args) => ctx.showResumePicker(args),
     },
     {
       name: 'model',
@@ -101,6 +113,76 @@ export const buildRegistry = (): Map<string, Command> => {
       description: 'Steer the live run (/steer <text> · /steer cancel <id|last>)',
       argumentHint: '<text> | cancel <id|last>',
       run: (ctx, args) => ctx.steer(args),
+    },
+    {
+      name: 'search',
+      description: 'Search conversations / messages (picker → open)',
+      argumentHint: '[messages] <query>',
+      run: (ctx, args) => ctx.search(args),
+    },
+    {
+      name: 'rename',
+      description: 'Rename the active conversation',
+      argumentHint: '<title>',
+      run: (ctx, args) => ctx.rename(args),
+    },
+    {
+      name: 'archive',
+      description: 'Archive the active conversation',
+      run: (ctx) => ctx.archive(true),
+    },
+    {
+      name: 'unarchive',
+      description: 'Unarchive the active conversation',
+      run: (ctx) => ctx.archive(false),
+    },
+    {
+      name: 'pin',
+      description: 'Pin the active conversation',
+      run: (ctx) => ctx.pin(true),
+    },
+    {
+      name: 'unpin',
+      description: 'Unpin the active conversation',
+      run: (ctx) => ctx.pin(false),
+    },
+    {
+      name: 'delete',
+      description: 'Delete the active conversation (/delete all wipes every convo)',
+      argumentHint: '[all]',
+      run: (ctx, args) => ctx.delete(args),
+    },
+    {
+      name: 'fork',
+      description: 'Fork the active conversation (option picker)',
+      run: (ctx) => ctx.fork(),
+    },
+    {
+      name: 'duplicate',
+      description: 'Duplicate the active conversation',
+      run: (ctx) => ctx.duplicate(),
+    },
+    {
+      name: 'tag',
+      description: 'Apply tags to the active conversation (multi-toggle)',
+      run: (ctx) => ctx.tag(),
+    },
+    {
+      name: 'tags',
+      description: 'Manage your tags (rename / delete)',
+      run: (ctx) => ctx.tags(),
+    },
+    {
+      name: 'share',
+      description: 'Share links: create · /share list|revoke|refresh',
+      argumentHint: '[list|revoke|refresh]',
+      run: (ctx, args) => ctx.share(args),
+    },
+    {
+      name: 'export',
+      description: 'Export the active conversation to LibreChat JSON',
+      argumentHint: '[path]',
+      run: (ctx, args) => ctx.export(args),
     },
     {
       name: 'temp',

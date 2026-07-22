@@ -56,7 +56,7 @@ export class Picker<T> extends Container implements Component {
   onLoadMore?: () => void;
 
   constructor(
-    private readonly title: string,
+    private title: string,
     private items: PickerItem<T>[],
     private readonly theme: SelectListTheme,
   ) {
@@ -68,6 +68,11 @@ export class Picker<T> extends Container implements Component {
   setItems(items: PickerItem<T>[], loadMoreLabel: string | null = null): void {
     this.items = items;
     this.loadMoreLabel = loadMoreLabel;
+    this.rebuild();
+  }
+
+  setTitle(title: string): void {
+    this.title = title;
     this.rebuild();
   }
 
@@ -195,6 +200,37 @@ export class TogglePicker extends Container implements Component {
 
   handleInput(data: string): void {
     this.list.handleInput(data);
+  }
+}
+
+/** A modal y/N confirmation. `y` confirms; `n`, Esc, or Enter (default No) cancel. */
+export class ConfirmPrompt extends Container implements Component {
+  onConfirm?: () => void;
+  onCancel?: () => void;
+
+  constructor(
+    private readonly message: string,
+    private readonly options: { danger?: boolean } = {},
+  ) {
+    super();
+    const color = this.options.danger ? gray : cyan;
+    this.addChild(new Text(color(this.message), 1, 0));
+    this.addChild(new Text(gray('(y = confirm · n/Esc = cancel)'), 1, 0));
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, Key.escape) || matchesKey(data, Key.enter)) {
+      this.onCancel?.();
+      return;
+    }
+    const char = printableChar(data);
+    if (char === 'y' || char === 'Y') {
+      this.onConfirm?.();
+      return;
+    }
+    if (char === 'n' || char === 'N') {
+      this.onCancel?.();
+    }
   }
 }
 

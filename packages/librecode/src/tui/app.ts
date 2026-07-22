@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { writeFileSync } from 'node:fs';
 import {
   TUI,
   Text,
@@ -10,11 +12,14 @@ import {
 } from '@earendil-works/pi-tui';
 import {
   StepEvents,
+  ForkOptions,
   UsageEvents,
   SteerEvents,
+  Permissions,
   ContentTypes,
   ApprovalEvents,
   EModelEndpoint,
+  PermissionTypes,
   isAgentsEndpoint,
   defaultAgentCapabilities,
 } from 'librechat-data-provider';
@@ -28,6 +33,8 @@ import type {
   TAttachment,
   TConversation,
   TPendingSteer,
+  TConversationTag,
+  MinimalConversation,
   TTokenUsageEvent,
   TContextUsageEvent,
   TSteerAppliedEvent,
@@ -55,6 +62,7 @@ import type { ResumeContextEcho, SteerRejected } from '../chat/service.js';
 import type { ToolsState, BooleanToggleKey } from '../tools/state.js';
 import type { GatingInputs } from '../tools/gating.js';
 import type { McpServerInfo, McpConnectionStatusEntry } from '../mcp/service.js';
+import type { ListConversationsParams, MessageSearchHit } from '../conversations/service.js';
 
 import {
   mapEndpoints,
@@ -78,7 +86,32 @@ import {
 import { AssistantMessage, makeUserMessage, makeAssistantHistory } from './message.js';
 import { buildRegistry, parseCommand, toSlashCommands } from './commands.js';
 import { setProfileState, loadConfig, saveConfig } from '../config/store.js';
-import { getConversation, getMessages, listConversations } from '../conversations/service.js';
+import {
+  getConversation,
+  getMessages,
+  listConversations,
+  archiveConversation,
+  pinConversation,
+  renameConversation,
+  deleteConversation,
+  deleteAllConversations,
+  forkConversation,
+  duplicateConversation,
+  searchEnabled,
+  searchConversations,
+  searchMessages,
+  serializeConversation,
+} from '../conversations/service.js';
+import { listTags, updateTag, deleteTag, setConversationTags } from '../tags/service.js';
+import {
+  createShareLink,
+  getShareLink,
+  listShareLinks,
+  updateShareLink,
+  deleteShareLink,
+  shareUrl,
+} from '../share/service.js';
+import { roleHasPermission } from '../roles/service.js';
 import { AGENT_VIEW_PERMISSION, listAgents } from '../agents/service.js';
 import { activeBranch, resolveParentMessageId } from '../threading/leaf.js';
 import { listPresets, savePreset } from '../presets/service.js';
@@ -92,7 +125,8 @@ import {
   cancelSteer,
 } from '../chat/service.js';
 import { contentPartsText, dispatchFrame } from '../stream/events.js';
-import { Picker, PromptInput, TogglePicker } from './picker.js';
+import { Picker, PromptInput, TogglePicker, ConfirmPrompt } from './picker.js';
+import { httpStatus } from '../http/client.js';
 import { editorTheme, roles, selectListTheme, settingsListTheme } from './theme.js';
 import { subscribeStream } from '../stream/client.js';
 import { AssistantModel } from './model.js';
@@ -168,6 +202,7 @@ export class App {
   private readonly context: CommandContext;
 
   private conversationId: string | null = null;
+  private currentTitle: string | null = null;
   private parentMessageId: string | null = null;
   private pendingTemporary = false;
   private activeConversationTemporary = false;
@@ -259,7 +294,7 @@ export class App {
       showModelPicker: () => this.showModelPicker(),
       setModel: (name) => this.setModel(name),
       showAgentPicker: (query) => void this.showAgentPicker(query),
-      showResumePicker: () => void this.showResumePicker(),
+      showResumePicker: (args) => void this.showResumePicker(args),
       preset: (args) => void this.handlePreset(args),
       retry: () => void this.retry(),
       edit: () => this.edit(),
@@ -267,6 +302,17 @@ export class App {
       showToolsPicker: () => void this.showToolsPicker(),
       showMcpMenu: () => void this.showMcpMenu(),
       steer: (args) => void this.steer(args),
+      rename: (title) => void this.rename(title),
+      archive: (archived) => void this.archive(archived),
+      pin: (pinned) => void this.pin(pinned),
+      delete: (args) => void this.deleteCommand(args),
+      fork: () => void this.fork(),
+      duplicate: () => void this.duplicate(),
+      tag: () => void this.tagActive(),
+      tags: () => void this.manageTags(),
+      share: (args) => void this.share(args),
+      search: (args) => void this.search(args),
+      export: (args) => void this.exportActive(args),
     };
   }
 
@@ -611,10 +657,39 @@ export class App {
 
   // --- resume ------------------------------------------------------------
 
-  private async showResumePicker(): Promise<void> {
+  private parseResumeFilter(args?: string): { params: ListConversationsParams; label: string } {
+    const trimmed = (args ?? '').trim();
+    if (trimmed === '') {
+      return { params: {}, label: 'Resume conversation' };
+    }
+    if (trimmed === 'archived') {
+      return { params: { isArchived: true }, label: 'Resume (archived)' };
+    }
+    const tokens = trimmed.split(/\s+/);
+    if (tokens[0] === 'tag') {
+      const tag = tokens.slice(1).join(' ').trim();
+      if (tag) {
+        return { params: { tags: [tag] }, label: `Resume (tag: ${tag})` };
+      }
+    }
+    return { params: { search: trimmed }, label: `Resume (search: ${trimmed})` };
+  }
+
+  private async showResumePicker(args?: string): Promise<void> {
+    const { params, label } = this.parseResumeFilter(args);
+    if (params.search) {
+      const enabled = await searchEnabled(this.session.client).catch(() => false);
+      if (!enabled) {
+        this.notice('Server search is disabled — filtering the loaded list by title instead.');
+        delete params.search;
+      }
+    }
+
     let cursor: string | undefined;
+    let loading = false;
+    const seen = new Set<string>();
     const collected: PickerItem<string>[] = [];
-    const picker = new Picker<string>('Resume conversation', [], selectListTheme);
+    const picker = new Picker<string>(label, [], selectListTheme);
     picker.onCancel = () => this.restoreEditor();
     picker.onSubmit = (item) => {
       this.restoreEditor();
@@ -622,22 +697,34 @@ export class App {
     };
 
     const loadPage = async (): Promise<void> => {
+      if (loading) {
+        return;
+      }
+      loading = true;
       try {
-        const page = await listConversations(this.session.client, { limit: 25, cursor });
+        const page = await listConversations(this.session.client, { limit: 25, cursor, ...params });
         for (const convo of page.conversations) {
+          const id = convo.conversationId ?? '';
+          if (id === '' || seen.has(id)) {
+            continue;
+          }
+          seen.add(id);
           collected.push({
-            value: convo.conversationId ?? '',
-            label: convo.title ?? '(untitled)',
+            value: id,
+            label: this.resumeLabel(convo),
             description: convo.endpoint ?? undefined,
-            data: convo.conversationId ?? '',
+            data: id,
           });
         }
         cursor = page.nextCursor ?? undefined;
+        picker.setTitle(`${label} · ${collected.length} loaded`);
         picker.setItems(collected, cursor ? 'Load more…' : null);
         this.tui.requestRender();
       } catch (error) {
         this.restoreEditor();
         this.notice(`Failed to list conversations: ${this.errorText(error)}`);
+      } finally {
+        loading = false;
       }
     };
 
@@ -646,8 +733,17 @@ export class App {
     await loadPage();
     if (collected.length === 0) {
       this.restoreEditor();
-      this.notice('No conversations to resume.');
+      this.notice(
+        params.search
+          ? `No conversations match "${params.search}".`
+          : 'No conversations to resume.',
+      );
     }
+  }
+
+  private resumeLabel(convo: MinimalConversation & { pinned?: boolean }): string {
+    const pin = convo.pinned ? '📌 ' : '';
+    return `${pin}${convo.title ?? '(untitled)'}`;
   }
 
   private async resumeConversation(conversationId: string): Promise<void> {
@@ -747,6 +843,636 @@ export class App {
     } finally {
       this.finishStreaming();
     }
+  }
+
+  // --- M4: conversation management ---------------------------------------
+
+  private requireActive(): string | null {
+    if (!this.conversationId) {
+      this.notice('No active conversation — start one or /resume first.');
+      this.tui.requestRender();
+      return null;
+    }
+    return this.conversationId;
+  }
+
+  private confirm(message: string, options: { danger?: boolean } = {}): Promise<boolean> {
+    return new Promise((resolve) => {
+      const prompt = new ConfirmPrompt(message, options);
+      prompt.onConfirm = () => {
+        this.restoreEditor();
+        resolve(true);
+      };
+      prompt.onCancel = () => {
+        this.restoreEditor();
+        resolve(false);
+      };
+      this.swapEditor(prompt, prompt);
+    });
+  }
+
+  private async rename(title: string): Promise<void> {
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    const trimmed = title.trim();
+    if (trimmed === '') {
+      this.notice('Usage: /rename <new title>');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const updated = await renameConversation(this.session.client, id, trimmed);
+      this.setTitle(updated.title ?? trimmed);
+      this.notice(`Renamed to "${updated.title ?? trimmed}".`);
+    } catch (error) {
+      this.notice(`Rename failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async archive(archived: boolean): Promise<void> {
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    try {
+      await archiveConversation(this.session.client, id, archived);
+      this.notice(
+        archived
+          ? 'Archived — hidden from the default list (see /resume archived).'
+          : 'Unarchived.',
+      );
+    } catch (error) {
+      this.notice(`${archived ? 'Archive' : 'Unarchive'} failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async pin(pinned: boolean): Promise<void> {
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    try {
+      await pinConversation(this.session.client, id, pinned);
+      this.notice(pinned ? 'Pinned.' : 'Unpinned.');
+    } catch (error) {
+      this.notice(`${pinned ? 'Pin' : 'Unpin'} failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async deleteCommand(args: string): Promise<void> {
+    if (args.trim() === 'all') {
+      await this.deleteAllFlow();
+      return;
+    }
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    const confirmed = await this.confirm(
+      `Delete "${this.currentTitle ?? id}"? This cannot be undone.`,
+      { danger: true },
+    );
+    if (!confirmed) {
+      this.notice('Delete cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const result = await deleteConversation(this.session.client, id);
+      this.notice(`Deleted (${result.messages?.deletedCount ?? 0} messages removed).`);
+    } catch (error) {
+      if (httpStatus(error) === 500) {
+        this.notice('Delete returned 500 — the conversation may already be gone.');
+      } else {
+        this.notice(`Delete failed: ${this.errorText(error)}`);
+        this.tui.requestRender();
+        return;
+      }
+    }
+    this.newConversation();
+  }
+
+  private async deleteAllFlow(): Promise<void> {
+    const phrase = 'delete all conversations';
+    const typed = await this.promptForValue(`Type EXACTLY "${phrase}" to wipe ALL conversations`, {
+      hint: 'This permanently deletes every conversation and its shared links. Esc to cancel.',
+    });
+    if (typed === null || typed.trim() !== phrase) {
+      this.notice('Delete-all cancelled (phrase did not match).');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const result = await deleteAllConversations(this.session.client);
+      this.notice(`Deleted all conversations (${result.deletedCount ?? 0} removed).`);
+    } catch (error) {
+      if (httpStatus(error) === 500) {
+        this.notice('Delete-all returned 500 — you may have had no conversations.');
+      } else {
+        this.notice(`Delete-all failed: ${this.errorText(error)}`);
+        this.tui.requestRender();
+        return;
+      }
+    }
+    this.newConversation();
+  }
+
+  private async fork(): Promise<void> {
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    const target = this.parentMessageId;
+    if (!target) {
+      this.notice('Nothing to fork — this conversation has no messages yet.');
+      this.tui.requestRender();
+      return;
+    }
+    const option = await this.selectFromList<ForkOptions>('Fork: which messages?', [
+      {
+        value: ForkOptions.DIRECT_PATH,
+        label: 'Direct path — the ancestor chain to the current message',
+        data: ForkOptions.DIRECT_PATH,
+      },
+      {
+        value: ForkOptions.INCLUDE_BRANCHES,
+        label: 'Include branches — the path plus sibling branches along it',
+        data: ForkOptions.INCLUDE_BRANCHES,
+      },
+      {
+        value: ForkOptions.TARGET_LEVEL,
+        label: 'Target level — path, siblings, and all descendants (default)',
+        data: ForkOptions.TARGET_LEVEL,
+      },
+    ]);
+    if (option === null) {
+      this.notice('Fork cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    const split = await this.confirm('Split at the current message (re-root the tree here)?');
+    try {
+      const forked = await forkConversation(this.session.client, {
+        conversationId: id,
+        messageId: target,
+        option,
+        splitAtTarget: split,
+        latestMessageId: split ? target : undefined,
+      });
+      this.notice(`Forked into a new conversation (${forked.messages.length} messages). Opening…`);
+      await this.resumeConversation(forked.conversation.conversationId ?? '');
+    } catch (error) {
+      this.notice(this.forkBudgetMessage(error, 'Fork'));
+      this.tui.requestRender();
+    }
+  }
+
+  private async duplicate(): Promise<void> {
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    try {
+      const dup = await duplicateConversation(this.session.client, id);
+      this.notice(`Duplicated (${dup.messages.length} messages). Opening the copy…`);
+      await this.resumeConversation(dup.conversation.conversationId ?? '');
+    } catch (error) {
+      this.notice(this.forkBudgetMessage(error, 'Duplicate'));
+      this.tui.requestRender();
+    }
+  }
+
+  private forkBudgetMessage(error: unknown, action: string): string {
+    if (httpStatus(error) === 429) {
+      return `${action} rate limit hit (7/min shared between fork and duplicate). Wait a moment and retry.`;
+    }
+    return `${action} failed: ${this.errorText(error)}`;
+  }
+
+  private async requireBookmarks(): Promise<boolean> {
+    const gating = await this.ensureGating();
+    if (!roleHasPermission(gating.role, PermissionTypes.BOOKMARKS, Permissions.USE)) {
+      this.notice('Tags require the BOOKMARKS permission, which your role lacks.');
+      this.tui.requestRender();
+      return false;
+    }
+    return true;
+  }
+
+  private async tagActive(): Promise<void> {
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    if (!(await this.requireBookmarks())) {
+      return;
+    }
+    let tags: TConversationTag[];
+    let convo: TConversation;
+    try {
+      [tags, convo] = await Promise.all([
+        listTags(this.session.client),
+        getConversation(this.session.client, id),
+      ]);
+    } catch (error) {
+      this.notice(`Failed to load tags: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    const current = new Set(convo.tags ?? []);
+    const NEW_ROW = '__new_tag__';
+    const rows: ToggleRow[] = [
+      { id: NEW_ROW, label: '＋ Create a new tag…', enabled: false, available: true },
+      ...tags.map((tag) => ({
+        id: tag.tag,
+        label: tag.tag,
+        description: tag.description,
+        enabled: current.has(tag.tag),
+        available: true,
+      })),
+    ];
+    const selected = new Set(current);
+    let createNew = false;
+    const picker = new TogglePicker('Tags for this conversation', rows, settingsListTheme);
+    picker.onToggle = (rowId, enabled) => {
+      if (rowId === NEW_ROW) {
+        createNew = enabled;
+        return;
+      }
+      if (enabled) {
+        selected.add(rowId);
+      } else {
+        selected.delete(rowId);
+      }
+    };
+    picker.onClose = () => {
+      this.restoreEditor();
+      void this.applyTagSelection(id, selected, createNew);
+    };
+    this.swapEditor(picker, picker);
+  }
+
+  private async applyTagSelection(
+    id: string,
+    selected: Set<string>,
+    createNew: boolean,
+  ): Promise<void> {
+    const finalTags = new Set(selected);
+    if (createNew) {
+      const name = await this.promptForValue('New tag name', {
+        hint: 'Enter to create + apply, Esc to skip.',
+      });
+      if (name && name.trim() !== '') {
+        finalTags.add(name.trim());
+      }
+    }
+    try {
+      const result = await setConversationTags(this.session.client, id, [...finalTags]);
+      this.notice(result.length > 0 ? `Tags set: ${result.join(', ')}.` : 'All tags removed.');
+    } catch (error) {
+      this.notice(`Failed to update tags: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async manageTags(): Promise<void> {
+    if (!(await this.requireBookmarks())) {
+      return;
+    }
+    let tags: TConversationTag[];
+    try {
+      tags = await listTags(this.session.client);
+    } catch (error) {
+      this.notice(`Failed to load tags: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    if (tags.length === 0) {
+      this.notice('You have no tags yet — add one with /tag.');
+      this.tui.requestRender();
+      return;
+    }
+    const tag = await this.selectFromList<TConversationTag>(
+      'Manage tags',
+      tags.map((entry) => ({
+        value: entry.tag,
+        label: entry.tag,
+        description: `${entry.count} convo(s)${entry.description ? ` · ${entry.description}` : ''}`,
+        data: entry,
+      })),
+    );
+    if (!tag) {
+      return;
+    }
+    const action = await this.selectFromList<string>(`Tag "${tag.tag}"`, [
+      { value: 'rename', label: 'Rename', data: 'rename' },
+      { value: 'delete', label: 'Delete (removes it from all conversations)', data: 'delete' },
+    ]);
+    if (action === 'rename') {
+      await this.renameTag(tag);
+      return;
+    }
+    if (action === 'delete') {
+      await this.deleteTagFlow(tag);
+    }
+  }
+
+  private async renameTag(tag: TConversationTag): Promise<void> {
+    const name = await this.promptForValue(`Rename "${tag.tag}" to`, { initial: tag.tag });
+    if (!name || name.trim() === '' || name.trim() === tag.tag) {
+      this.notice('Rename cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      await updateTag(this.session.client, tag.tag, { tag: name.trim() });
+      this.notice(`Renamed tag to "${name.trim()}".`);
+    } catch (error) {
+      this.notice(
+        `Rename failed (a tag with that name may already exist): ${this.errorText(error)}`,
+      );
+    }
+    this.tui.requestRender();
+  }
+
+  private async deleteTagFlow(tag: TConversationTag): Promise<void> {
+    const ok = await this.confirm(
+      `Delete tag "${tag.tag}"? It will be removed from all conversations.`,
+      { danger: true },
+    );
+    if (!ok) {
+      this.notice('Delete cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      await deleteTag(this.session.client, tag.tag);
+      this.notice(`Deleted tag "${tag.tag}".`);
+    } catch (error) {
+      this.notice(`Delete failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async share(args: string): Promise<void> {
+    const [sub] = args.trim().split(/\s+/);
+    if (sub === 'list') {
+      await this.shareList();
+      return;
+    }
+    if (sub === 'revoke') {
+      await this.shareRevoke();
+      return;
+    }
+    if (sub === 'refresh') {
+      await this.shareRefresh();
+      return;
+    }
+    await this.shareCreate();
+  }
+
+  private async shareCreate(): Promise<void> {
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    try {
+      const existing = await getShareLink(this.session.client, id);
+      if (existing.success && existing.shareId) {
+        this.notice(`Already shared: ${shareUrl(this.session.baseURL, existing.shareId)}`);
+        this.notice('Use /share refresh to rotate the link, or /share revoke to delete it.');
+        this.tui.requestRender();
+        return;
+      }
+      const created = await createShareLink(this.session.client, id, {
+        targetMessageId: this.parentMessageId ?? undefined,
+      });
+      this.notice(`Shared: ${shareUrl(this.session.baseURL, created.shareId)}`);
+      this.notice(
+        'Anonymous viewing also needs ALLOW_SHARED_LINKS_PUBLIC=true on the server; ' +
+          'otherwise only signed-in users with access can open it.',
+      );
+    } catch (error) {
+      if (httpStatus(error) === 403) {
+        this.notice('Your role lacks permission to create share links.');
+      } else {
+        this.notice(`Share failed: ${this.errorText(error)}`);
+      }
+    }
+    this.tui.requestRender();
+  }
+
+  private async shareList(): Promise<void> {
+    try {
+      const { links } = await listShareLinks(this.session.client, { pageSize: 25 });
+      if (links.length === 0) {
+        this.notice('You have no share links.');
+        this.tui.requestRender();
+        return;
+      }
+      const chosen = await this.selectFromList<string>(
+        'Your share links (Enter to print the URL)',
+        links.map((link) => ({
+          value: link.shareId,
+          label: link.title || link.conversationId,
+          description: shareUrl(this.session.baseURL, link.shareId),
+          data: link.shareId,
+        })),
+      );
+      if (chosen) {
+        this.notice(shareUrl(this.session.baseURL, chosen));
+      }
+    } catch (error) {
+      this.notice(`Failed to list share links: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async shareRevoke(): Promise<void> {
+    try {
+      const { links } = await listShareLinks(this.session.client, { pageSize: 25 });
+      if (links.length === 0) {
+        this.notice('You have no share links to revoke.');
+        this.tui.requestRender();
+        return;
+      }
+      const shareId = await this.selectFromList<string>(
+        'Revoke which share link?',
+        links.map((link) => ({
+          value: link.shareId,
+          label: link.title || link.conversationId,
+          description: shareUrl(this.session.baseURL, link.shareId),
+          data: link.shareId,
+        })),
+      );
+      if (!shareId) {
+        return;
+      }
+      const ok = await this.confirm('Revoke this share link? Its public URL will stop working.', {
+        danger: true,
+      });
+      if (!ok) {
+        this.notice('Revoke cancelled.');
+        this.tui.requestRender();
+        return;
+      }
+      await deleteShareLink(this.session.client, shareId);
+      this.notice('Share link revoked.');
+    } catch (error) {
+      this.notice(`Revoke failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async shareRefresh(): Promise<void> {
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    try {
+      const existing = await getShareLink(this.session.client, id);
+      if (!existing.success || !existing.shareId) {
+        this.notice('This conversation has no share link yet — use /share to create one.');
+        this.tui.requestRender();
+        return;
+      }
+      const rotated = await updateShareLink(this.session.client, existing.shareId, {
+        targetMessageId: this.parentMessageId ?? undefined,
+      });
+      this.notice('Refreshed the share link — the OLD URL is now invalid.');
+      this.notice(`New URL: ${shareUrl(this.session.baseURL, rotated.shareId)}`);
+    } catch (error) {
+      this.notice(`Refresh failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async search(args: string): Promise<void> {
+    const trimmed = args.trim();
+    if (trimmed === '') {
+      this.notice('Usage: /search <query>  ·  /search messages <query>');
+      this.tui.requestRender();
+      return;
+    }
+    const enabled = await searchEnabled(this.session.client).catch(() => false);
+    if (!enabled) {
+      this.notice('Search is disabled on this backend (SEARCH / ClickHouse off).');
+      this.tui.requestRender();
+      return;
+    }
+    const tokens = trimmed.split(/\s+/);
+    if (tokens[0] === 'messages') {
+      await this.searchMessagesFlow(tokens.slice(1).join(' ').trim());
+      return;
+    }
+    await this.searchConvosFlow(trimmed);
+  }
+
+  private async searchConvosFlow(query: string): Promise<void> {
+    if (query === '') {
+      this.notice('Provide a search query.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const { conversations } = await searchConversations(this.session.client, query);
+      if (conversations.length === 0) {
+        this.notice(`No conversations match "${query}".`);
+        this.tui.requestRender();
+        return;
+      }
+      const id = await this.selectFromList<string>(
+        `Conversation search: "${query}"`,
+        conversations.map((convo) => ({
+          value: convo.conversationId ?? '',
+          label: convo.title ?? '(untitled)',
+          description: convo.endpoint ?? undefined,
+          data: convo.conversationId ?? '',
+        })),
+      );
+      if (id) {
+        void this.resumeConversation(id);
+      }
+    } catch (error) {
+      this.notice(`Search failed: ${this.errorText(error)}`);
+      this.tui.requestRender();
+    }
+  }
+
+  private async searchMessagesFlow(query: string): Promise<void> {
+    if (query === '') {
+      this.notice('Provide a search query.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const { messages } = await searchMessages(this.session.client, query);
+      if (messages.length === 0) {
+        this.notice(`No messages match "${query}".`);
+        this.tui.requestRender();
+        return;
+      }
+      const conversationId = await this.selectFromList<string>(
+        `Message search: "${query}" (${messages.length} hits)`,
+        messages.map((hit) => ({
+          value: hit.messageId,
+          label: this.messageHitLabel(hit),
+          description: hit.title ?? hit.conversationId ?? undefined,
+          data: hit.conversationId ?? '',
+        })),
+      );
+      if (conversationId) {
+        void this.resumeConversation(conversationId);
+      }
+    } catch (error) {
+      this.notice(`Search failed: ${this.errorText(error)}`);
+      this.tui.requestRender();
+    }
+  }
+
+  private messageHitLabel(hit: MessageSearchHit): string {
+    const who = hit.isCreatedByUser ? 'you' : 'assistant';
+    const text = (hit.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    return `[${who}] ${text || '(no text)'}`;
+  }
+
+  private async exportActive(args: string): Promise<void> {
+    const id = this.requireActive();
+    if (!id) {
+      return;
+    }
+    try {
+      const [convo, messages] = await Promise.all([
+        getConversation(this.session.client, id),
+        getMessages(this.session.client, id),
+      ]);
+      const doc = serializeConversation(convo, messages);
+      const path = this.resolveExportPath(args.trim(), convo);
+      writeFileSync(path, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+      this.notice(
+        `Exported ${messages.length} messages to ${path} (re-import: librecode import ${path}).`,
+      );
+    } catch (error) {
+      this.notice(`Export failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private resolveExportPath(arg: string, convo: TConversation): string {
+    if (arg) {
+      return resolve(arg);
+    }
+    const slug =
+      (convo.title ?? convo.conversationId ?? 'conversation')
+        .replace(/[^a-z0-9]+/gi, '-')
+        .replace(/^-+|-+$/g, '')
+        .toLowerCase() || 'conversation';
+    return resolve(process.cwd(), `${slug}.json`);
   }
 
   // --- resubmits ---------------------------------------------------------
@@ -1169,6 +1895,7 @@ export class App {
   }
 
   private setTitle(title: string | null): void {
+    this.currentTitle = title;
     this.headerContainer.clear();
     const label = title ? cyan(title) : gray('(new conversation)');
     this.headerContainer.addChild(new Text(label, 1, 0));

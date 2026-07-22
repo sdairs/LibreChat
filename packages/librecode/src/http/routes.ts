@@ -10,10 +10,29 @@ export const routes = {
   models: '/api/models',
   convos: '/api/convos',
   convoById: (id: string): string => `/api/convos/${encodeURIComponent(id)}`,
+  convosArchive: '/api/convos/archive',
+  convosPin: '/api/convos/pin',
+  convosUpdate: '/api/convos/update',
+  convosAll: '/api/convos/all',
+  convosFork: '/api/convos/fork',
+  convosDuplicate: '/api/convos/duplicate',
+  convosImport: '/api/convos/import',
   genTitle: (conversationId: string): string =>
     `/api/convos/gen_title/${encodeURIComponent(conversationId)}`,
   messages: (conversationId: string): string =>
     `/api/messages/${encodeURIComponent(conversationId)}`,
+  messagesSearch: (query: string): string => `/api/messages?search=${encodeURIComponent(query)}`,
+  searchEnable: '/api/search/enable',
+  tags: '/api/tags',
+  tagByName: (tag: string): string => `/api/tags/${encodeURIComponent(tag)}`,
+  tagsForConvo: (conversationId: string): string =>
+    `/api/tags/convo/${encodeURIComponent(conversationId)}`,
+  share: '/api/share',
+  shareByConvo: (conversationId: string): string =>
+    `/api/share/${encodeURIComponent(conversationId)}`,
+  shareLinkForConvo: (conversationId: string): string =>
+    `/api/share/link/${encodeURIComponent(conversationId)}`,
+  shareById: (shareId: string): string => `/api/share/${encodeURIComponent(shareId)}`,
   keys: '/api/keys',
   keyByName: (name: string): string => `/api/keys/${encodeURIComponent(name)}`,
   keyQuery: (name: string): string => `/api/keys?name=${encodeURIComponent(name)}`,

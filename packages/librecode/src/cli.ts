@@ -9,6 +9,7 @@ import {
   authTokensRevoke,
 } from './commands/auth.js';
 import { profileAdd, profileList, profileRemove, profileUse } from './commands/profile.js';
+import { importCommand, exportCommand } from './commands/transfer.js';
 import { parseArgs, stringFlag } from './args.js';
 import { startTui } from './tui/index.js';
 
@@ -33,6 +34,10 @@ const HELP = [
   '  profile list                                       list profiles',
   '  profile use <name>                                 set the default profile',
   '  profile remove <name>                              remove a profile',
+  '',
+  'Conversations:',
+  '  import <file.json>                                 import a conversation export',
+  '  export [conversationId] [--out <path>]             export a conversation to JSON',
   '',
   'Global:',
   '  --profile <name>                                   select a profile for a command',
@@ -97,6 +102,14 @@ const main = async (): Promise<void> => {
   }
   if (command === 'profile') {
     runProfile(args);
+    return;
+  }
+  if (command === 'import') {
+    await importCommand(args.positionals[1] ?? '', { profileName });
+    return;
+  }
+  if (command === 'export') {
+    await exportCommand(args.positionals[1], { profileName, out: stringFlag(args, 'out') });
     return;
   }
   if (command === 'help' || stringFlag(args, 'help') !== undefined || args.flags.has('help')) {

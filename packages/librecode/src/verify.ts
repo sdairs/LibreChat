@@ -1,4 +1,6 @@
 import {
+  Constants,
+  ForkOptions,
   Permissions,
   SteerEvents,
   EModelEndpoint,
@@ -21,7 +23,33 @@ import type { Session } from './session.js';
 
 import { resolveDefaultSelection, selectionForAgent, modelSelectEnabled } from './tui/selection.js';
 import { checkUserKey, putUserKey, deleteUserKey, chatKeyValue } from './keys/service.js';
-import { getMessages, listConversations } from './conversations/service.js';
+import {
+  getMessages,
+  getConversation,
+  listConversations,
+  archiveConversation,
+  pinConversation,
+  renameConversation,
+  deleteConversation,
+  forkConversation,
+  duplicateConversation,
+  searchEnabled,
+  searchConversations,
+  searchMessages,
+  importConversationFile,
+  serializeConversation,
+} from './conversations/service.js';
+import { setConversationTags } from './tags/service.js';
+import {
+  createShareLink,
+  getShareLink,
+  updateShareLink,
+  deleteShareLink,
+  shareUrl,
+} from './share/service.js';
+import { Picker, TogglePicker, ConfirmPrompt } from './tui/picker.js';
+import { selectListTheme, settingsListTheme } from './tui/theme.js';
+import { createHttpClient, httpStatus } from './http/client.js';
 import { listPresets, savePreset, deletePreset } from './presets/service.js';
 import {
   abortGeneration,
@@ -49,6 +77,7 @@ import { AssistantModel } from './tui/model.js';
 
 import type { ToolPart, ToolCompletedData } from './tui/model.js';
 import type { StepEventData, RunStepData } from './stream/events.js';
+import type { ToggleRow } from './tui/picker.js';
 
 const ENDPOINT = 'openAI';
 const MODEL = 'gpt-4o-mini';
@@ -60,6 +89,7 @@ interface StepResult {
 }
 
 const results: StepResult[] = [];
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const write = (text: string): void => void process.stdout.write(text);
 const heading = (text: string): void => write(`\n\x1b[1m${text}\x1b[0m\n`);
 const record = (name: string, pass: boolean, detail: string): void => {
@@ -1332,6 +1362,452 @@ const verifySteerCancel = async (session: Session): Promise<void> => {
   }
 };
 
+// --- M4: conversation management (live, self-cleaning) ----------------------
+
+const sendTurn = async (
+  session: Session,
+  opts: Parameters<typeof startGeneration>[1],
+): Promise<string> => {
+  const start = await startGeneration(session.client, opts);
+  await streamRun(session, start.streamId);
+  return start.conversationId;
+};
+
+const cleanup = async (session: Session, ids: string[]): Promise<void> => {
+  for (const id of ids) {
+    await deleteConversation(session.client, id).catch(() => undefined);
+  }
+};
+
+const verifyMutations = async (session: Session): Promise<void> => {
+  heading('19 — mutations: rename / archive / pin / tags / delete (GET readback)');
+  let cid = '';
+  try {
+    cid = await sendTurn(session, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: 'Reply with exactly the word: fixture',
+      conversationId: null,
+    });
+
+    const newTitle = `librecode-m4-${Date.now()}`;
+    await renameConversation(session.client, cid, newTitle);
+    const afterRename = await getConversation(session.client, cid);
+    record('mutate.rename', afterRename.title === newTitle, `title="${afterRename.title}"`);
+
+    await archiveConversation(session.client, cid, true);
+    const archivedList = await listConversations(session.client, { isArchived: true, limit: 50 });
+    const defaultList = await listConversations(session.client, { limit: 50 });
+    const inArchived = archivedList.conversations.some((c) => c.conversationId === cid);
+    const inDefault = defaultList.conversations.some((c) => c.conversationId === cid);
+    record(
+      'mutate.archive',
+      inArchived && !inDefault,
+      `inArchivedList=${inArchived} inDefaultList=${inDefault}`,
+    );
+    await archiveConversation(session.client, cid, false);
+
+    const pinned = await pinConversation(session.client, cid, true);
+    record('mutate.pin', pinned.pinned === true, `pinned=${pinned.pinned}`);
+    await pinConversation(session.client, cid, false);
+
+    const setA = await setConversationTags(session.client, cid, ['alpha', 'beta']);
+    const readA = new Set((await getConversation(session.client, cid)).tags ?? []);
+    const setB = await setConversationTags(session.client, cid, ['gamma']);
+    const readB = new Set((await getConversation(session.client, cid)).tags ?? []);
+    record(
+      'mutate.tagsReplace',
+      readA.has('alpha') && readA.has('beta') && readB.has('gamma') && !readB.has('alpha'),
+      `afterSet1=[${[...readA].join(',')}] afterReplace=[${[...readB].join(',')}] resp1=[${setA.join(',')}] resp2=[${setB.join(',')}]`,
+    );
+
+    await deleteConversation(session.client, cid);
+    const missing = await getConversation(session.client, cid).then(
+      () => false,
+      () => true,
+    );
+    const afterDelete = await listConversations(session.client, { limit: 50 });
+    const goneFromList = !afterDelete.conversations.some((c) => c.conversationId === cid);
+    record(
+      'mutate.delete',
+      missing && goneFromList,
+      `getConvo404=${missing} goneFromList=${goneFromList}`,
+    );
+    cid = '';
+  } catch (error) {
+    record('mutate', false, msg(error));
+  } finally {
+    await cleanup(session, cid ? [cid] : []);
+  }
+};
+
+const verifyForkDuplicate = async (session: Session): Promise<void> => {
+  heading('20 — fork (3 options) + duplicate (branch/count expectations)');
+  const created: string[] = [];
+  try {
+    const cid = await sendTurn(session, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: 'Reply with exactly the word: A',
+      conversationId: null,
+    });
+    created.push(cid);
+
+    const first = await getMessages(session.client, cid);
+    const user1 = first.find((m) => m.isCreatedByUser);
+    const resp1 = first.find((m) => !m.isCreatedByUser);
+    if (!user1 || !resp1) {
+      record('fork.options', false, 'fixture missing first turn');
+      return;
+    }
+
+    // Regenerate → assistant sibling under user1 (creates a branch).
+    await sendTurn(session, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: 'Reply with exactly the word: A',
+      conversationId: cid,
+      parentMessageId: user1.parentMessageId ?? undefined,
+      overrideParentMessageId: user1.messageId,
+      responseMessageId: `${resp1.messageId}_`,
+      isRegenerate: true,
+    });
+
+    // Follow-up from the active leaf (the regenerated sibling).
+    const leafParent = resolveParentMessageId(await getMessages(session.client, cid));
+    await sendTurn(session, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: 'Reply with exactly the word: B',
+      conversationId: cid,
+      parentMessageId: leafParent ?? undefined,
+    });
+
+    const finalMessages = await getMessages(session.client, cid);
+    const branch = activeBranch(finalMessages);
+    const leafId = resolveParentMessageId(finalMessages) ?? '';
+
+    const forkOnce = async (
+      option: ForkOptions,
+    ): Promise<{ total: number; newId: string; freshIds: boolean }> => {
+      const forked = await forkConversation(session.client, {
+        conversationId: cid,
+        messageId: leafId,
+        option,
+      });
+      const newId = forked.conversation.conversationId ?? '';
+      created.push(newId);
+      const freshIds = forked.messages.every(
+        (m) => !finalMessages.some((o) => o.messageId === m.messageId),
+      );
+      return { total: forked.messages.length, newId, freshIds };
+    };
+
+    const direct = await forkOnce(ForkOptions.DIRECT_PATH);
+    const branches = await forkOnce(ForkOptions.INCLUDE_BRANCHES);
+    const level = await forkOnce(ForkOptions.TARGET_LEVEL);
+
+    const distinct = new Set([cid, direct.newId, branches.newId, level.newId]).size === 4;
+    record(
+      'fork.options',
+      direct.total === branch.length &&
+        branches.total >= direct.total &&
+        level.total >= direct.total &&
+        direct.freshIds &&
+        distinct,
+      `branchLen=${branch.length} directPath=${direct.total} includeBranches=${branches.total} targetLevel=${level.total} freshIds=${direct.freshIds} distinctConvos=${distinct}`,
+    );
+
+    const split = await forkConversation(session.client, {
+      conversationId: cid,
+      messageId: leafId,
+      option: ForkOptions.TARGET_LEVEL,
+      splitAtTarget: true,
+      latestMessageId: leafId,
+    });
+    created.push(split.conversation.conversationId ?? '');
+    record(
+      'fork.splitAtTarget',
+      split.conversation.conversationId !== cid && split.messages.length > 0,
+      `newConvo=${split.conversation.conversationId !== cid} messages=${split.messages.length}`,
+    );
+
+    const dup = await duplicateConversation(session.client, cid);
+    created.push(dup.conversation.conversationId ?? '');
+    record(
+      'duplicate.clone',
+      dup.conversation.conversationId !== cid && dup.messages.length === finalMessages.length,
+      `newConvo=${dup.conversation.conversationId !== cid} dupMsgs=${dup.messages.length} origMsgs=${finalMessages.length}`,
+    );
+  } catch (error) {
+    if (httpStatus(error) === 429) {
+      record(
+        'fork.options',
+        false,
+        'hit the 7/min fork+duplicate rate budget — rerun after a minute',
+      );
+    } else {
+      record('fork.options', false, msg(error));
+    }
+  } finally {
+    await cleanup(
+      session,
+      created.filter((id) => id !== ''),
+    );
+  }
+};
+
+const verifyShare = async (session: Session): Promise<void> => {
+  heading('21 — share: create → anon GET → PATCH rotation → delete');
+  let cid = '';
+  try {
+    cid = await sendTurn(session, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: 'Reply with exactly the word: shared',
+      conversationId: null,
+    });
+    const leaf = resolveParentMessageId(await getMessages(session.client, cid)) ?? undefined;
+
+    const created = await createShareLink(session.client, cid, { targetMessageId: leaf });
+    const url = shareUrl(session.baseURL, created.shareId);
+    record('share.create', Boolean(created.shareId), `shareId=${created.shareId} url=${url}`);
+
+    // Anonymous public fetch — record whatever THIS backend does (env-dependent).
+    const anon = createHttpClient(session.baseURL);
+    const anonResult = await anon
+      .get<{ shareId: string; messages: unknown[] }>(`/api/share/${created.shareId}`)
+      .then((data) => ({ ok: true, status: 200, messages: data.messages?.length ?? 0 }))
+      .catch((error) => ({ ok: false, status: httpStatus(error) ?? 0, messages: 0 }));
+    record(
+      'share.anonGet',
+      anonResult.status === 200 || anonResult.status === 401,
+      `anonymous GET → status=${anonResult.status} messages=${anonResult.messages} (200=public open; 401=ALLOW_SHARED_LINKS_PUBLIC off)`,
+    );
+
+    const rotated = await updateShareLink(session.client, created.shareId, {
+      targetMessageId: leaf,
+    });
+    const link = await getShareLink(session.client, cid);
+    record(
+      'share.rotate',
+      rotated.shareId !== created.shareId && link.shareId === rotated.shareId,
+      `oldId=${created.shareId} newId=${rotated.shareId} rotated=${rotated.shareId !== created.shareId} linkTracksNew=${link.shareId === rotated.shareId}`,
+    );
+
+    const del = await deleteShareLink(session.client, rotated.shareId);
+    const after = await getShareLink(session.client, cid);
+    record(
+      'share.delete',
+      del.success === true && after.success === false,
+      `delete.success=${del.success} linkAfter.success=${after.success}`,
+    );
+  } catch (error) {
+    record('share', false, msg(error));
+  } finally {
+    await cleanup(session, cid ? [cid] : []);
+  }
+};
+
+const verifyImportExport = async (session: Session): Promise<void> => {
+  heading('22 — import → export → re-import round-trip (ids regenerated)');
+  const created: string[] = [];
+  try {
+    const token = `import${Date.now().toString(36)}`;
+    const title = `Imported ${token}`;
+    const built = {
+      conversationId: `fixture-${token}`,
+      endpoint: ENDPOINT,
+      title,
+      recursive: false,
+      messages: [
+        {
+          messageId: 'fixture-m1',
+          parentMessageId: Constants.NO_PARENT,
+          text: `hello ${token}`,
+          sender: 'User',
+          isCreatedByUser: true,
+        },
+        {
+          messageId: 'fixture-m2',
+          parentMessageId: 'fixture-m1',
+          text: `reply ${token}`,
+          sender: 'GPT',
+          isCreatedByUser: false,
+        },
+      ],
+    };
+
+    await importConversationFile(
+      session.baseURL,
+      session.token,
+      'fixture.json',
+      JSON.stringify(built),
+    );
+    const firstId = await findByTitle(session, title, []);
+    if (!firstId) {
+      record('import.roundtrip', false, 'imported conversation not found in list');
+      return;
+    }
+    created.push(firstId);
+    const importedMsgs = await getMessages(session.client, firstId);
+    const idsRegenerated =
+      firstId !== built.conversationId && !importedMsgs.some((m) => m.messageId === 'fixture-m1');
+    const textPreserved = importedMsgs.some((m) => (m.text ?? '').includes(token));
+
+    // Export the imported convo, then re-import the export.
+    const convo = await getConversation(session.client, firstId);
+    const doc = serializeConversation(convo, importedMsgs);
+    await importConversationFile(
+      session.baseURL,
+      session.token,
+      'export.json',
+      JSON.stringify(doc),
+    );
+    const secondId = await findByTitle(session, title, [firstId]);
+    if (secondId) {
+      created.push(secondId);
+    }
+
+    record(
+      'import.roundtrip',
+      idsRegenerated && textPreserved && Boolean(secondId) && secondId !== firstId,
+      `firstImportId=${firstId} (≠ built ${idsRegenerated}) textPreserved=${textPreserved} reimportId=${secondId} (≠ first ${secondId !== firstId})`,
+    );
+  } catch (error) {
+    record('import.roundtrip', false, msg(error));
+  } finally {
+    await cleanup(session, created);
+  }
+};
+
+const findByTitle = async (session: Session, title: string, exclude: string[]): Promise<string> => {
+  const { conversations } = await listConversations(session.client, {
+    limit: 50,
+    sortBy: 'updatedAt',
+    sortDirection: 'desc',
+  });
+  const match = conversations.find(
+    (c) => c.title === title && !exclude.includes(c.conversationId ?? ''),
+  );
+  return match?.conversationId ?? '';
+};
+
+const verifySearch = async (session: Session): Promise<void> => {
+  heading('23 — search: seed a token, find via convo + message search (indexing retry)');
+  let cid = '';
+  try {
+    const enabled = await searchEnabled(session.client);
+    if (!enabled) {
+      record('search.enabled', false, 'GET /api/search/enable returned false');
+      return;
+    }
+    const token = `zqx${Date.now().toString(36)}`;
+    const fixtureTitle = `Fixture ${token}`;
+    cid = await sendTurn(session, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: `Please remember the codeword ${token} and reply with exactly: ok`,
+      conversationId: null,
+    });
+
+    // Re-apply the title inside the loop: async gen_title fires shortly after
+    // creation and would otherwise overwrite our fixture title before search runs.
+    let convoHit = false;
+    let messageHit = false;
+    for (let attempt = 0; attempt < 12 && !(convoHit && messageHit); attempt += 1) {
+      await renameConversation(session.client, cid, fixtureTitle);
+      await delay(1500);
+      if (!convoHit) {
+        const { conversations } = await searchConversations(session.client, token);
+        convoHit = conversations.some((c) => c.conversationId === cid);
+      }
+      if (!messageHit) {
+        const { messages } = await searchMessages(session.client, token);
+        messageHit = messages.some((m) => m.conversationId === cid);
+      }
+    }
+    record(
+      'search.convoAndMessage',
+      convoHit && messageHit,
+      `token=${token} convoSearchHit=${convoHit} messageSearchHit=${messageHit}`,
+    );
+  } catch (error) {
+    record('search.convoAndMessage', false, msg(error));
+  } finally {
+    await cleanup(session, cid ? [cid] : []);
+  }
+};
+
+const verifyManageUi = (): void => {
+  heading('24 — management UI components (headless render + real keystrokes)');
+
+  const toggles: { id: string; enabled: boolean }[] = [];
+  let toggleClosed = false;
+  const rows: ToggleRow[] = [
+    { id: 'work', label: 'work', enabled: false, available: true },
+    { id: 'personal', label: 'personal', enabled: true, available: true },
+  ];
+  const tp = new TogglePicker('Tags for this conversation', rows, settingsListTheme);
+  tp.onToggle = (id, enabled) => toggles.push({ id, enabled });
+  tp.onClose = () => {
+    toggleClosed = true;
+  };
+  const tpRender = tp.render(80).join('\n');
+  tp.handleInput(' ');
+  tp.handleInput('\x1b');
+  record(
+    'ui.tagToggle',
+    toggles.length >= 1 &&
+      toggles[0].id === 'work' &&
+      toggles[0].enabled === true &&
+      toggleClosed &&
+      /Tags for this conversation/.test(tpRender),
+    `toggles=${JSON.stringify(toggles)} closed=${toggleClosed} rendered=${tpRender.length > 0}`,
+  );
+
+  let confirmYes = false;
+  let cancelNo = false;
+  const cy = new ConfirmPrompt('Delete "fixture"?', { danger: true });
+  cy.onConfirm = () => {
+    confirmYes = true;
+  };
+  cy.onCancel = () => undefined;
+  const cyRender = cy.render(80).join('\n');
+  cy.handleInput('y');
+  const cn = new ConfirmPrompt('Delete "fixture"?');
+  cn.onConfirm = () => undefined;
+  cn.onCancel = () => {
+    cancelNo = true;
+  };
+  cn.handleInput('n');
+  record(
+    'ui.deleteConfirm',
+    confirmYes && cancelNo && /Delete "fixture"\?/.test(cyRender),
+    `y→confirm=${confirmYes} n→cancel=${cancelNo} rendersMessage=${/Delete "fixture"\?/.test(cyRender)}`,
+  );
+
+  let submitted = '';
+  const pk = new Picker<string>(
+    'Fork: which messages?',
+    [
+      { value: 'a', label: 'Alpha', data: 'a' },
+      { value: 'b', label: 'Beta', data: 'b' },
+    ],
+    selectListTheme,
+  );
+  pk.onSubmit = (item) => {
+    submitted = item.data;
+  };
+  const pkRender = pk.render(80).join('\n');
+  pk.handleInput('\r');
+  record(
+    'ui.pickerSelect',
+    submitted === 'a' && /Fork: which messages\?/.test(pkRender),
+    `submitted=${submitted} rendersTitle=${/Fork: which messages\?/.test(pkRender)}`,
+  );
+};
+
 const run = async (): Promise<void> => {
   const session = await resolveSession();
   write(`session: ${session.user?.email ?? '(unknown)'} @ ${session.baseURL}\n`);
@@ -1354,6 +1830,12 @@ const run = async (): Promise<void> => {
   await verifyReconnectApproval(session);
   await verifySteering(session);
   await verifySteerCancel(session);
+  await verifyMutations(session);
+  await verifyForkDuplicate(session);
+  await verifyShare(session);
+  await verifyImportExport(session);
+  await verifySearch(session);
+  verifyManageUi();
 };
 
 run()
