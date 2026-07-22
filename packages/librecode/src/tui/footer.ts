@@ -16,6 +16,7 @@ export interface FooterStatus {
   agentId?: string;
   spec?: string;
   temporary: boolean;
+  memoriesOff: boolean;
   streaming: boolean;
   spinnerFrame: number;
   totals: TokenTotals;
@@ -55,6 +56,9 @@ export class Footer implements Component {
 
     if (this.status.temporary) {
       segments.push('temp');
+    }
+    if (this.status.memoriesOff) {
+      segments.push('mem:off');
     }
     if (this.status.tools.length > 0) {
       segments.push(`tools:${this.status.tools.join(',')}`);

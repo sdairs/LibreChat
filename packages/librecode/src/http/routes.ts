@@ -63,6 +63,15 @@ export const routes = {
   agentsToolCalls: (conversationId: string): string =>
     `/api/agents/tools/calls?conversationId=${encodeURIComponent(conversationId)}`,
   toolAuth: (toolId: string): string => `/api/agents/tools/${encodeURIComponent(toolId)}/auth`,
+  prompts: '/api/prompts',
+  promptGroups: '/api/prompts/groups',
+  promptGroupById: (id: string): string => `/api/prompts/groups/${encodeURIComponent(id)}`,
+  promptGroupUse: (id: string): string => `/api/prompts/groups/${encodeURIComponent(id)}/use`,
+  categories: '/api/categories',
+  memories: '/api/memories',
+  memoryByKey: (key: string, agentId?: string): string =>
+    `/api/memories/${encodeURIComponent(key)}${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`,
+  memoryPreferences: '/api/memories/preferences',
   roleByName: (roleName: string): string => `/api/roles/${encodeURIComponent(roleName)}`,
   userPlugins: '/api/user/plugins',
   mcpTools: '/api/mcp/tools',

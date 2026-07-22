@@ -72,6 +72,8 @@ export interface CommandContext {
   export(args: string): void;
   attach(args: string): void;
   files(): void;
+  prompts(args: string): void;
+  memory(args: string): void;
 }
 
 export interface Command {
@@ -236,6 +238,18 @@ export const buildRegistry = (): Map<string, Command> => {
       name: 'files',
       description: 'Browse your uploaded files (download / delete)',
       run: (ctx) => ctx.files(),
+    },
+    {
+      name: 'prompts',
+      description: 'Insert from the prompt library (/prompts [search]; fills {{variables}})',
+      argumentHint: '[search]',
+      run: (ctx, args) => ctx.prompts(args),
+    },
+    {
+      name: 'memory',
+      description: 'Manage memories · /memory on|off toggles personalization',
+      argumentHint: '[on|off]',
+      run: (ctx, args) => ctx.memory(args),
     },
     {
       name: 'temp',

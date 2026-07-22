@@ -35,6 +35,7 @@ import type {
   TMessage,
   FileConfig,
   TAttachment,
+  TPromptGroup,
   TConversation,
   TPendingSteer,
   TConversationTag,
@@ -165,8 +166,20 @@ import {
   formatBytes,
   guessContentType,
 } from '../files/attach.js';
+import { listPromptGroups, resolvePromptText, recordPromptUsage } from '../prompts/service.js';
+import { detectVariables, extractPromptVariables, expandPromptText } from '../prompts/variables.js';
+import {
+  listMemories,
+  createMemory,
+  updateMemory,
+  deleteMemory,
+  setMemoryPreference,
+} from '../memories/service.js';
+import { applyMemoryArtifact } from '../memories/artifact.js';
 
 import type { AttachIntent } from '../files/attach.js';
+import type { PromptVariable } from '../prompts/variables.js';
+import type { MemoriesResult } from '../memories/service.js';
 
 const CTRL_C_WINDOW_MS = 2000;
 const SPINNER_INTERVAL_MS = 90;
@@ -251,6 +264,10 @@ export class App {
   private readonly downloadedAttachments = new Set<string>();
   private readonly announcedPendingAttachments = new Set<string>();
 
+  private promptGroupsCache: TPromptGroup[] = [];
+  private memoriesCache: MemoriesResult | null = null;
+  private memoriesOptedOut = false;
+
   private pendingAction: Agents.PendingAction | null = null;
   private readonly sessionAutoApprove = new Set<string>();
   private readonly queuedSteers = new Map<string, { text: string; position: number }>();
@@ -273,6 +290,7 @@ export class App {
       agentId: selection.agentId,
       spec: selection.spec,
       temporary: false,
+      memoriesOff: false,
       streaming: false,
       spinnerFrame: 0,
       totals: emptyTotals(),
@@ -284,6 +302,7 @@ export class App {
     this.toolsByConversation.set(NEW_CONVERSATION_KEY, this.toolsState);
     this.registry = buildRegistry();
     this.wireModelCompletions();
+    this.wirePromptCompletions();
     this.context = this.buildContext();
   }
 
@@ -338,6 +357,32 @@ export class App {
       export: (args) => void this.exportActive(args),
       attach: (args) => void this.attach(args),
       files: () => void this.showFilesManager(),
+      prompts: (args) => void this.showPromptsLibrary(args),
+      memory: (args) => void this.memoryCommand(args),
+    };
+  }
+
+  /**
+   * `/prompts <search>` argument completion, backed by a group-name cache
+   * prefetched at startup. pi-tui's slash-command autocomplete is a static
+   * `SlashCommand[]` built once, so dynamic per-prompt commands can't be
+   * injected cleanly; argument completion over the cached names is the flow
+   * pi-tui does support without hacks (same pattern as `/model` completions).
+   */
+  private wirePromptCompletions(): void {
+    const command = this.registry.get('prompts');
+    if (!command) {
+      return;
+    }
+    command.getArgumentCompletions = (prefix) => {
+      const lower = prefix.toLowerCase();
+      return this.promptGroupsCache
+        .filter((group) => group.name.toLowerCase().includes(lower))
+        .slice(0, 20)
+        .map((group) => ({
+          value: group.name,
+          label: group.command ? `${group.name} (/${group.command})` : group.name,
+        }));
     };
   }
 
@@ -363,7 +408,37 @@ export class App {
     if (options.resume) {
       void this.showResumePicker();
     }
+    void this.prefetchPromptGroups();
+    void this.loadMemoryPreference();
     this.tui.requestRender();
+  }
+
+  /** Best-effort warm cache for `/prompts` argument completion (gated, quiet). */
+  private async prefetchPromptGroups(): Promise<void> {
+    if (this.config.startupConfig.interface?.prompts === false) {
+      return;
+    }
+    try {
+      const page = await listPromptGroups(this.session.client, { limit: 100 });
+      this.promptGroupsCache = page.promptGroups;
+    } catch {
+      /* prompts may be permission-gated for this role — leave the cache empty */
+    }
+  }
+
+  /** Reflects the stored personalization opt-out in the status line at startup. */
+  private async loadMemoryPreference(): Promise<void> {
+    if (this.config.startupConfig.interface?.memories === false) {
+      return;
+    }
+    try {
+      const user = await getCurrentUser(this.session.client);
+      this.memoriesOptedOut = user.personalization?.memories === false;
+      this.status.memoriesOff = this.memoriesOptedOut;
+      this.tui.requestRender();
+    } catch {
+      /* best-effort */
+    }
   }
 
   private wireEditor(): void {
@@ -1780,7 +1855,17 @@ export class App {
   private async handleAttachment(attachment: TAttachment): Promise<void> {
     if (attachment.type === Tools.memory) {
       const memory = attachment[Tools.memory];
-      this.notice(`🧠 memory ${memory?.type ?? 'update'}: ${memory?.key ?? '(key)'}`);
+      const kind = memory?.type ?? 'update';
+      this.notice(`🧠 memory ${kind}: ${memory?.key ?? '(key)'}`);
+      if (memory && this.memoriesCache) {
+        const patched = applyMemoryArtifact({
+          memoryArtifact: memory,
+          currentData: this.memoriesCache,
+        });
+        if (patched) {
+          this.memoriesCache = patched;
+        }
+      }
       this.tui.requestRender();
       return;
     }
@@ -1831,6 +1916,379 @@ export class App {
     } catch (error) {
       this.downloadedAttachments.delete(file.file_id);
       this.notice(`Could not save attachment: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  // --- M5 part 2: prompts library ----------------------------------------
+
+  private promptsInterfaceEnabled(): boolean {
+    const prompts = this.config.startupConfig.interface?.prompts;
+    if (prompts === false) {
+      return false;
+    }
+    if (typeof prompts === 'object' && prompts.use === false) {
+      return false;
+    }
+    return true;
+  }
+
+  private async requirePrompts(): Promise<boolean> {
+    if (!this.promptsInterfaceEnabled()) {
+      this.notice('The prompt library is disabled by the server (interface.prompts).');
+      this.tui.requestRender();
+      return false;
+    }
+    const gating = await this.ensureGating();
+    if (!roleHasPermission(gating.role, PermissionTypes.PROMPTS, Permissions.USE)) {
+      this.notice('The prompt library needs the PROMPTS permission, which your role lacks.');
+      this.tui.requestRender();
+      return false;
+    }
+    return true;
+  }
+
+  private async showPromptsLibrary(args: string): Promise<void> {
+    if (!(await this.requirePrompts())) {
+      return;
+    }
+    const search = args.trim();
+    let cursor: string | undefined;
+    let loading = false;
+    const seen = new Set<string>();
+    const collected: PickerItem<TPromptGroup>[] = [];
+    const picker = new Picker<TPromptGroup>('Prompt library', [], selectListTheme);
+    picker.onCancel = () => this.restoreEditor();
+    picker.onSubmit = (item) => {
+      this.restoreEditor();
+      void this.usePromptGroup(item.data);
+    };
+
+    const loadPage = async (): Promise<void> => {
+      if (loading) {
+        return;
+      }
+      loading = true;
+      try {
+        const page = await listPromptGroups(this.session.client, {
+          limit: 25,
+          cursor,
+          name: search || undefined,
+        });
+        for (const group of page.promptGroups) {
+          const id = group._id ?? group.productionId ?? group.name;
+          if (seen.has(id)) {
+            continue;
+          }
+          seen.add(id);
+          collected.push({
+            value: id,
+            label: group.command ? `${group.name}  /${group.command}` : group.name,
+            description: group.oneliner || group.category || undefined,
+            data: group,
+          });
+        }
+        cursor = page.has_more ? (page.after ?? undefined) : undefined;
+        this.promptGroupsCache = collected.map((item) => item.data);
+        picker.setTitle(`Prompt library · ${collected.length} loaded`);
+        picker.setItems(collected, cursor ? 'Load more…' : null);
+        this.tui.requestRender();
+      } catch (error) {
+        this.restoreEditor();
+        this.notice(`Failed to list prompts: ${this.errorText(error)}`);
+      } finally {
+        loading = false;
+      }
+    };
+
+    picker.onLoadMore = () => void loadPage();
+    this.swapEditor(picker, picker);
+    await loadPage();
+    if (collected.length === 0) {
+      this.restoreEditor();
+      this.notice(search ? `No prompts match "${search}".` : 'No prompts in your library yet.');
+    }
+  }
+
+  private async usePromptGroup(group: TPromptGroup): Promise<void> {
+    let text: string | null;
+    try {
+      text = await resolvePromptText(this.session.client, group);
+    } catch (error) {
+      this.notice(`Could not load the prompt: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    if (!text) {
+      this.notice(`"${group.name}" has no production prompt to insert.`);
+      this.tui.requestRender();
+      return;
+    }
+
+    let finalText = text;
+    if (detectVariables(text)) {
+      const values = await this.collectPromptVariables(extractPromptVariables(text));
+      if (values === null) {
+        this.notice('Prompt insertion cancelled.');
+        this.tui.requestRender();
+        return;
+      }
+      finalText = expandPromptText(text, values);
+    }
+
+    this.insertIntoEditor(finalText);
+    this.notice(
+      `Inserted "${group.name}". Review/edit, then press Enter to send. ` +
+        'Special vars like {{current_date}} resolve server-side.',
+    );
+    const groupId = group._id ?? group.productionId;
+    if (groupId) {
+      void recordPromptUsage(this.session.client, groupId).catch(() => undefined);
+    }
+    this.tui.requestRender();
+  }
+
+  private async collectPromptVariables(
+    variables: PromptVariable[],
+  ): Promise<Map<string, string> | null> {
+    const values = new Map<string, string>();
+    for (const variable of variables) {
+      if (variable.options && variable.options.length > 0) {
+        const choice = await this.selectFromList<string>(
+          `Value for {{${variable.name}}}`,
+          variable.options.map((option) => ({ value: option, label: option, data: option })),
+        );
+        if (choice === null) {
+          return null;
+        }
+        values.set(variable.token, choice);
+        continue;
+      }
+      const entered = await this.promptForValue(`Value for {{${variable.name}}}`, {
+        hint: 'Enter to set this variable, Esc to cancel the insertion.',
+      });
+      if (entered === null) {
+        return null;
+      }
+      values.set(variable.token, entered);
+    }
+    return values;
+  }
+
+  private insertIntoEditor(text: string): void {
+    if (typeof this.editor.insertTextAtCursor === 'function') {
+      this.editor.insertTextAtCursor(text);
+      return;
+    }
+    const current = this.editor.getText();
+    this.editor.setText(current ? `${current}${text}` : text);
+  }
+
+  // --- M5 part 2: memories -----------------------------------------------
+
+  private async requireMemories(): Promise<boolean> {
+    if (this.config.startupConfig.interface?.memories === false) {
+      this.notice('Memories are disabled by the server (interface.memories).');
+      this.tui.requestRender();
+      return false;
+    }
+    const gating = await this.ensureGating();
+    if (!roleHasPermission(gating.role, PermissionTypes.MEMORIES, Permissions.USE)) {
+      this.notice('Memories need the MEMORIES permission, which your role lacks.');
+      this.tui.requestRender();
+      return false;
+    }
+    return true;
+  }
+
+  private async memoryCommand(args: string): Promise<void> {
+    const trimmed = args.trim().toLowerCase();
+    if (trimmed === 'on' || trimmed === 'off') {
+      await this.setMemoryOptOut(trimmed === 'off');
+      return;
+    }
+    if (trimmed !== '') {
+      this.notice('Usage: /memory (manager) · /memory on|off (personalization).');
+      this.tui.requestRender();
+      return;
+    }
+    await this.showMemoryManager();
+  }
+
+  private async setMemoryOptOut(off: boolean): Promise<void> {
+    if (!(await this.requireMemories())) {
+      return;
+    }
+    try {
+      const result = await setMemoryPreference(this.session.client, !off);
+      this.memoriesOptedOut = result.preferences.memories === false;
+      this.status.memoriesOff = this.memoriesOptedOut;
+      this.notice(
+        this.memoriesOptedOut
+          ? 'Memory personalization OFF — the model will not read or write your memories.'
+          : 'Memory personalization ON.',
+      );
+    } catch (error) {
+      this.notice(`Failed to update memory preference: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private memoryUsageLine(data: MemoriesResult): string {
+    if (data.tokenLimit && data.usagePercentage != null) {
+      const filled = Math.round((data.usagePercentage / 100) * 10);
+      const bar = `${'█'.repeat(filled)}${'░'.repeat(10 - filled)}`;
+      return `usage ${bar} ${data.usagePercentage}% (${data.totalTokens}/${data.tokenLimit} tokens)`;
+    }
+    return `${data.memories.length} memories · ${data.totalTokens} tokens · value cap ${data.charLimit} chars`;
+  }
+
+  private memoryPreview(memory: MemoriesResult['memories'][number]): string {
+    const value = memory.value.replace(/\s+/g, ' ').trim();
+    const preview = value.length > 60 ? `${value.slice(0, 60)}…` : value;
+    const tokens = memory.tokenCount != null ? ` · ${memory.tokenCount} tok` : '';
+    const partition = memory.agentId ? ` · agent:${memory.agentName ?? memory.agentId}` : '';
+    return `${preview}${tokens}${partition}`;
+  }
+
+  private async showMemoryManager(): Promise<void> {
+    if (!(await this.requireMemories())) {
+      return;
+    }
+    let data: MemoriesResult;
+    try {
+      data = await listMemories(this.session.client);
+    } catch (error) {
+      this.notice(`Failed to load memories: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    this.memoriesCache = data;
+    this.notice(this.memoryUsageLine(data));
+    if (this.memoriesOptedOut) {
+      this.notice('Personalization is OFF (/memory on to re-enable). Edits below still apply.');
+    }
+
+    const CREATE = '__new_memory__';
+    const items: PickerItem<string>[] = [
+      { value: CREATE, label: '＋ Create a new memory…', description: 'key + value', data: CREATE },
+      ...data.memories.map((memory) => ({
+        value: `${memory.agentId ?? ''}:${memory.key}`,
+        label: memory.key,
+        description: this.memoryPreview(memory),
+        data: `${memory.agentId ?? ''}:${memory.key}`,
+      })),
+    ];
+    const chosen = await this.selectFromList<string>('Your memories', items);
+    if (chosen === null) {
+      return;
+    }
+    if (chosen === CREATE) {
+      await this.createMemoryFlow(data);
+      return;
+    }
+    const memory = data.memories.find((m) => `${m.agentId ?? ''}:${m.key}` === chosen);
+    if (memory) {
+      await this.memoryActions(memory, data);
+    }
+  }
+
+  private async createMemoryFlow(data: MemoriesResult): Promise<void> {
+    const key = await this.promptForValue('New memory key', {
+      hint: 'A short label, up to 1000 chars. Esc to cancel.',
+    });
+    if (key === null || key.trim() === '') {
+      this.notice('Create cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    const value = await this.promptForValue(`Value for "${key.trim()}"`, {
+      hint: `The memory content, up to ${data.charLimit} chars. Esc to cancel.`,
+    });
+    if (value === null || value.trim() === '') {
+      this.notice('Create cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    if (value.length > data.charLimit) {
+      this.notice(`Value exceeds the ${data.charLimit}-char limit — shorten it and retry.`);
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const result = await createMemory(this.session.client, {
+        key: key.trim(),
+        value: value.trim(),
+      });
+      this.notice(`Created memory "${result.memory.key}".`);
+    } catch (error) {
+      if (httpStatus(error) === 409) {
+        this.notice(`A memory with key "${key.trim()}" already exists — edit it instead.`);
+      } else {
+        this.notice(`Create failed: ${this.errorText(error)}`);
+      }
+    }
+    this.tui.requestRender();
+  }
+
+  private async memoryActions(
+    memory: MemoriesResult['memories'][number],
+    data: MemoriesResult,
+  ): Promise<void> {
+    const action = await this.selectFromList<string>(`"${memory.key}"`, [
+      { value: 'edit', label: 'Edit value', data: 'edit' },
+      { value: 'delete', label: 'Delete', data: 'delete' },
+    ]);
+    if (action === 'edit') {
+      await this.editMemoryFlow(memory, data);
+      return;
+    }
+    if (action === 'delete') {
+      await this.deleteMemoryFlow(memory);
+    }
+  }
+
+  private async editMemoryFlow(
+    memory: MemoriesResult['memories'][number],
+    data: MemoriesResult,
+  ): Promise<void> {
+    const value = await this.promptForValue(`Edit "${memory.key}"`, {
+      initial: memory.value,
+      hint: `Up to ${data.charLimit} chars. Esc to cancel.`,
+    });
+    if (value === null || value.trim() === '') {
+      this.notice('Edit cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    if (value.length > data.charLimit) {
+      this.notice(`Value exceeds the ${data.charLimit}-char limit — shorten it and retry.`);
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      await updateMemory(this.session.client, memory.key, { value: value.trim() }, memory.agentId);
+      this.notice(`Updated memory "${memory.key}".`);
+    } catch (error) {
+      this.notice(`Update failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async deleteMemoryFlow(memory: MemoriesResult['memories'][number]): Promise<void> {
+    const ok = await this.confirm(`Delete memory "${memory.key}"? This cannot be undone.`, {
+      danger: true,
+    });
+    if (!ok) {
+      this.notice('Delete cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      await deleteMemory(this.session.client, memory.key, memory.agentId);
+      this.notice(`Deleted memory "${memory.key}".`);
+    } catch (error) {
+      this.notice(`Delete failed: ${this.errorText(error)}`);
     }
     this.tui.requestRender();
   }

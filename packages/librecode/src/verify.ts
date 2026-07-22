@@ -15,7 +15,13 @@ import {
   StepEvents,
 } from 'librechat-data-provider';
 
-import type { TAttachment } from 'librechat-data-provider';
+import type {
+  TAttachment,
+  TCreatePrompt,
+  TPromptGroup,
+  MemoryArtifact,
+} from 'librechat-data-provider';
+import type { MemoriesResult } from './memories/service.js';
 
 import type {
   Agents,
@@ -55,7 +61,7 @@ import {
   deleteShareLink,
   shareUrl,
 } from './share/service.js';
-import { Picker, TogglePicker, ConfirmPrompt } from './tui/picker.js';
+import { Picker, TogglePicker, ConfirmPrompt, PromptInput } from './tui/picker.js';
 import { selectListTheme, settingsListTheme } from './tui/theme.js';
 import { createHttpClient, httpStatus } from './http/client.js';
 import { listPresets, savePreset, deletePreset } from './presets/service.js';
@@ -69,7 +75,7 @@ import {
   cancelSteer,
 } from './chat/service.js';
 import { activeBranch, resolveParentMessageId } from './threading/leaf.js';
-import { deltaText, contentPartsText } from './stream/events.js';
+import { deltaText, contentPartsText, dispatchFrame } from './stream/events.js';
 import { AGENT_VIEW_PERMISSION, listAgents } from './agents/service.js';
 import { subscribeStream } from './stream/client.js';
 import { resolveSession } from './session.js';
@@ -87,6 +93,23 @@ import { probeImageDimensions } from './files/dimensions.js';
 import { downloadToDir } from './files/download.js';
 import { toMessageFile, attachIntentOptions } from './files/attach.js';
 import { renderCitations } from './files/citations.js';
+import {
+  listPromptGroups,
+  resolvePromptText,
+  recordPromptUsage,
+  createPromptGroup,
+  deletePromptGroup,
+  getPromptGroup,
+} from './prompts/service.js';
+import { detectVariables, extractPromptVariables, expandPromptText } from './prompts/variables.js';
+import {
+  listMemories,
+  createMemory,
+  updateMemory,
+  deleteMemory,
+  setMemoryPreference,
+} from './memories/service.js';
+import { applyMemoryArtifact } from './memories/artifact.js';
 
 import type { ToolPart, ToolCompletedData } from './tui/model.js';
 import type { StepEventData, RunStepData } from './stream/events.js';
@@ -145,6 +168,7 @@ interface HitlRunResult {
   tools: ToolPart[];
   pendingActions: Agents.PendingAction[];
   steerApplied: TSteerAppliedEvent[];
+  attachments: TAttachment[];
 }
 
 interface HitlRunOptions {
@@ -175,6 +199,7 @@ const streamRunHitl = async (
   let firstDeltaFired = false;
   const pendingActions: Agents.PendingAction[] = [];
   const steerApplied: TSteerAppliedEvent[] = [];
+  const attachments: TAttachment[] = [];
   const resumePromises: Promise<unknown>[] = [];
 
   const listener: StreamListener = {
@@ -183,6 +208,9 @@ const streamRunHitl = async (
       if (action) {
         handlePending(action);
       }
+    },
+    onAttachment: (attachment) => {
+      attachments.push(attachment);
     },
     onStepEvent: (name, data: StepEventData) => {
       if (name === ApprovalEvents.ON_PENDING_ACTION) {
@@ -267,7 +295,7 @@ const streamRunHitl = async (
   });
   await Promise.allSettled(resumePromises);
   const tools = model.parts.filter((part): part is ToolPart => part.kind === 'tool');
-  return { final, text, tools, pendingActions, steerApplied };
+  return { final, text, tools, pendingActions, steerApplied, attachments };
 };
 
 const approveAll = (action: Agents.PendingAction): HitlDecision => {
@@ -2101,6 +2129,344 @@ const verifyFilesUi = (): void => {
   );
 };
 
+// --- M5 part 2: prompts (pure variable expansion + UI render) ---------------
+
+const verifyPromptVariables = (): void => {
+  heading('30 — prompt variables (detect / extract / expand; special vars server-side)');
+
+  const text =
+    'Write a {{tone}} greeting for {{name}} in {{lang:en|fr}}, dated {{current_date}}. ' +
+    'Sign off to {{name}}.';
+  const detected = detectVariables(text);
+  const variables = extractPromptVariables(text);
+  const names = variables.map((v) => v.token);
+  const optionVar = variables.find((v) => v.name === 'lang');
+  record(
+    'prompts.detectExtract',
+    detected &&
+      names.length === 3 &&
+      names.includes('tone') &&
+      names.includes('name') &&
+      !names.some((n) => n.startsWith('current_date')) &&
+      optionVar?.options?.join('|') === 'en|fr',
+    `detected=${detected} vars=[${names.join(',')}] (current_date excluded) langOptions=${optionVar?.options?.join('|')}`,
+  );
+
+  const values = new Map<string, string>([
+    ['tone', 'formal'],
+    ['name', 'Ada'],
+    ['lang:en|fr', 'fr'],
+  ]);
+  const expanded = expandPromptText(text, values);
+  record(
+    'prompts.expandLeavesSpecial',
+    expanded.includes('formal greeting for Ada') &&
+      expanded.includes('in fr,') &&
+      expanded.includes('{{current_date}}') &&
+      expanded.includes('Sign off to Ada.') &&
+      !expanded.includes('{{tone}}') &&
+      !expanded.includes('{{name}}'),
+    `expanded="${expanded.slice(0, 90)}…" (special {{current_date}} left intact=${expanded.includes('{{current_date}}')})`,
+  );
+
+  const noVars = detectVariables('Only {{current_user}} at {{iso_datetime}} — all special.');
+  record('prompts.specialOnly', noVars === false, `special-only detectVariables=${noVars}`);
+
+  // Variable form + picker render headlessly (real keystrokes).
+  let submitted: string | null = null;
+  const input = new PromptInput('Value for {{tone}}', { hint: 'Enter to set' });
+  input.onSubmit = (value) => {
+    submitted = value;
+  };
+  const inputRender = input.render(80).join('\n');
+  input.handleInput('h');
+  input.handleInput('i');
+  input.handleInput('\r');
+  const picker = new Picker<TPromptGroup>(
+    'Prompt library',
+    [
+      {
+        value: 'g1',
+        label: 'Greeter  /greet',
+        description: 'a greeting',
+        data: {} as TPromptGroup,
+      },
+    ],
+    selectListTheme,
+  );
+  const pickerRender = picker.render(80).join('\n');
+  record(
+    'prompts.formRender',
+    submitted === 'hi' &&
+      /Value for \{\{tone\}\}/.test(inputRender) &&
+      /Prompt library/.test(pickerRender) &&
+      /Greeter/.test(pickerRender),
+    `formSubmit="${submitted}" formRendered=${inputRender.length > 0} pickerRendered=${pickerRender.length > 0}`,
+  );
+};
+
+// --- M5 part 2: prompts (live create → list → expand → use counter) ---------
+
+const verifyPromptsLive = async (session: Session): Promise<void> => {
+  heading('31 — prompts live: create → list/select → resolve+expand → use counter');
+  let groupId = '';
+  const token = `lc${Date.now().toString(36)}`;
+  const name = `LibreCode Verify ${token}`;
+  try {
+    const payload: TCreatePrompt = {
+      prompt: {
+        prompt: `Draft a {{tone}} note to {{recipient}} on {{current_date}}. Ref ${token}.`,
+        type: 'text',
+      },
+      group: { name, oneliner: 'verify fixture', command: `lcverify${token}` },
+    };
+    const created = await createPromptGroup(session.client, payload);
+    groupId = created.prompt.groupId;
+    const listedProd = created.group?.productionPrompt?.prompt ?? '';
+
+    // List + find by name filter (cursor-paginated route).
+    const page = await listPromptGroups(session.client, { limit: 25, name });
+    const found = page.promptGroups.find((g) => g._id === groupId || g.name === name);
+    const hasProduction = Boolean(found?.productionPrompt?.prompt);
+
+    // Resolve → detect → expand (leaving {{current_date}} for the server).
+    const promptText = found ? await resolvePromptText(session.client, found) : null;
+    const variables = promptText ? extractPromptVariables(promptText) : [];
+    const values = new Map<string, string>([
+      ['tone', 'brief'],
+      ['recipient', 'the team'],
+    ]);
+    const expanded = promptText ? expandPromptText(promptText, values) : '';
+    const expandOk =
+      expanded.includes('brief note to the team') &&
+      expanded.includes('{{current_date}}') &&
+      !expanded.includes('{{tone}}');
+
+    // Use counter increments numberOfGenerations (GET readback).
+    const before = (await getPromptGroup(session.client, groupId)).numberOfGenerations ?? 0;
+    const used = await recordPromptUsage(session.client, groupId);
+    const after = (await getPromptGroup(session.client, groupId)).numberOfGenerations ?? 0;
+
+    record(
+      'prompts.liveRoundtrip',
+      Boolean(found) &&
+        hasProduction &&
+        Boolean(listedProd) &&
+        variables.map((v) => v.token).join(',') === 'tone,recipient' &&
+        expandOk &&
+        used &&
+        after === before + 1,
+      `listed=${Boolean(found)} vars=[${variables.map((v) => v.token).join(',')}] expandLeavesSpecial=${expandOk} useCounter ${before}→${after}`,
+    );
+  } catch (error) {
+    record('prompts.liveRoundtrip', false, msg(error));
+  } finally {
+    if (groupId) {
+      await deletePromptGroup(session.client, groupId).catch(() => undefined);
+    }
+  }
+};
+
+// --- M5 part 2: memories (pure artifact cache-patch) ------------------------
+
+const baseMemories = (): MemoriesResult => ({
+  memories: [
+    { key: 'diet', value: 'vegetarian', tokenCount: 3, updated_at: '2026-01-01T00:00:00Z' },
+  ],
+  totalTokens: 3,
+  tokenLimit: 100,
+  charLimit: 10000,
+  usagePercentage: 3,
+});
+
+const verifyMemoryArtifact = (): void => {
+  heading('32 — memory artifact cache-patch (pure) + real-shape SSE dispatch');
+
+  const added = applyMemoryArtifact({
+    memoryArtifact: { type: 'update', key: 'city', value: 'Berlin', tokenCount: 2 },
+    currentData: baseMemories(),
+  });
+  const updated = applyMemoryArtifact({
+    memoryArtifact: { type: 'update', key: 'diet', value: 'vegan', tokenCount: 5 },
+    currentData: baseMemories(),
+  });
+  const removed = applyMemoryArtifact({
+    memoryArtifact: { type: 'delete', key: 'diet' },
+    currentData: baseMemories(),
+  });
+  const noop = applyMemoryArtifact({
+    memoryArtifact: { type: 'error', key: 'diet' },
+    currentData: baseMemories(),
+  });
+
+  record(
+    'memory.artifactPatch',
+    added?.memories.length === 2 &&
+      added?.totalTokens === 5 &&
+      updated?.memories.find((m) => m.key === 'diet')?.value === 'vegan' &&
+      updated?.totalTokens === 5 &&
+      removed?.memories.length === 0 &&
+      removed?.totalTokens === 0 &&
+      noop === undefined,
+    `add→len2/tok5=${added?.memories.length}/${added?.totalTokens} update→vegan/tok5=${updated?.memories.find((m) => m.key === 'diet')?.value}/${updated?.totalTokens} delete→len0/tok0=${removed?.memories.length}/${removed?.totalTokens} error→noop=${noop === undefined}`,
+  );
+
+  // Dispatch a real-shaped `attachment` SSE frame through dispatchFrame and
+  // patch a cache from the delivered payload — the App's onAttachment path.
+  let cache: MemoriesResult = baseMemories();
+  let noticeKey = '';
+  const artifact: MemoryArtifact = {
+    type: 'update',
+    key: 'language',
+    value: 'German',
+    tokenCount: 4,
+  };
+  const frameAttachment = {
+    type: Tools.memory,
+    messageId: 'm1',
+    toolCallId: 't1',
+    conversationId: 'c1',
+    [Tools.memory]: artifact,
+  } as TAttachment;
+  dispatchFrame(
+    { event: 'attachment', data: frameAttachment },
+    {
+      onAttachment: (attachment) => {
+        if (attachment.type === Tools.memory) {
+          const memory = attachment[Tools.memory];
+          if (memory) {
+            noticeKey = memory.key;
+            const patched = applyMemoryArtifact({ memoryArtifact: memory, currentData: cache });
+            if (patched) {
+              cache = patched;
+            }
+          }
+        }
+      },
+    },
+  );
+  record(
+    'memory.sseDispatch',
+    noticeKey === 'language' &&
+      cache.memories.some((m) => m.key === 'language' && m.value === 'German'),
+    `dispatched type:memory attachment → notice key="${noticeKey}" cachePatched=${cache.memories.some((m) => m.key === 'language')}`,
+  );
+};
+
+// --- M5 part 2: memories (live CRUD + preferences round-trip) ---------------
+
+const verifyMemoriesLive = async (session: Session): Promise<void> => {
+  heading('33 — memories live: create → list(charLimit) → edit → delete + preferences');
+  const key = `lc_verify_${Date.now().toString(36)}`;
+  let created = false;
+  try {
+    const initial = await listMemories(session.client);
+    const charLimitOk = typeof initial.charLimit === 'number' && initial.charLimit > 0;
+
+    await createMemory(session.client, { key, value: 'first value' });
+    created = true;
+    const afterCreate = await listMemories(session.client);
+    const listedCreate = afterCreate.memories.find((m) => m.key === key);
+
+    await updateMemory(session.client, key, { value: 'second value' });
+    const afterEdit = await listMemories(session.client);
+    const listedEdit = afterEdit.memories.find((m) => m.key === key);
+
+    await deleteMemory(session.client, key);
+    created = false;
+    const afterDelete = await listMemories(session.client);
+    const gone = !afterDelete.memories.some((m) => m.key === key);
+
+    record(
+      'memory.crud',
+      charLimitOk &&
+        listedCreate?.value === 'first value' &&
+        listedEdit?.value === 'second value' &&
+        gone,
+      `charLimit=${initial.charLimit} create="${listedCreate?.value}" edit="${listedEdit?.value}" deletedReadback=${gone}`,
+    );
+
+    // Preferences opt-out → readback via the persisted user record → restore ON.
+    const off = await setMemoryPreference(session.client, false);
+    const userAfterOff = await getCurrentUser(session.client);
+    const on = await setMemoryPreference(session.client, true);
+    const userAfterOn = await getCurrentUser(session.client);
+    record(
+      'memory.preferences',
+      off.preferences.memories === false &&
+        userAfterOff.personalization?.memories === false &&
+        on.preferences.memories === true &&
+        userAfterOn.personalization?.memories === true,
+      `off→pref=${off.preferences.memories}/user=${userAfterOff.personalization?.memories} on→pref=${on.preferences.memories}/user=${userAfterOn.personalization?.memories}`,
+    );
+  } catch (error) {
+    record('memory.crud', false, msg(error));
+  } finally {
+    if (created) {
+      await deleteMemory(session.client, key).catch(() => undefined);
+    }
+  }
+};
+
+// --- M5 part 2: memory in-stream write (live inline tool, HITL-approved) -----
+
+const verifyMemoryWriteLive = async (session: Session): Promise<void> => {
+  heading('34 — memory in-stream write (inline set_memory, HITL) → type:memory attachment');
+  const key = `favdrink_${Date.now().toString(36)}`;
+  let wrote = false;
+  try {
+    await setMemoryPreference(session.client, true).catch(() => undefined);
+    const state = createToolsState();
+    state.memory = true;
+    const ephemeralAgent = toEphemeralAgent(state);
+    const echo: ResumeContextEcho = { endpoint: ENDPOINT, model: MODEL, ephemeralAgent };
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text:
+        `You MUST call the set_memory tool exactly once to store a memory with key "${key}" ` +
+        'and value "espresso". Do not answer until you have stored it, then confirm in one short sentence.',
+      conversationId: null,
+      ephemeralAgent,
+    });
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      decide: approveAll,
+    });
+
+    const memAttachment = result.attachments.find((a) => a.type === Tools.memory);
+    const artifact = memAttachment?.[Tools.memory];
+    // Feed the REAL delivered artifact through the cache-patch, as the App does.
+    const cache: MemoriesResult = {
+      memories: [],
+      totalTokens: 0,
+      tokenLimit: null,
+      charLimit: 10000,
+      usagePercentage: null,
+    };
+    const patched = artifact
+      ? applyMemoryArtifact({ memoryArtifact: artifact, currentData: cache })
+      : undefined;
+    const cachePatched = Boolean(patched?.memories.some((m) => m.key === artifact?.key));
+
+    const after = await listMemories(session.client);
+    wrote = after.memories.some((m) => m.key === key);
+
+    record(
+      'memory.inStreamWrite',
+      Boolean(memAttachment) && cachePatched && wrote,
+      `pauses=${result.pendingActions.length} memoryAttachment=${Boolean(memAttachment)} artifactType=${artifact?.type} key=${artifact?.key} cachePatched=${cachePatched} storeReadback=${wrote}`,
+    );
+  } catch (error) {
+    record('memory.inStreamWrite', false, msg(error));
+  } finally {
+    if (wrote) {
+      await deleteMemory(session.client, key).catch(() => undefined);
+    }
+  }
+};
+
 const deleteFilesQuiet = async (session: Session, fileId: string): Promise<void> => {
   if (!fileId) {
     return;
@@ -2145,6 +2511,11 @@ const run = async (): Promise<void> => {
   await verifyFileSearch(session);
   await verifyFilesManager(session);
   verifyFilesUi();
+  verifyPromptVariables();
+  await verifyPromptsLive(session);
+  verifyMemoryArtifact();
+  await verifyMemoriesLive(session);
+  await verifyMemoryWriteLive(session);
 };
 
 run()
