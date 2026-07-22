@@ -206,6 +206,52 @@ export const keys = pgTable(
   ],
 ).enableRLS();
 
+/**
+ * Per-user personal access tokens (`lcp_` prefix). Account-scoped, session-equivalent credentials
+ * minted by the CLI. `key_hash` is hidden; `user_id` FK CASCADE. TTL swept on `expires_at`
+ * (nullable = non-expiring).
+ */
+export const personalAccessTokens = pgTable(
+  'personal_access_tokens',
+  {
+    id: pk(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    keyHash: text('key_hash').notNull(),
+    keyPrefix: text('key_prefix').notNull(),
+    lastUsedAt: tstz('last_used_at'),
+    expiresAt: tstz('expires_at'),
+    tenantId: tenantIdColumn(),
+    ...timestamps(),
+  },
+  (table) => [
+    index('personal_access_tokens_user_id_idx').on(table.userId),
+    index('personal_access_tokens_key_hash_idx').on(table.keyHash),
+    index('personal_access_tokens_expires_at_idx')
+      .on(table.expiresAt)
+      .where(sql`expires_at IS NOT NULL`),
+    tenantPolicy(),
+  ],
+).enableRLS();
+
+/**
+ * Non-sensitive `personal_access_tokens` columns for default reads. Opt-in reads name the hidden
+ * `key_hash` column explicitly.
+ */
+export const publicPersonalAccessTokensColumns = {
+  id: personalAccessTokens.id,
+  userId: personalAccessTokens.userId,
+  name: personalAccessTokens.name,
+  keyPrefix: personalAccessTokens.keyPrefix,
+  lastUsedAt: personalAccessTokens.lastUsedAt,
+  expiresAt: personalAccessTokens.expiresAt,
+  tenantId: personalAccessTokens.tenantId,
+  createdAt: personalAccessTokens.createdAt,
+  updatedAt: personalAccessTokens.updatedAt,
+} as const;
+
 /** Per-user token-credit balances. One row per user (upsert / ON CONFLICT target). */
 export const balances = pgTable(
   'balances',

@@ -18,6 +18,7 @@ jest.mock('~/server/middleware', () => {
   const pass = (req, res, next) => next();
   return {
     requireJwtAuth: pass,
+    sessionOnly: pass,
     canDeleteAccount: pass,
     configMiddleware: pass,
     verifyEmailLimiter: pass,

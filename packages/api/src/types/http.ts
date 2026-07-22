@@ -29,4 +29,6 @@ export type ServerRequest = Request<unknown, unknown, RequestBody> & {
   resolvedConversation?: Partial<TConversation> | null;
   /** Passport strategy that populated req.user for this request. */
   authStrategy?: string;
+  /** Id of the personal access token that authenticated this request (set by `patStrategy`). */
+  patId?: string;
 };

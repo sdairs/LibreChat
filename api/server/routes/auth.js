@@ -1,5 +1,9 @@
 const express = require('express');
-const { createSetBalanceConfig, forceRefreshCloudFrontAuthCookies } = require('@librechat/api');
+const {
+  createSetBalanceConfig,
+  forceRefreshCloudFrontAuthCookies,
+  createPatHandlers,
+} = require('@librechat/api');
 const {
   resetPasswordRequestController,
   resetPasswordController,
@@ -17,7 +21,13 @@ const {
 const { verify2FAWithTempToken } = require('~/server/controllers/auth/TwoFactorAuthController');
 const { logoutController } = require('~/server/controllers/auth/LogoutController');
 const { loginController } = require('~/server/controllers/auth/LoginController');
-const { findBalanceByUser, upsertBalanceFields } = require('~/models');
+const {
+  findBalanceByUser,
+  upsertBalanceFields,
+  createPat,
+  listPats,
+  deletePat,
+} = require('~/models');
 const { getAppConfig } = require('~/server/services/Config');
 const middleware = require('~/server/middleware');
 
@@ -26,6 +36,8 @@ const setBalanceConfig = createSetBalanceConfig({
   findBalanceByUser,
   upsertBalanceFields,
 });
+
+const patHandlers = createPatHandlers({ createPat, listPats, deletePat });
 
 const router = express.Router();
 const getCloudFrontAuthCookieRefreshResult = (req, res) => {
@@ -87,8 +99,8 @@ router.post(
   resetPasswordController,
 );
 
-router.post('/2fa/enable', middleware.requireJwtAuth, enable2FA);
-router.post('/2fa/verify', middleware.requireJwtAuth, verify2FA);
+router.post('/2fa/enable', middleware.requireJwtAuth, middleware.sessionOnly, enable2FA);
+router.post('/2fa/verify', middleware.requireJwtAuth, middleware.sessionOnly, verify2FA);
 router.post(
   '/2fa/verify-temp',
   middleware.setTwoFactorTempUser,
@@ -96,10 +108,21 @@ router.post(
   middleware.checkBan,
   verify2FAWithTempToken,
 );
-router.post('/2fa/confirm', middleware.requireJwtAuth, confirm2FA);
-router.post('/2fa/disable', middleware.requireJwtAuth, disable2FA);
-router.post('/2fa/backup/regenerate', middleware.requireJwtAuth, regenerateBackupCodes);
+router.post('/2fa/confirm', middleware.requireJwtAuth, middleware.sessionOnly, confirm2FA);
+router.post('/2fa/disable', middleware.requireJwtAuth, middleware.sessionOnly, disable2FA);
+router.post(
+  '/2fa/backup/regenerate',
+  middleware.requireJwtAuth,
+  middleware.sessionOnly,
+  regenerateBackupCodes,
+);
 
 router.get('/graph-token', middleware.requireJwtAuth, graphTokenController);
+
+/* Personal access tokens. Register `/pat/current` before `/pat/:id`. */
+router.post('/pat', middleware.requireJwtAuth, patHandlers.createPat);
+router.get('/pat', middleware.requireJwtAuth, middleware.sessionOnly, patHandlers.listPats);
+router.delete('/pat/current', middleware.requireJwtAuth, patHandlers.deleteCurrentPat);
+router.delete('/pat/:id', middleware.requireJwtAuth, middleware.sessionOnly, patHandlers.deletePat);
 
 module.exports = router;

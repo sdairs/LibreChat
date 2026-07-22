@@ -9,6 +9,12 @@ const mockResetPasswordController = jest.fn((req, res) => res.status(204).end())
 jest.mock('@librechat/api', () => ({
   createSetBalanceConfig: jest.fn(() => (req, res, next) => next()),
   forceRefreshCloudFrontAuthCookies: jest.fn(),
+  createPatHandlers: jest.fn(() => ({
+    createPat: (req, res) => res.status(204).end(),
+    listPats: (req, res) => res.status(204).end(),
+    deleteCurrentPat: (req, res) => res.status(204).end(),
+    deletePat: (req, res) => res.status(204).end(),
+  })),
 }));
 
 jest.mock('~/server/controllers/AuthController', () => ({
@@ -66,6 +72,7 @@ jest.mock('~/server/middleware', () => {
     resetPasswordSubmissionLimiter: (...args) => mockResetPasswordSubmissionLimiter(...args),
     validatePasswordReset: (...args) => mockValidatePasswordReset(...args),
     requireJwtAuth: pass,
+    sessionOnly: pass,
   };
 });
 

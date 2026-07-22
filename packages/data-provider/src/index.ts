@@ -4,6 +4,8 @@ export * from './bedrock';
 export * from './balance';
 export * from './config';
 export * from './file-config';
+/* personal access tokens */
+export * from './pat';
 /* messages  */
 export * from './messages';
 /* artifacts  */

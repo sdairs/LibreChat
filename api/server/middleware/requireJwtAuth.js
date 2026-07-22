@@ -2,6 +2,7 @@ const cookies = require('cookie');
 const jwt = require('jsonwebtoken');
 const passport = require('passport');
 const { logger } = require('@librechat/data-schemas');
+const { isPatBearer } = require('librechat-data-provider');
 const {
   isEnabled,
   tenantContextMiddleware,
@@ -37,6 +38,15 @@ const refreshCloudFrontCookies =
   maybeRefreshCloudFrontAuthCookiesMiddleware ?? ((_req, _res, next) => next());
 
 const getAuthStrategies = (req) => {
+  if (isPatBearer(req.headers.authorization)) {
+    return {
+      tokenProvider: undefined,
+      openidReuseEnabled: false,
+      openidJwtAvailable: false,
+      openIdReuseUserId: null,
+      strategies: ['pat'],
+    };
+  }
   const cookieHeader = req.headers.cookie;
   const parsedCookies = cookieHeader ? cookies.parse(cookieHeader) : {};
   const tokenProvider = parsedCookies.token_provider;

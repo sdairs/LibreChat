@@ -1,6 +1,6 @@
 # Fork Goals & Principles
 
-This is a personal hard fork of LibreChat. These goals govern all work; detailed plans live in `plans/datastack.md` and `plans/desktop.md`.
+This is a personal hard fork of LibreChat. These goals govern all work; detailed plans live in `plans/datastack.md`, `plans/desktop.md`, and `plans/cli.md`.
 
 ## Goals
 

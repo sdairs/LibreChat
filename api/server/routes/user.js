@@ -14,6 +14,7 @@ const {
   configMiddleware,
   canDeleteAccount,
   requireJwtAuth,
+  sessionOnly,
 } = require('~/server/middleware');
 
 const settings = require('./settings');
@@ -25,7 +26,14 @@ router.get('/', requireJwtAuth, getUserController);
 router.get('/terms', requireJwtAuth, getTermsStatusController);
 router.post('/terms/accept', requireJwtAuth, acceptTermsController);
 router.post('/plugins', requireJwtAuth, updateUserPluginsController);
-router.delete('/delete', requireJwtAuth, canDeleteAccount, configMiddleware, deleteUserController);
+router.delete(
+  '/delete',
+  requireJwtAuth,
+  sessionOnly,
+  canDeleteAccount,
+  configMiddleware,
+  deleteUserController,
+);
 router.post('/verify', verifyEmailSubmissionLimiter, verifyEmailController);
 router.post('/verify/resend', verifyEmailLimiter, resendVerificationController);
 
