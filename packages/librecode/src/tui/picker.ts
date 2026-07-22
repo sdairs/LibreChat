@@ -234,6 +234,52 @@ export class ConfirmPrompt extends Container implements Component {
   }
 }
 
+/** The pi-tui `Editor` surface {@link MultilineInput} drives, without dragging in TUI types. */
+export interface FocusableEditor extends Component {
+  focused: boolean;
+  setText(text: string): void;
+  getText(): string;
+  handleInput(data: string): void;
+  onSubmit?: (text: string) => void;
+}
+
+/**
+ * A modal multiline text field wrapping a pi-tui `Editor` (shift+Enter / Ctrl+J
+ * inserts a newline, Enter submits). Esc cancels before the editor sees it, so
+ * the editor's own key handling is otherwise untouched. Used for agent
+ * instructions and conversation starters.
+ */
+export class MultilineInput extends Container implements Component {
+  onSubmit?: (value: string) => void;
+  onCancel?: () => void;
+
+  constructor(
+    label: string,
+    private readonly editor: FocusableEditor,
+    options: { hint?: string; initial?: string } = {},
+  ) {
+    super();
+    this.editor.focused = true;
+    if (options.initial) {
+      this.editor.setText(options.initial);
+    }
+    this.editor.onSubmit = (text) => this.onSubmit?.(text);
+    this.addChild(new Text(cyan(label), 1, 0));
+    this.addChild(
+      new Text(gray(options.hint ?? 'shift+Enter newline · Enter submit · Esc cancel'), 1, 0),
+    );
+    this.addChild(this.editor);
+  }
+
+  handleInput(data: string): void {
+    if (matchesKey(data, Key.escape)) {
+      this.onCancel?.();
+      return;
+    }
+    this.editor.handleInput(data);
+  }
+}
+
 /** A single-line modal text prompt, optionally masked (user-provided keys) or prefilled. */
 export class PromptInput extends Container implements Component {
   private value = '';

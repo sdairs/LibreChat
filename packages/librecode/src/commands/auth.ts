@@ -15,7 +15,7 @@ import { requestLogin, verifyTwoFactorTemp } from '../auth/login.js';
 import { listPats, mintPat, revokeCurrentPat, revokePat } from '../auth/pat.js';
 import { createHttpClient, httpStatus } from '../http/client.js';
 import { DEFAULT_BASE_URL } from '../config/env.js';
-import { getCurrentUser } from '../user/service.js';
+import { getCurrentUser, getBalance } from '../user/service.js';
 import { createPrompter } from '../prompt.js';
 
 export interface AuthLoginOptions {
@@ -169,9 +169,26 @@ export const authStatus = async (options: AuthCommandOptions): Promise<void> => 
     const user = await getCurrentUser(client);
     out(`Authenticated: yes`);
     out(`User: ${user.email} (${user.id})`);
+    await printBalance(client);
   } catch (error) {
     const status = httpStatus(error);
     out(`Authenticated: no${status ? ` (HTTP ${status})` : ''}`);
+  }
+};
+
+const printBalance = async (client: ReturnType<typeof createHttpClient>): Promise<void> => {
+  try {
+    const result = await getBalance(client);
+    if (result.status !== 'ok') {
+      return;
+    }
+    const { balance } = result;
+    const refill = balance.autoRefillEnabled
+      ? `, auto-refill ${balance.refillAmount ?? 0} every ${balance.refillIntervalValue ?? 0} ${balance.refillIntervalUnit ?? ''}`.trimEnd()
+      : '';
+    out(`Balance: ${balance.tokenCredits.toLocaleString()} token credits${refill}`);
+  } catch {
+    /* balance is best-effort in status output */
   }
 };
 

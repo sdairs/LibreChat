@@ -74,6 +74,9 @@ export interface CommandContext {
   files(): void;
   prompts(args: string): void;
   memory(args: string): void;
+  agents(args: string): void;
+  whoami(): void;
+  balance(): void;
 }
 
 export interface Command {
@@ -250,6 +253,22 @@ export const buildRegistry = (): Map<string, Command> => {
       description: 'Manage memories · /memory on|off toggles personalization',
       argumentHint: '[on|off]',
       run: (ctx, args) => ctx.memory(args),
+    },
+    {
+      name: 'agents',
+      description: 'Manage agents · /agents new | versions <agent> | (bare) browse & edit',
+      argumentHint: '[new | versions <agent>]',
+      run: (ctx, args) => ctx.agents(args),
+    },
+    {
+      name: 'whoami',
+      description: 'Show your account identity (name, email, role, favorites)',
+      run: (ctx) => ctx.whoami(),
+    },
+    {
+      name: 'balance',
+      description: 'Show your token balance and auto-refill settings',
+      run: (ctx) => ctx.balance(),
     },
     {
       name: 'temp',

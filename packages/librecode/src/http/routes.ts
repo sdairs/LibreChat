@@ -49,6 +49,16 @@ export const routes = {
   presetsDelete: '/api/presets/delete',
   agents: '/api/agents',
   agentById: (id: string): string => `/api/agents/${encodeURIComponent(id)}`,
+  agentExpanded: (id: string): string => `/api/agents/${encodeURIComponent(id)}/expanded`,
+  agentVersions: (id: string): string => `/api/agents/${encodeURIComponent(id)}/versions`,
+  agentDuplicate: (id: string): string => `/api/agents/${encodeURIComponent(id)}/duplicate`,
+  agentRevert: (id: string): string => `/api/agents/${encodeURIComponent(id)}/revert`,
+  agentActions: '/api/agents/actions',
+  agentActionsForAgent: (agentId: string): string =>
+    `/api/agents/actions/${encodeURIComponent(agentId)}`,
+  agentActionById: (agentId: string, actionId: string): string =>
+    `/api/agents/actions/${encodeURIComponent(agentId)}/${encodeURIComponent(actionId)}`,
+  balance: '/api/balance',
   agentsAbort: '/api/agents/chat/abort',
   agentsResume: '/api/agents/chat/resume',
   agentsSteer: '/api/agents/chat/steer',

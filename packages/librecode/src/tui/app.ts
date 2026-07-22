@@ -13,29 +13,39 @@ import {
 } from '@earendil-works/pi-tui';
 import {
   Tools,
+  Constants,
   StepEvents,
   ForkOptions,
   UsageEvents,
   SteerEvents,
   Permissions,
+  AuthTypeEnum,
+  ArtifactModes,
   ContentTypes,
   ApprovalEvents,
   EModelEndpoint,
+  actionDelimiter,
   PermissionTypes,
   isAgentsEndpoint,
+  AgentCapabilities,
+  AuthorizationTypeEnum,
+  TokenExchangeMethodEnum,
   defaultAgentCapabilities,
 } from 'librechat-data-provider';
 
 import type { Component } from '@earendil-works/pi-tui';
 import type {
+  Agent,
   Agents,
   TRole,
   TFile,
+  Action,
   TPreset,
   TMessage,
   FileConfig,
   TAttachment,
   TPromptGroup,
+  AgentProvider,
   TConversation,
   TPendingSteer,
   TConversationTag,
@@ -66,6 +76,8 @@ import type { ToolCompletedData } from './model.js';
 import type { ResumeContextEcho, SteerRejected } from '../chat/service.js';
 import type { ToolsState, BooleanToggleKey } from '../tools/state.js';
 import type { GatingInputs } from '../tools/gating.js';
+import type { ActionAuthConfig } from '../agents/actions.js';
+import type { BalanceInfo } from '../user/service.js';
 import type { McpServerInfo, McpConnectionStatusEntry } from '../mcp/service.js';
 import type { ListConversationsParams, MessageSearchHit } from '../conversations/service.js';
 
@@ -117,7 +129,27 @@ import {
   shareUrl,
 } from '../share/service.js';
 import { roleHasPermission } from '../roles/service.js';
-import { AGENT_VIEW_PERMISSION, listAgents } from '../agents/service.js';
+import {
+  listAgents,
+  createAgent,
+  updateAgent,
+  deleteAgent,
+  droppedTools,
+  getAgentExpanded,
+  getAgentVersions,
+  duplicateAgent,
+  revertAgentVersion,
+  summarizeVersionChange,
+  AGENT_VIEW_PERMISSION,
+  AGENT_EDIT_PERMISSION,
+} from '../agents/service.js';
+import {
+  listActions,
+  createAction,
+  deleteAction,
+  parseActionSpec,
+  buildActionMetadata,
+} from '../agents/actions.js';
 import { activeBranch, resolveParentMessageId } from '../threading/leaf.js';
 import { listPresets, savePreset } from '../presets/service.js';
 import {
@@ -130,7 +162,7 @@ import {
   cancelSteer,
 } from '../chat/service.js';
 import { contentPartsText, dispatchFrame } from '../stream/events.js';
-import { Picker, PromptInput, TogglePicker, ConfirmPrompt } from './picker.js';
+import { Picker, PromptInput, TogglePicker, ConfirmPrompt, MultilineInput } from './picker.js';
 import { httpStatus } from '../http/client.js';
 import { editorTheme, roles, selectListTheme, settingsListTheme } from './theme.js';
 import { subscribeStream } from '../stream/client.js';
@@ -146,7 +178,8 @@ import {
 } from '../tools/gating.js';
 import { getWebSearchAuth } from '../tools/service.js';
 import { getRole } from '../roles/service.js';
-import { getCurrentUser } from '../user/service.js';
+import { getCurrentUser, getBalance } from '../user/service.js';
+import { agentCapabilityRows } from '../agents/capabilities.js';
 import {
   getMcpTools,
   getAuthValues,
@@ -186,6 +219,18 @@ const SPINNER_INTERVAL_MS = 90;
 const NEW_CONVERSATION_KEY = '__new__';
 const MCP_TOGGLE_PREFIX = 'mcp:';
 const MAX_ARGS_PREVIEW = 200;
+
+/** The collected result of the sequential agent create/edit form. */
+interface AgentFormResult {
+  name: string;
+  description: string;
+  instructions: string;
+  provider: string;
+  model: string;
+  tools: string[];
+  artifacts?: ArtifactModes;
+  conversation_starters: string[];
+}
 
 /** A compact, single-line preview of tool-call arguments for prompts/cards. */
 const argsToDisplay = (args: string | Record<string, unknown>): string => {
@@ -359,6 +404,9 @@ export class App {
       files: () => void this.showFilesManager(),
       prompts: (args) => void this.showPromptsLibrary(args),
       memory: (args) => void this.memoryCommand(args),
+      agents: (args) => void this.agentsCommand(args),
+      whoami: () => void this.whoami(),
+      balance: () => void this.balanceCommand(),
     };
   }
 
@@ -681,6 +729,764 @@ export class App {
       this.restoreEditor();
       this.notice(query ? `No agents match "${query}".` : 'No agents available on this backend.');
     }
+  }
+
+  // --- agent builder (M6) ------------------------------------------------
+
+  private async agentsCommand(args: string): Promise<void> {
+    if (this.config.startupConfig.interface?.agents === false) {
+      this.notice('Agents are disabled by the server (interface.agents).');
+      this.tui.requestRender();
+      return;
+    }
+    const [sub, ...rest] = args.split(' ');
+    if (sub === 'new') {
+      await this.createAgentFlow();
+      return;
+    }
+    if (sub === 'versions') {
+      await this.versionsFlowByQuery(rest.join(' ').trim());
+      return;
+    }
+    await this.showAgentsManager();
+  }
+
+  private async agentAuthoringRole(): Promise<TRole | undefined | false> {
+    const gating = await this.ensureGating();
+    const canUse = roleHasPermission(gating.role, PermissionTypes.AGENTS, Permissions.USE);
+    const canCreate = roleHasPermission(gating.role, PermissionTypes.AGENTS, Permissions.CREATE);
+    if (!canUse || !canCreate) {
+      this.notice(
+        'Authoring agents needs the AGENTS USE + CREATE permissions, which your role lacks.',
+      );
+      this.tui.requestRender();
+      return false;
+    }
+    return gating.role;
+  }
+
+  /** Lists the caller's editable agents (requiredPermission=EDIT) for management. */
+  private async pickEditableAgent(title: string): Promise<Agent | null> {
+    let cursor: string | undefined;
+    const collected: PickerItem<Agent>[] = [];
+    const seen = new Set<string>();
+    const loadInto = async (picker: Picker<Agent>): Promise<void> => {
+      const page = await listAgents(this.session.client, {
+        requiredPermission: AGENT_EDIT_PERMISSION,
+        cursor,
+      });
+      for (const agent of page.data) {
+        if (seen.has(agent.id)) {
+          continue;
+        }
+        seen.add(agent.id);
+        collected.push({
+          value: agent.id,
+          label: agent.name ?? agent.id,
+          description: `${agent.provider} · ${agent.model ?? ''}`.trim(),
+          data: agent,
+        });
+      }
+      cursor = page.has_more ? page.after : undefined;
+      picker.setItems(collected, cursor ? 'Load more…' : null);
+      this.tui.requestRender();
+    };
+
+    return new Promise<Agent | null>((resolve) => {
+      const picker = new Picker<Agent>(title, [], selectListTheme);
+      picker.onCancel = () => {
+        this.restoreEditor();
+        resolve(null);
+      };
+      picker.onSubmit = (item) => {
+        this.restoreEditor();
+        resolve(item.data);
+      };
+      picker.onLoadMore = () => void loadInto(picker);
+      this.swapEditor(picker, picker);
+      void loadInto(picker).then(() => {
+        if (collected.length === 0) {
+          this.restoreEditor();
+          this.notice('You have no editable agents yet. Create one with /agents new.');
+          resolve(null);
+        }
+      });
+    });
+  }
+
+  private async showAgentsManager(): Promise<void> {
+    const action = await this.selectFromList<string>('Agents', [
+      { value: 'new', label: 'Create a new agent', data: 'new' },
+      { value: 'edit', label: 'Manage my agents (edit / actions / versions)', data: 'edit' },
+      { value: 'browse', label: 'Browse the marketplace (read-only, use in chat)', data: 'browse' },
+    ]);
+    if (action === 'new') {
+      await this.createAgentFlow();
+      return;
+    }
+    if (action === 'browse') {
+      await this.showAgentPicker('');
+      return;
+    }
+    if (action === 'edit') {
+      const agent = await this.pickEditableAgent('My agents');
+      if (agent) {
+        await this.agentActionMenu(agent);
+      }
+    }
+  }
+
+  private async agentActionMenu(agent: Agent): Promise<void> {
+    const action = await this.selectFromList<string>(agent.name ?? agent.id, [
+      { value: 'use', label: 'Use in chat', data: 'use' },
+      { value: 'edit', label: 'Edit', data: 'edit' },
+      { value: 'actions', label: 'Actions (add / remove from OpenAPI spec)', data: 'actions' },
+      { value: 'versions', label: 'Version history / revert', data: 'versions' },
+      { value: 'duplicate', label: 'Duplicate', data: 'duplicate' },
+      { value: 'delete', label: 'Delete', data: 'delete' },
+    ]);
+    if (action === 'use') {
+      this.applySelection(selectionForAgent(this.config, agent.id));
+      this.notice(`Agent set: ${agent.name ?? agent.id}.`);
+      this.tui.requestRender();
+      return;
+    }
+    if (action === 'edit') {
+      await this.editAgentFlow(agent.id);
+      return;
+    }
+    if (action === 'actions') {
+      await this.manageActionsFlow(agent.id);
+      return;
+    }
+    if (action === 'versions') {
+      await this.versionsFlow(agent.id, agent.name ?? agent.id);
+      return;
+    }
+    if (action === 'duplicate') {
+      await this.duplicateAgentFlow(agent.id);
+      return;
+    }
+    if (action === 'delete') {
+      await this.deleteAgentFlow(agent);
+    }
+  }
+
+  private async createAgentFlow(): Promise<void> {
+    const role = await this.agentAuthoringRole();
+    if (role === false) {
+      return;
+    }
+    const gating = await this.ensureGating();
+    const form = await this.runAgentForm(null, gating);
+    if (!form) {
+      this.notice('Agent creation cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const created = await createAgent(this.session.client, {
+        provider: form.provider,
+        model: form.model,
+        name: form.name || null,
+        description: form.description || null,
+        instructions: form.instructions || null,
+        tools: form.tools,
+        artifacts: form.artifacts,
+        conversation_starters: form.conversation_starters,
+      });
+      this.notice(`Created agent "${created.name ?? created.id}" (${created.id}).`);
+      this.reportDroppedTools(form.tools, created.tools ?? []);
+      this.applySelection(selectionForAgent(this.config, created.id));
+      this.notice('Agent set as the active selection for this conversation.');
+    } catch (error) {
+      this.notice(`Failed to create agent: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async editAgentFlow(agentId: string): Promise<void> {
+    const role = await this.agentAuthoringRole();
+    if (role === false) {
+      return;
+    }
+    let existing: Agent;
+    try {
+      existing = await getAgentExpanded(this.session.client, agentId);
+    } catch (error) {
+      this.notice(`Failed to load agent for editing: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    const gating = await this.ensureGating();
+    const form = await this.runAgentForm(existing, gating);
+    if (!form) {
+      this.notice('Edit cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const updated = await updateAgent(this.session.client, agentId, {
+        provider: form.provider,
+        model: form.model,
+        name: form.name,
+        description: form.description,
+        instructions: form.instructions,
+        tools: form.tools,
+        artifacts: form.artifacts,
+        conversation_starters: form.conversation_starters,
+      });
+      this.notice(
+        `Updated "${updated.name ?? updated.id}" — now at version ${updated.version ?? '?'}.`,
+      );
+      this.reportDroppedTools(form.tools, updated.tools ?? []);
+    } catch (error) {
+      this.notice(`Failed to update agent: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private reportDroppedTools(sent: string[], returned: string[]): void {
+    const dropped = droppedTools(sent, returned);
+    if (dropped.length > 0) {
+      this.notice(
+        `Note: the server silently dropped ${dropped.length} unauthorized/unknown tool(s): ${dropped.join(', ')}.`,
+      );
+    }
+  }
+
+  private async runAgentForm(
+    existing: Agent | null,
+    gating: GatingInputs,
+  ): Promise<AgentFormResult | null> {
+    const name = await this.promptForValue('Agent name', {
+      initial: existing?.name ?? '',
+      hint: 'Enter to accept, Esc to cancel the whole form.',
+    });
+    if (name === null) {
+      return null;
+    }
+    const description = await this.promptForValue('Short description (optional)', {
+      initial: existing?.description ?? '',
+    });
+    if (description === null) {
+      return null;
+    }
+    const instructions = await this.promptMultiline('System instructions (optional)', {
+      initial: existing?.instructions ?? '',
+    });
+    if (instructions === null) {
+      return null;
+    }
+    const providerModel = await this.selectProviderModel(existing?.provider, existing?.model);
+    if (!providerModel) {
+      return null;
+    }
+    const tools = await this.selectAgentTools(gating, existing?.tools ?? []);
+    const artifacts = gating.capabilities.includes(AgentCapabilities.artifacts)
+      ? await this.selectArtifacts(existing?.artifacts)
+      : undefined;
+    const starters = await this.promptMultiline('Conversation starters (optional, one per line)', {
+      initial: (existing?.conversation_starters ?? []).join('\n'),
+    });
+    if (starters === null) {
+      return null;
+    }
+    return {
+      name: name.trim(),
+      description: description.trim(),
+      instructions,
+      provider: providerModel.provider,
+      model: providerModel.model,
+      tools,
+      artifacts,
+      conversation_starters: this.parseStarters(starters),
+    };
+  }
+
+  private parseStarters(text: string): string[] {
+    return text
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+      .slice(0, Constants.MAX_CONVO_STARTERS);
+  }
+
+  private async selectProviderModel(
+    initialProvider?: AgentProvider | null,
+    initialModel?: string | null,
+  ): Promise<{ provider: string; model: string } | null> {
+    const providers = mapEndpoints(this.config.endpointsConfig).filter(
+      (endpoint) => !isAgentsEndpoint(endpoint),
+    );
+    if (providers.length === 0) {
+      this.notice('No model-provider endpoints are configured to back an agent.');
+      this.tui.requestRender();
+      return null;
+    }
+    const providerItems: PickerItem<string>[] = providers.map((provider) => ({
+      value: provider,
+      label: provider === initialProvider ? `${provider} (current)` : provider,
+      data: provider,
+    }));
+    const provider = await this.selectFromList<string>('Agent provider', providerItems);
+    if (provider === null) {
+      return null;
+    }
+    const models = this.config.modelsConfig[provider] ?? [];
+    let model: string | null;
+    if (models.length === 0) {
+      model = await this.promptForValue(`Model id for ${provider}`, {
+        initial: initialModel ?? '',
+      });
+    } else {
+      const modelItems: PickerItem<string>[] = models.map((candidate) => ({
+        value: candidate,
+        label: candidate === initialModel ? `${candidate} (current)` : candidate,
+        data: candidate,
+      }));
+      model = await this.selectFromList<string>(`Model for ${provider}`, modelItems);
+    }
+    if (model === null || model.trim() === '') {
+      this.notice(
+        'A model is required — using the current/first available value would be a guess.',
+      );
+      return null;
+    }
+    return { provider, model: model.trim() };
+  }
+
+  private async selectArtifacts(current?: ArtifactModes): Promise<ArtifactModes | undefined> {
+    const choice = await this.selectFromList<string>('Artifacts mode', [
+      { value: 'off', label: current ? 'Off (disable artifacts)' : 'Off', data: '' },
+      { value: 'default', label: 'Default', data: ArtifactModes.DEFAULT },
+      { value: 'shadcnui', label: 'shadcn/ui', data: ArtifactModes.SHADCNUI },
+      { value: 'custom', label: 'Custom', data: ArtifactModes.CUSTOM },
+    ]);
+    if (choice === null) {
+      return current;
+    }
+    return choice === '' ? undefined : (choice as ArtifactModes);
+  }
+
+  private async selectAgentTools(gating: GatingInputs, currentTools: string[]): Promise<string[]> {
+    const capRows = agentCapabilityRows(
+      gating.capabilities,
+      gating.webSearchAuthenticated,
+      currentTools,
+    );
+    const enabledCaps =
+      capRows.length > 0
+        ? await this.selectToggles('Capabilities (Space toggles · Esc done)', capRows)
+        : new Set<string>();
+
+    const mcpTools = await this.selectMcpTools(gating, currentTools);
+    const preserved = this.preservedNonBuilderTools(currentTools);
+    return [...enabledCaps, ...mcpTools, ...preserved];
+  }
+
+  /** Action tools survive edits untouched — the actions routes own them, not this form. */
+  private preservedNonBuilderTools(currentTools: string[]): string[] {
+    return currentTools.filter((tool) => tool.includes(actionDelimiter));
+  }
+
+  private async selectMcpTools(gating: GatingInputs, currentTools: string[]): Promise<string[]> {
+    if (!mcpToolsAllowed(gating)) {
+      return this.currentMcpTools(currentTools);
+    }
+    let servers: McpServerInfo[];
+    try {
+      servers = (await this.loadMcp()).servers;
+    } catch {
+      return this.currentMcpTools(currentTools);
+    }
+    if (servers.length === 0) {
+      return this.currentMcpTools(currentTools);
+    }
+    const current = new Set(currentTools);
+    const rows: ToggleRow[] = [];
+    for (const server of servers) {
+      const allToken = `${Constants.mcp_all}${Constants.mcp_delimiter}${server.name}`;
+      rows.push({
+        id: allToken,
+        label: `${server.name}: attach ALL tools`,
+        description: 'expands to every tool on this server at chat time',
+        enabled: current.has(allToken),
+        available: true,
+      });
+      for (const tool of server.tools ?? []) {
+        rows.push({
+          id: tool.pluginKey,
+          label: `${server.name}: ${tool.name}`,
+          description: tool.description,
+          enabled: current.has(tool.pluginKey),
+          available: true,
+        });
+      }
+    }
+    const enabled = await this.selectToggles('MCP tools (Space toggles · Esc done)', rows);
+    return [...enabled];
+  }
+
+  /** MCP tool/token entries already on the agent, kept when MCP selection is unavailable. */
+  private currentMcpTools(currentTools: string[]): string[] {
+    return currentTools.filter((tool) => tool.includes(Constants.mcp_delimiter));
+  }
+
+  // --- agent actions from OpenAPI specs ----------------------------------
+
+  private async manageActionsFlow(agentId: string): Promise<void> {
+    const role = await this.agentAuthoringRole();
+    if (role === false) {
+      return;
+    }
+    const action = await this.selectFromList<string>('Actions', [
+      { value: 'add', label: 'Add an action from an OpenAPI spec file', data: 'add' },
+      { value: 'delete', label: 'Delete an existing action', data: 'delete' },
+    ]);
+    if (action === 'add') {
+      await this.addActionFlow(agentId);
+      return;
+    }
+    if (action === 'delete') {
+      await this.deleteActionFlow(agentId);
+    }
+  }
+
+  private async addActionFlow(agentId: string): Promise<void> {
+    const specPath = await this.promptForValue('Path to the OpenAPI spec (.json / .yaml)', {
+      hint: 'Absolute or relative to the current directory.',
+    });
+    if (specPath === null || specPath.trim() === '') {
+      this.notice('No spec path given.');
+      this.tui.requestRender();
+      return;
+    }
+    let parsed;
+    try {
+      const raw = readFileSync(resolve(specPath.trim()), 'utf8');
+      parsed = parseActionSpec(raw);
+    } catch (error) {
+      this.notice(`Could not read/parse the spec: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    this.notice(
+      `Parsed ${parsed.operationIds.length} operation(s) from ${parsed.domain}: ${parsed.operationIds.join(', ')}.`,
+    );
+    const auth = await this.promptActionAuth();
+    if (!auth) {
+      this.notice('Action creation cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const [agent, savedAction] = await createAction(this.session.client, agentId, {
+        functions: parsed.functions,
+        metadata: buildActionMetadata(parsed, auth),
+      });
+      const actionTools = (agent.tools ?? []).filter((tool) => tool.includes(actionDelimiter));
+      this.notice(
+        `Action bound (id ${savedAction.action_id}). New tools: ${actionTools.join(', ') || '(none surfaced)'}.`,
+      );
+    } catch (error) {
+      this.notice(`Failed to add action: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async promptActionAuth(): Promise<ActionAuthConfig | null> {
+    const type = await this.selectFromList<AuthTypeEnum>('Action authentication', [
+      { value: 'none', label: 'None (public API)', data: AuthTypeEnum.None },
+      {
+        value: 'service_http',
+        label: 'API key (bearer / basic / custom header)',
+        data: AuthTypeEnum.ServiceHttp,
+      },
+      { value: 'oauth', label: 'OAuth', data: AuthTypeEnum.OAuth },
+    ]);
+    if (type === null) {
+      return null;
+    }
+    if (type === AuthTypeEnum.None) {
+      return { type: AuthTypeEnum.None };
+    }
+    if (type === AuthTypeEnum.ServiceHttp) {
+      const apiKey = await this.promptForValue('API key', { mask: true });
+      if (apiKey === null) {
+        return null;
+      }
+      const authorizationType = await this.selectFromList<AuthorizationTypeEnum>(
+        'Authorization type',
+        [
+          { value: 'bearer', label: 'Bearer', data: AuthorizationTypeEnum.Bearer },
+          { value: 'basic', label: 'Basic', data: AuthorizationTypeEnum.Basic },
+          { value: 'custom', label: 'Custom header', data: AuthorizationTypeEnum.Custom },
+        ],
+      );
+      if (authorizationType === null) {
+        return null;
+      }
+      let customAuthHeader: string | undefined;
+      if (authorizationType === AuthorizationTypeEnum.Custom) {
+        const header = await this.promptForValue('Custom header name', { initial: 'X-Api-Key' });
+        if (header === null) {
+          return null;
+        }
+        customAuthHeader = header.trim();
+      }
+      return { type: AuthTypeEnum.ServiceHttp, apiKey, authorizationType, customAuthHeader };
+    }
+    const clientId = await this.promptForValue('OAuth client id', {});
+    if (clientId === null) {
+      return null;
+    }
+    const clientSecret = await this.promptForValue('OAuth client secret', { mask: true });
+    if (clientSecret === null) {
+      return null;
+    }
+    const authorizationUrl = await this.promptForValue('Authorization URL', {});
+    if (authorizationUrl === null) {
+      return null;
+    }
+    const clientUrl = await this.promptForValue('Token URL', {});
+    if (clientUrl === null) {
+      return null;
+    }
+    const scope = await this.promptForValue('Scope (space-separated)', {});
+    if (scope === null) {
+      return null;
+    }
+    return {
+      type: AuthTypeEnum.OAuth,
+      clientId: clientId.trim(),
+      clientSecret,
+      authorizationUrl: authorizationUrl.trim(),
+      clientUrl: clientUrl.trim(),
+      scope: scope.trim(),
+      tokenExchangeMethod: TokenExchangeMethodEnum.DefaultPost,
+    };
+  }
+
+  private async deleteActionFlow(agentId: string): Promise<void> {
+    let actions: Action[];
+    try {
+      actions = (await listActions(this.session.client)).filter(
+        (action) => action.agent_id === agentId,
+      );
+    } catch (error) {
+      this.notice(`Failed to list actions: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    if (actions.length === 0) {
+      this.notice('This agent has no actions to delete.');
+      this.tui.requestRender();
+      return;
+    }
+    const chosen = await this.selectFromList<Action>(
+      'Delete which action?',
+      actions.map((action) => ({
+        value: action.action_id,
+        label: action.metadata.domain ?? action.action_id,
+        description: action.action_id,
+        data: action,
+      })),
+    );
+    if (!chosen) {
+      return;
+    }
+    const confirmed = await this.confirm(`Delete action ${chosen.action_id}?`, { danger: true });
+    if (!confirmed) {
+      this.notice('Deletion cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      await deleteAction(this.session.client, agentId, chosen.action_id);
+      this.notice(`Deleted action ${chosen.action_id}.`);
+    } catch (error) {
+      this.notice(`Failed to delete action: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  // --- versions & revert -------------------------------------------------
+
+  private async versionsFlowByQuery(query: string): Promise<void> {
+    const agent = query
+      ? await this.resolveAgentByQuery(query)
+      : await this.pickEditableAgent('Agent version history');
+    if (agent) {
+      await this.versionsFlow(agent.id, agent.name ?? agent.id);
+    }
+  }
+
+  private async resolveAgentByQuery(query: string): Promise<Agent | null> {
+    try {
+      const page = await listAgents(this.session.client, {
+        requiredPermission: AGENT_EDIT_PERMISSION,
+        search: query,
+      });
+      const match =
+        page.data.find((agent) => agent.id === query) ??
+        page.data.find((agent) => (agent.name ?? '').toLowerCase() === query.toLowerCase()) ??
+        page.data[0];
+      if (!match) {
+        this.notice(`No editable agent matches "${query}".`);
+        this.tui.requestRender();
+        return null;
+      }
+      return match;
+    } catch (error) {
+      this.notice(`Failed to look up agent: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return null;
+    }
+  }
+
+  private async versionsFlow(agentId: string, label: string): Promise<void> {
+    const role = await this.agentAuthoringRole();
+    if (role === false) {
+      return;
+    }
+    let versions;
+    try {
+      versions = await getAgentVersions(this.session.client, agentId);
+    } catch (error) {
+      this.notice(`Failed to load versions: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    if (versions.length === 0) {
+      this.notice(`"${label}" has no version history yet.`);
+      this.tui.requestRender();
+      return;
+    }
+    const items: PickerItem<number>[] = versions.map((version, index) => {
+      const changed = summarizeVersionChange(versions[index - 1], version).join(', ');
+      const when = version.updatedAt
+        ? new Date(version.updatedAt).toLocaleString()
+        : 'unknown time';
+      const marker = index === versions.length - 1 ? ' (current)' : '';
+      return {
+        value: String(index),
+        label: `v${index}${marker} — ${when}`,
+        description: `changed: ${changed}`,
+        data: index,
+      };
+    });
+    const index = await this.selectFromList<number>(`${label} — version history`, items);
+    if (index === null) {
+      return;
+    }
+    if (index === versions.length - 1) {
+      this.notice('That is already the current state — nothing to revert.');
+      this.tui.requestRender();
+      return;
+    }
+    const confirmed = await this.confirm(
+      `Revert to v${index}? This applies the old snapshot as the current state and does NOT add a new version entry.`,
+      { danger: true },
+    );
+    if (!confirmed) {
+      this.notice('Revert cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      const reverted = await revertAgentVersion(this.session.client, agentId, index);
+      this.notice(`Reverted "${reverted.name ?? reverted.id}" to v${index}.`);
+    } catch (error) {
+      this.notice(`Failed to revert: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async duplicateAgentFlow(agentId: string): Promise<void> {
+    const role = await this.agentAuthoringRole();
+    if (role === false) {
+      return;
+    }
+    try {
+      const { agent, actions } = await duplicateAgent(this.session.client, agentId);
+      this.notice(
+        `Duplicated to "${agent.name ?? agent.id}" (${agent.id}) with ${actions.length} action(s). ` +
+          'Any action credentials must be re-entered.',
+      );
+    } catch (error) {
+      this.notice(`Failed to duplicate: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async deleteAgentFlow(agent: Agent): Promise<void> {
+    const role = await this.agentAuthoringRole();
+    if (role === false) {
+      return;
+    }
+    const confirmed = await this.confirm(`Delete agent "${agent.name ?? agent.id}"?`, {
+      danger: true,
+    });
+    if (!confirmed) {
+      this.notice('Deletion cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      await deleteAgent(this.session.client, agent.id);
+      this.notice(`Deleted agent "${agent.name ?? agent.id}".`);
+      if (this.selection.agentId === agent.id) {
+        this.newConversation();
+      }
+    } catch (error) {
+      this.notice(`Failed to delete agent: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  // --- account & usage ---------------------------------------------------
+
+  private async whoami(): Promise<void> {
+    try {
+      const user = await getCurrentUser(this.session.client);
+      const favorites = user.favorites?.length ?? 0;
+      const skills = user.skillStates ? Object.keys(user.skillStates).length : 0;
+      this.notice(`${user.name || user.username || '(unnamed)'} · ${user.email} · id ${user.id}`);
+      this.notice(
+        `provider ${user.provider} · role ${user.role} · ${favorites} favorite(s) · ${skills} skill state(s)`,
+      );
+    } catch (error) {
+      this.notice(`Failed to load account: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async balanceCommand(): Promise<void> {
+    try {
+      const result = await getBalance(this.session.client);
+      if (result.status === 'disabled') {
+        this.notice('Balance tracking is disabled on this backend.');
+      } else if (result.status === 'none') {
+        this.notice('No balance record exists for your account.');
+      } else {
+        this.notice(this.balanceSummary(result.balance));
+      }
+    } catch (error) {
+      this.notice(`Failed to load balance: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private balanceSummary(balance: BalanceInfo): string {
+    const credits = `${balance.tokenCredits.toLocaleString()} token credits`;
+    if (!balance.autoRefillEnabled) {
+      return `${credits} · auto-refill off`;
+    }
+    return (
+      `${credits} · auto-refill ${balance.refillAmount ?? 0} every ` +
+      `${balance.refillIntervalValue ?? 0} ${balance.refillIntervalUnit ?? ''}`.trim()
+    );
   }
 
   // --- presets -----------------------------------------------------------
@@ -3586,6 +4392,49 @@ export class App {
         resolve(null);
       };
       this.swapEditor(prompt, prompt);
+    });
+  }
+
+  /** A modal multiline text field (shift+Enter newline, Enter submit, Esc cancel). */
+  private promptMultiline(
+    label: string,
+    options: { hint?: string; initial?: string } = {},
+  ): Promise<string | null> {
+    return new Promise((resolve) => {
+      const editor = new Editor(this.tui, editorTheme, { paddingX: 1 });
+      const modal = new MultilineInput(label, editor, options);
+      modal.onSubmit = (value) => {
+        this.restoreEditor();
+        resolve(value);
+      };
+      modal.onCancel = () => {
+        this.restoreEditor();
+        resolve(null);
+      };
+      this.swapEditor(modal, modal);
+    });
+  }
+
+  /**
+   * A modal multi-toggle that resolves the set of enabled ids on close (Esc =
+   * done). Used for capability and MCP-tool selection in the agent builder.
+   */
+  private selectToggles(title: string, rows: ToggleRow[]): Promise<Set<string>> {
+    return new Promise((resolve) => {
+      const enabled = new Set(rows.filter((row) => row.enabled).map((row) => row.id));
+      const picker = new TogglePicker(title, rows, settingsListTheme);
+      picker.onToggle = (id, on) => {
+        if (on) {
+          enabled.add(id);
+        } else {
+          enabled.delete(id);
+        }
+      };
+      picker.onClose = () => {
+        this.restoreEditor();
+        resolve(enabled);
+      };
+      this.swapEditor(picker, picker);
     });
   }
 

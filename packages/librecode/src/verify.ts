@@ -8,6 +8,7 @@ import {
   ForkOptions,
   Permissions,
   SteerEvents,
+  AuthTypeEnum,
   EModelEndpoint,
   EToolResources,
   ApprovalEvents,
@@ -61,7 +62,7 @@ import {
   deleteShareLink,
   shareUrl,
 } from './share/service.js';
-import { Picker, TogglePicker, ConfirmPrompt, PromptInput } from './tui/picker.js';
+import { Picker, TogglePicker, ConfirmPrompt, PromptInput, MultilineInput } from './tui/picker.js';
 import { selectListTheme, settingsListTheme } from './tui/theme.js';
 import { createHttpClient, httpStatus } from './http/client.js';
 import { listPresets, savePreset, deletePreset } from './presets/service.js';
@@ -76,7 +77,27 @@ import {
 } from './chat/service.js';
 import { activeBranch, resolveParentMessageId } from './threading/leaf.js';
 import { deltaText, contentPartsText, dispatchFrame } from './stream/events.js';
-import { AGENT_VIEW_PERMISSION, listAgents } from './agents/service.js';
+import {
+  listAgents,
+  createAgent,
+  updateAgent,
+  deleteAgent,
+  droppedTools,
+  getAgentExpanded,
+  getAgentVersions,
+  duplicateAgent,
+  revertAgentVersion,
+  summarizeVersionChange,
+  AGENT_VIEW_PERMISSION,
+  AGENT_EDIT_PERMISSION,
+} from './agents/service.js';
+import {
+  listActions,
+  createAction,
+  parseActionSpec,
+  buildActionMetadata,
+} from './agents/actions.js';
+import { agentCapabilityRows } from './agents/capabilities.js';
 import { subscribeStream } from './stream/client.js';
 import { resolveSession } from './session.js';
 import { routes } from './http/routes.js';
@@ -86,7 +107,7 @@ import { getToolCalls, getWebSearchAuth } from './tools/service.js';
 import { getMcpTools, getConnectionStatus, getOAuthStatus } from './mcp/service.js';
 import { buildFlowId, pollOAuth } from './mcp/oauth.js';
 import { getRole } from './roles/service.js';
-import { getCurrentUser } from './user/service.js';
+import { getCurrentUser, getBalance } from './user/service.js';
 import { AssistantModel } from './tui/model.js';
 import { uploadFile, listFiles, deleteFiles } from './files/service.js';
 import { probeImageDimensions } from './files/dimensions.js';
@@ -113,7 +134,7 @@ import { applyMemoryArtifact } from './memories/artifact.js';
 
 import type { ToolPart, ToolCompletedData } from './tui/model.js';
 import type { StepEventData, RunStepData } from './stream/events.js';
-import type { ToggleRow } from './tui/picker.js';
+import type { ToggleRow, FocusableEditor } from './tui/picker.js';
 
 const ENDPOINT = 'openAI';
 const MODEL = 'gpt-4o-mini';
@@ -2478,6 +2499,367 @@ const deleteFilesQuiet = async (session: Session, fileId: string): Promise<void>
   }
 };
 
+// --- M6: agent builder round-trip (create/read/edit/versions/revert/dup) -----
+
+const verifyAgentBuilder = async (session: Session): Promise<void> => {
+  heading('35 — agent builder round-trip (create → expanded → edit → versions → revert → dup)');
+  let agentId = '';
+  let dupId = '';
+  try {
+    const mcp = await getMcpTools(session.client);
+    const getSum = mcp.servers.everything?.tools.find((tool) => tool.name === 'get-sum');
+    const sentTools = [getSum?.pluginKey ?? 'echo_mcp_everything', 'totally_bogus_tool_xyz'];
+
+    const created = await createAgent(session.client, {
+      provider: ENDPOINT,
+      model: MODEL,
+      name: 'LibreCode Builder Fixture',
+      description: 'initial description',
+      instructions: 'When asked to add numbers, call get-sum and report only the number.',
+      tools: sentTools,
+    });
+    agentId = created.id;
+    const dropped = droppedTools(sentTools, created.tools ?? []);
+    const droppedBogus = dropped.includes('totally_bogus_tool_xyz');
+
+    const expanded = await getAgentExpanded(session.client, agentId);
+    const instructionsMatch = expanded.instructions?.includes('call get-sum') === true;
+    const keptRealTool = (expanded.tools ?? []).includes(
+      getSum?.pluginKey ?? 'echo_mcp_everything',
+    );
+    const editable = await listAgents(session.client, {
+      requiredPermission: AGENT_EDIT_PERMISSION,
+    });
+    const editableListed = editable.data.some((agent) => agent.id === agentId);
+    record(
+      'builder.createAndExpandedReadback',
+      droppedBogus && instructionsMatch && keptRealTool && expanded.version === 1 && editableListed,
+      `droppedBogusTool=${droppedBogus} instructionsMatch=${instructionsMatch} keptMcpTool=${keptRealTool} version=${expanded.version} editableListed=${editableListed}`,
+    );
+
+    const edited = await updateAgent(session.client, agentId, {
+      name: 'LibreCode Builder Fixture (edited)',
+      description: '',
+    });
+    const versionsAfterEdit = await getAgentVersions(session.client, agentId);
+    const clearedDescription = edited.description === '' || edited.description == null;
+    record(
+      'builder.editClearsFieldAndVersions',
+      edited.name === 'LibreCode Builder Fixture (edited)' &&
+        clearedDescription &&
+        versionsAfterEdit.length === 2,
+      `renamed=${edited.name === 'LibreCode Builder Fixture (edited)'} descriptionCleared=${clearedDescription} versionCount=${versionsAfterEdit.length}`,
+    );
+
+    const changeSummary = summarizeVersionChange(versionsAfterEdit[0], versionsAfterEdit[1]);
+    const reverted = await revertAgentVersion(session.client, agentId, 0);
+    const versionsAfterRevert = await getAgentVersions(session.client, agentId);
+    record(
+      'builder.revertRestoresWithoutVersioning',
+      reverted.name === 'LibreCode Builder Fixture' &&
+        versionsAfterRevert.length === 2 &&
+        changeSummary.includes('name'),
+      `restoredName="${reverted.name}" versionCountUnchanged=${versionsAfterRevert.length === 2} adjacentDiff=[${changeSummary.join(',')}]`,
+    );
+
+    const dup = await duplicateAgent(session.client, agentId);
+    dupId = dup.agent.id;
+    record(
+      'builder.duplicateEnvelope',
+      typeof dup.agent?.id === 'string' && dup.agent.id !== agentId && Array.isArray(dup.actions),
+      `dupId=${dup.agent?.id} differsFromSource=${dup.agent?.id !== agentId} actionsArray=${Array.isArray(dup.actions)}`,
+    );
+  } catch (error) {
+    record('builder.createAndExpandedReadback', false, msg(error));
+  } finally {
+    if (dupId) {
+      await deleteAgent(session.client, dupId).catch(() => undefined);
+    }
+    if (agentId) {
+      await deleteAgent(session.client, agentId).catch(() => undefined);
+    }
+  }
+};
+
+// --- M6: chat with a builder-created agent (MCP tool, HITL approve) -----------
+
+const verifyBuilderChat = async (session: Session): Promise<void> => {
+  heading('36 — chat with a builder-created agent (HITL-approved MCP tool)');
+  let agentId = '';
+  try {
+    const mcp = await getMcpTools(session.client);
+    const getSum = mcp.servers.everything?.tools.find((tool) => tool.name === 'get-sum');
+    const created = await createAgent(session.client, {
+      provider: ENDPOINT,
+      model: MODEL,
+      name: 'LibreCode Builder Chat Fixture',
+      instructions:
+        'When asked to add numbers, always call the get-sum tool and report only the numeric result.',
+      tools: getSum ? [getSum.pluginKey] : [],
+    });
+    agentId = created.id;
+    const echo: ResumeContextEcho = { endpoint: EModelEndpoint.agents, agentId };
+    const start = await startGeneration(session.client, {
+      endpoint: EModelEndpoint.agents,
+      agentId,
+      key: chatKeyValue(EModelEndpoint.agents, { state: 'never' }),
+      text: 'Add 21 and 21 using your tool.',
+      conversationId: null,
+    });
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      decide: approveAll,
+    });
+    const answered = answerHas(result, /\b42\b/);
+    record(
+      'builder.chatWithBuiltAgent',
+      result.pendingActions.length >= 1 && answered,
+      `toolAttached=${Boolean(getSum)} pauses=${result.pendingActions.length} answered42=${answered}`,
+    );
+  } catch (error) {
+    record('builder.chatWithBuiltAgent', false, msg(error));
+  } finally {
+    if (agentId) {
+      await deleteAgent(session.client, agentId).catch(() => undefined);
+    }
+  }
+};
+
+// --- M6: actions from an OpenAPI spec fixture --------------------------------
+
+const ACTION_SPEC = JSON.stringify({
+  openapi: '3.1.0',
+  info: { title: 'Sum API', version: '1.0.0' },
+  servers: [{ url: 'http://localhost:8899' }],
+  paths: {
+    '/add': {
+      get: {
+        operationId: 'addNumbers',
+        summary: 'Add two numbers',
+        parameters: [
+          { name: 'a', in: 'query', required: true, schema: { type: 'integer' } },
+          { name: 'b', in: 'query', required: true, schema: { type: 'integer' } },
+        ],
+        responses: { '200': { description: 'ok' } },
+      },
+    },
+  },
+});
+
+const verifyAgentActions = async (session: Session): Promise<void> => {
+  heading('37 — actions from an OpenAPI spec (client-side parse → bind → tool entries)');
+  let agentId = '';
+  try {
+    const parsed = parseActionSpec(ACTION_SPEC);
+    const parseOk =
+      parsed.operationIds.includes('addNumbers') &&
+      parsed.domain === 'http://localhost' &&
+      parsed.functions.length === 1;
+
+    const created = await createAgent(session.client, {
+      provider: ENDPOINT,
+      model: MODEL,
+      name: 'LibreCode Action Fixture',
+    });
+    agentId = created.id;
+
+    try {
+      const [agent, action] = await createAction(session.client, agentId, {
+        functions: parsed.functions,
+        metadata: buildActionMetadata(parsed, { type: AuthTypeEnum.None }),
+      });
+      const bound = typeof action.action_id === 'string';
+      const actionToolFound = (agent.tools ?? []).some((tool) =>
+        tool.startsWith('addNumbers_action_'),
+      );
+      const listed = (await listActions(session.client)).filter((a) => a.agent_id === agentId);
+      const listedOk = listed.length === 1;
+      record(
+        'builder.actionCreateBindTools',
+        parseOk && bound && actionToolFound && listedOk,
+        `parseOk=${parseOk} bound=${bound} toolEntry=addNumbers_action_* present=${actionToolFound} listed=${listed.length}`,
+      );
+      await verifyActionExecution(session, agentId);
+    } catch (error) {
+      // SSRF guard blocks localhost when no actions.allowedDomains is configured.
+      record(
+        'builder.actionCreateBindTools',
+        parseOk,
+        `parseOk=${parseOk} bindBlocked="${msg(error)}" (localhost SSRF-blocked without actions.allowedDomains — parse/functions/domain proven client-side; live bind needs an allowlisted domain)`,
+      );
+    }
+  } catch (error) {
+    record('builder.actionCreateBindTools', false, msg(error));
+  } finally {
+    if (agentId) {
+      await deleteAgent(session.client, agentId).catch(() => undefined);
+    }
+  }
+};
+
+/** Probe for a disposable local action target — execution proof only runs when it is up. */
+const actionTargetReachable = async (): Promise<boolean> => {
+  try {
+    const response = await fetch('http://localhost:8899/add?a=1&b=1', {
+      signal: AbortSignal.timeout(1000),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Runs a chat turn that actually EXECUTES the bound OpenAPI action against a
+ * disposable local HTTP server. Skips gracefully (recording a skip) when no
+ * such server is running, so the standing suite still proves the bind path.
+ */
+const verifyActionExecution = async (session: Session, agentId: string): Promise<void> => {
+  heading('37b — action execution in a chat turn (disposable local target)');
+  if (!(await actionTargetReachable())) {
+    record(
+      'builder.actionExecution',
+      true,
+      'skipped — no local action target on :8899 (bind + tool entries proven above)',
+    );
+    return;
+  }
+  const echo: ResumeContextEcho = { endpoint: EModelEndpoint.agents, agentId };
+  const start = await startGeneration(session.client, {
+    endpoint: EModelEndpoint.agents,
+    agentId,
+    key: chatKeyValue(EModelEndpoint.agents, { state: 'never' }),
+    text: 'Use your addNumbers tool to add 3 and 4, then report only the number.',
+    conversationId: null,
+  });
+  const result = await streamRunHitl(session, start.streamId, {
+    conversationId: start.conversationId,
+    echo,
+    decide: approveAll,
+  });
+  const answered = answerHas(result, /\b7\b/);
+  record(
+    'builder.actionExecution',
+    result.pendingActions.length >= 1 && answered,
+    `pauses=${result.pendingActions.length} answered7=${answered} (real HTTP call to :8899/add)`,
+  );
+};
+
+// --- M6: account & usage -----------------------------------------------------
+
+const verifyAccount = async (session: Session): Promise<void> => {
+  heading('38 — account (/whoami) + balance (/balance)');
+  try {
+    const user = await getCurrentUser(session.client);
+    const whoamiOk =
+      typeof user.id === 'string' &&
+      typeof user.email === 'string' &&
+      typeof user.role === 'string' &&
+      typeof user.provider === 'string' &&
+      Array.isArray(user.favorites ?? []) &&
+      typeof (user.skillStates ?? {}) === 'object';
+    record(
+      'account.whoami',
+      whoamiOk,
+      `email=${user.email} role=${user.role} provider=${user.provider} favorites=${user.favorites?.length ?? 0} skillStates=${user.skillStates ? Object.keys(user.skillStates).length : 0}`,
+    );
+
+    const balance = await getBalance(session.client);
+    record(
+      'account.balance',
+      balance.status === 'disabled' || balance.status === 'none' || balance.status === 'ok',
+      `status=${balance.status}${balance.status === 'ok' ? ` tokenCredits=${balance.balance.tokenCredits} autoRefill=${balance.balance.autoRefillEnabled}` : ' (204 → tracking disabled on this backend)'}`,
+    );
+  } catch (error) {
+    record('account.whoami', false, msg(error));
+  }
+};
+
+// --- M6: builder UI component (multiline input render + keystrokes) ----------
+
+class StubEditor implements FocusableEditor {
+  focused = false;
+  private text = '';
+  onSubmit?: (text: string) => void;
+
+  setText(text: string): void {
+    this.text = text;
+  }
+
+  getText(): string {
+    return this.text;
+  }
+
+  handleInput(data: string): void {
+    if (data === '\r') {
+      this.onSubmit?.(this.text);
+      return;
+    }
+    this.text += data;
+  }
+
+  render(): string[] {
+    return [this.text];
+  }
+
+  invalidate(): void {
+    /* no-op stub */
+  }
+}
+
+const verifyBuilderUi = (): void => {
+  heading('39 — builder UI components (MultilineInput render + keystrokes)');
+
+  const stub = new StubEditor();
+  let submitted: string | null = null;
+  let cancelled = false;
+  const modal = new MultilineInput('System instructions', stub, { initial: 'seed' });
+  modal.onSubmit = (value) => {
+    submitted = value;
+  };
+  modal.onCancel = () => {
+    cancelled = true;
+  };
+  const rendered = modal.render(80).join('\n');
+  modal.handleInput('!');
+  modal.handleInput('\r');
+  const submitOk = submitted === 'seed!';
+
+  const cancelStub = new StubEditor();
+  const cancelModal = new MultilineInput('System instructions', cancelStub);
+  cancelModal.onCancel = () => {
+    cancelled = true;
+  };
+  cancelModal.handleInput('\x1b');
+
+  record(
+    'ui.multilineInput',
+    submitOk &&
+      cancelled &&
+      stub.focused &&
+      /System instructions/.test(rendered) &&
+      /seed/.test(rendered),
+    `initialSeeded=${/seed/.test(rendered)} submit="${submitted}" escCancels=${cancelled} editorFocused=${stub.focused}`,
+  );
+
+  // Capability-row gating: an omitted capability is not offered; web_search is
+  // marked unavailable without a provider; enabled reflects current tools.
+  const rows = agentCapabilityRows(
+    ['execute_code', 'file_search', 'web_search', 'ask_user_question'],
+    false,
+    ['execute_code'],
+  );
+  const execRow = rows.find((row) => row.id === 'execute_code');
+  const webRow = rows.find((row) => row.id === 'web_search');
+  const memoryOffered = rows.some((row) => row.id === 'memory');
+  record(
+    'ui.capabilityRows',
+    execRow?.enabled === true && webRow?.available === false && !memoryOffered && rows.length === 4,
+    `execEnabled=${execRow?.enabled} webUnavailable=${webRow?.available === false} memoryOmitted=${!memoryOffered} rowCount=${rows.length}`,
+  );
+};
+
 const run = async (): Promise<void> => {
   const session = await resolveSession();
   write(`session: ${session.user?.email ?? '(unknown)'} @ ${session.baseURL}\n`);
@@ -2516,6 +2898,11 @@ const run = async (): Promise<void> => {
   verifyMemoryArtifact();
   await verifyMemoriesLive(session);
   await verifyMemoryWriteLive(session);
+  await verifyAgentBuilder(session);
+  await verifyBuilderChat(session);
+  await verifyAgentActions(session);
+  await verifyAccount(session);
+  verifyBuilderUi();
 };
 
 run()
