@@ -22,6 +22,9 @@ export const routes = {
   agents: '/api/agents',
   agentById: (id: string): string => `/api/agents/${encodeURIComponent(id)}`,
   agentsAbort: '/api/agents/chat/abort',
+  agentsResume: '/api/agents/chat/resume',
+  agentsSteer: '/api/agents/chat/steer',
+  agentsSteerCancel: '/api/agents/chat/steer/cancel',
   agentsActive: '/api/agents/chat/active',
   agentsStatus: (conversationId: string): string =>
     `/api/agents/chat/status/${encodeURIComponent(conversationId)}`,

@@ -198,7 +198,7 @@ export class TogglePicker extends Container implements Component {
   }
 }
 
-/** A single-line modal text prompt, optionally masked (user-provided keys). */
+/** A single-line modal text prompt, optionally masked (user-provided keys) or prefilled. */
 export class PromptInput extends Container implements Component {
   private value = '';
 
@@ -207,9 +207,10 @@ export class PromptInput extends Container implements Component {
 
   constructor(
     private readonly label: string,
-    private readonly options: { mask?: boolean; hint?: string } = {},
+    private readonly options: { mask?: boolean; hint?: string; initial?: string } = {},
   ) {
     super();
+    this.value = options.initial ?? '';
     this.rebuild();
   }
 

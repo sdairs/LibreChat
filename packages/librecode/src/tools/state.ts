@@ -2,19 +2,20 @@ import { ArtifactModes } from 'librechat-data-provider';
 
 import type { TEphemeralAgent } from 'librechat-data-provider';
 
-/** The subset of `TEphemeralAgent` LibreCode drives as boolean toggles in M3 part 1. */
+/** The subset of `TEphemeralAgent` LibreCode drives as boolean toggles. */
 export type BooleanToggleKey =
   | 'web_search'
   | 'execute_code'
   | 'file_search'
   | 'artifacts'
   | 'skills'
-  | 'memory';
+  | 'memory'
+  | 'ask_user_question'
+  | 'run_in_background';
 
 /**
  * Per-conversation ephemeral-tools selection. Boolean toggles plus the set of
- * enabled MCP server names. HITL toggles (`ask_user_question`,
- * `run_in_background`) are intentionally left for M3 part 2.
+ * enabled MCP server names.
  */
 export interface ToolsState {
   web_search: boolean;
@@ -23,6 +24,8 @@ export interface ToolsState {
   artifacts: boolean;
   skills: boolean;
   memory: boolean;
+  ask_user_question: boolean;
+  run_in_background: boolean;
   mcp: Set<string>;
 }
 
@@ -33,6 +36,8 @@ export const createToolsState = (): ToolsState => ({
   artifacts: false,
   skills: false,
   memory: false,
+  ask_user_question: false,
+  run_in_background: false,
   mcp: new Set<string>(),
 });
 
@@ -43,6 +48,8 @@ const anyActive = (state: ToolsState): boolean =>
   state.artifacts ||
   state.skills ||
   state.memory ||
+  state.ask_user_question ||
+  state.run_in_background ||
   state.mcp.size > 0;
 
 /**
@@ -69,6 +76,12 @@ export const toEphemeralAgent = (state: ToolsState): TEphemeralAgent | undefined
   }
   if (state.memory) {
     agent.memory = true;
+  }
+  if (state.ask_user_question) {
+    agent.ask_user_question = true;
+  }
+  if (state.run_in_background) {
+    agent.run_in_background = true;
   }
   if (state.artifacts) {
     agent.artifacts = ArtifactModes.DEFAULT;
@@ -99,6 +112,12 @@ export const summarizeToolsState = (state: ToolsState): string[] => {
   }
   if (state.memory) {
     labels.push('memory');
+  }
+  if (state.ask_user_question) {
+    labels.push('ask');
+  }
+  if (state.run_in_background) {
+    labels.push('background');
   }
   for (const server of state.mcp) {
     labels.push(`mcp:${server}`);

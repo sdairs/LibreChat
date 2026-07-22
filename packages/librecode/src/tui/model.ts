@@ -15,6 +15,9 @@ export interface ReasoningPart {
 
 export type ToolStatus = 'running' | 'completed' | 'error';
 
+/** Client-side HITL projection stamped onto a tool card from a pending action. */
+export type ToolApprovalState = 'pending' | 'approved' | 'rejected' | 'edited' | 'responded';
+
 export interface ToolPart {
   kind: 'tool';
   id: string;
@@ -24,6 +27,7 @@ export interface ToolPart {
   output?: string;
   error?: string;
   status: ToolStatus;
+  approval?: ToolApprovalState;
 }
 
 export type MessagePart = TextPart | ReasoningPart | ToolPart;
@@ -192,6 +196,37 @@ export class AssistantModel {
     }
     part.output = call.output ?? part.output;
     part.status = 'completed';
+  }
+
+  /**
+   * Ensures a tool card exists for `toolCallId` — used when a HITL pause (live or
+   * on reconnect) references a tool call whose run-step card has not been created,
+   * so the paused tool is still visible in the transcript.
+   */
+  ensureToolCard(toolCallId: string, name: string, args: string): void {
+    if (this.toolsById.has(toolCallId)) {
+      return;
+    }
+    const part: ToolPart = { kind: 'tool', id: toolCallId, name, args, status: 'running' };
+    this.toolsById.set(toolCallId, part);
+    this.parts.push(part);
+  }
+
+  /**
+   * Stamps a HITL approval state onto the tool card matching `toolCallId`
+   * (the tool_call_id equals the tool part's `id`). Returns the tool name for
+   * caller messaging, or `undefined` when no matching card exists yet.
+   */
+  setApproval(toolCallId: string, approval: ToolApprovalState): string | undefined {
+    const part = this.toolsById.get(toolCallId);
+    if (!part) {
+      return undefined;
+    }
+    part.approval = approval;
+    if (approval === 'rejected') {
+      part.status = part.status === 'running' ? 'completed' : part.status;
+    }
+    return part.name;
   }
 
   /** Seeds text/reasoning parts from a resume snapshot's aggregated content. */

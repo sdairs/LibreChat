@@ -1,7 +1,14 @@
 import { buildChatPayload } from './payload.js';
+import { httpStatus } from '../http/client.js';
 import { routes } from '../http/routes.js';
 
-import type { TPayload, TPendingSteer } from 'librechat-data-provider';
+import type {
+  Agents,
+  TFile,
+  TPayload,
+  TEphemeralAgent,
+  TPendingSteer,
+} from 'librechat-data-provider';
 import type { ChatRequest } from './payload.js';
 import type { HttpClient } from '../http/client.js';
 import type { ResumeState, PendingActionData } from '../stream/events.js';
@@ -56,3 +63,186 @@ export const getStatus = (client: HttpClient, conversationId: string): Promise<C
 
 export const getActiveJobs = (client: HttpClient): Promise<ActiveJobs> =>
   client.get<ActiveJobs>(routes.agentsActive);
+
+/** ACK returned by /resume and /steer's underlying job. */
+export interface ResumeAck {
+  streamId: string;
+  conversationId: string;
+  status: string;
+}
+
+/**
+ * Graph-identity fields echoed on a resume body. On current HEAD the server
+ * replays these from `pendingAction.resumeContext` before its guards, so a
+ * minimal body works — but the web client echoes them, and pre-feature paused
+ * jobs (no resumeContext) still need them, so we send them too.
+ */
+export interface ResumeContextEcho {
+  endpoint?: string;
+  endpointType?: string;
+  agentId?: string;
+  model?: string;
+  spec?: string;
+  promptPrefix?: string;
+  ephemeralAgent?: TEphemeralAgent;
+  isTemporary?: boolean;
+}
+
+export interface ToolApprovalResumeRequest extends ResumeContextEcho {
+  conversationId: string;
+  actionId: string;
+  decisions: Agents.ToolApprovalResolution[];
+}
+
+export interface AskUserQuestionResumeRequest extends ResumeContextEcho {
+  conversationId: string;
+  actionId: string;
+  answer: string;
+}
+
+interface ResumeWireBody extends Record<string, unknown> {
+  conversationId: string;
+  actionId: string;
+}
+
+const toResumeWire = (echo: ResumeContextEcho): Record<string, unknown> => ({
+  endpoint: echo.endpoint,
+  endpointType: echo.endpointType,
+  agent_id: echo.agentId,
+  model: echo.model,
+  spec: echo.spec,
+  promptPrefix: echo.promptPrefix,
+  ephemeralAgent: echo.ephemeralAgent,
+  isTemporary: echo.isTemporary,
+});
+
+/**
+ * Resumes a run paused for tool approval. The decisions array must contain one
+ * entry per paused `tool_call_id`; the continuation streams over the caller's
+ * existing GET stream (no re-subscribe needed on the live path).
+ */
+export const resumeToolApproval = (
+  client: HttpClient,
+  request: ToolApprovalResumeRequest,
+): Promise<ResumeAck> => {
+  const body: ResumeWireBody = {
+    ...toResumeWire(request),
+    conversationId: request.conversationId,
+    actionId: request.actionId,
+    decisions: request.decisions,
+  };
+  return client.post<ResumeAck, ResumeWireBody>(routes.agentsResume, body);
+};
+
+/** Resumes a run paused on an ask_user_question with the user's free-text answer. */
+export const resumeAskUserQuestion = (
+  client: HttpClient,
+  request: AskUserQuestionResumeRequest,
+): Promise<ResumeAck> => {
+  const body: ResumeWireBody = {
+    ...toResumeWire(request),
+    conversationId: request.conversationId,
+    actionId: request.actionId,
+    answer: request.answer,
+  };
+  return client.post<ResumeAck, ResumeWireBody>(routes.agentsResume, body);
+};
+
+/** Degradation codes returned by /steer on non-2xx responses (§5.1). */
+export type SteerDegradationCode =
+  | 'INVALID_CONVERSATION'
+  | 'EMPTY_TEXT'
+  | 'TOO_MANY_FILES'
+  | 'INVALID_FILES'
+  | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
+  | 'NO_ACTIVE_RUN'
+  | 'RUN_PAUSED'
+  | 'STEER_TOO_LONG'
+  | 'STEER_QUEUE_FULL'
+  | 'STEER_UNSUPPORTED';
+
+export interface SteerQueued {
+  ok: true;
+  steerId: string;
+  position: number;
+  conversationId: string;
+}
+
+export interface SteerRejected {
+  ok: false;
+  status?: number;
+  code?: SteerDegradationCode;
+  maxLength?: number;
+}
+
+export type SteerResult = SteerQueued | SteerRejected;
+
+interface SteerWireResponse {
+  status?: string;
+  steerId?: string;
+  position?: number;
+  conversationId?: string;
+  code?: SteerDegradationCode;
+  maxLength?: number;
+}
+
+/** Queues a steer message onto a live run. Returns a discriminated result so the
+ *  caller can render the queued chip or a friendly degradation message. */
+export const steerGeneration = async (
+  client: HttpClient,
+  conversationId: string,
+  text: string,
+  files?: Partial<TFile>[],
+): Promise<SteerResult> => {
+  try {
+    const body = await client.post<SteerWireResponse, Record<string, unknown>>(routes.agentsSteer, {
+      conversationId,
+      text,
+      files,
+    });
+    return {
+      ok: true,
+      steerId: body.steerId ?? '',
+      position: body.position ?? 0,
+      conversationId: body.conversationId ?? conversationId,
+    };
+  } catch (error) {
+    const status = httpStatus(error);
+    const data = extractSteerError(error);
+    return { ok: false, status, code: data.code, maxLength: data.maxLength };
+  }
+};
+
+const extractSteerError = (error: unknown): { code?: SteerDegradationCode; maxLength?: number } => {
+  if (typeof error !== 'object' || error === null) {
+    return {};
+  }
+  const response = (error as { response?: { data?: SteerWireResponse } }).response;
+  const data = response?.data;
+  if (!data) {
+    return {};
+  }
+  return { code: data.code, maxLength: data.maxLength };
+};
+
+export interface SteerCancelResult {
+  removed: boolean;
+}
+
+/** Cancels a still-queued steer before it is injected. `removed:false` is not an error. */
+export const cancelSteer = async (
+  client: HttpClient,
+  conversationId: string,
+  steerId: string,
+): Promise<SteerCancelResult> => {
+  try {
+    const result = await client.post<{ removed?: boolean }, Record<string, unknown>>(
+      routes.agentsSteerCancel,
+      { conversationId, steerId },
+    );
+    return { removed: result.removed === true };
+  } catch {
+    return { removed: false };
+  }
+};

@@ -89,6 +89,18 @@ const TOGGLE_RULES: ToggleRule[] = [
     capability: AgentCapabilities.memory,
     permissionType: PermissionTypes.MEMORIES,
   },
+  {
+    key: 'ask_user_question',
+    label: 'Ask-user question',
+    description: 'Let the model pause and ask you a clarifying question',
+    capability: AgentCapabilities.ask_user_question,
+  },
+  {
+    key: 'run_in_background',
+    label: 'Run in background',
+    description: 'Allow long-running tools to continue in the background',
+    capability: AgentCapabilities.run_in_background,
+  },
 ];
 
 /**

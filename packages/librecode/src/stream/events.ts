@@ -7,6 +7,7 @@ import {
 } from 'librechat-data-provider';
 
 import type {
+  Agents,
   TMessage,
   TAttachment,
   TPendingSteer,
@@ -43,11 +44,7 @@ export interface RunStepData {
 }
 
 /** Payload of `on_pending_action` (HITL tool approval / ask-user question). */
-export interface PendingActionData {
-  toolCallId?: string;
-  runId?: string;
-  type?: string;
-}
+export type PendingActionData = Agents.PendingAction;
 
 export type StepEventData =
   | MessageDeltaData

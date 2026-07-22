@@ -11,6 +11,9 @@ import {
 import {
   StepEvents,
   UsageEvents,
+  SteerEvents,
+  ContentTypes,
+  ApprovalEvents,
   EModelEndpoint,
   isAgentsEndpoint,
   defaultAgentCapabilities,
@@ -24,8 +27,10 @@ import type {
   TMessage,
   TAttachment,
   TConversation,
+  TPendingSteer,
   TTokenUsageEvent,
   TContextUsageEvent,
+  TSteerAppliedEvent,
 } from 'librechat-data-provider';
 import type {
   RunStepData,
@@ -46,6 +51,7 @@ import type { BootstrapConfig } from './bootstrap.js';
 import type { UserKeyStatus } from '../keys/service.js';
 import type { Command, CommandContext } from './commands.js';
 import type { ToolCompletedData } from './model.js';
+import type { ResumeContextEcho, SteerRejected } from '../chat/service.js';
 import type { ToolsState, BooleanToggleKey } from '../tools/state.js';
 import type { GatingInputs } from '../tools/gating.js';
 import type { McpServerInfo, McpConnectionStatusEntry } from '../mcp/service.js';
@@ -76,7 +82,15 @@ import { getConversation, getMessages, listConversations } from '../conversation
 import { AGENT_VIEW_PERMISSION, listAgents } from '../agents/service.js';
 import { activeBranch, resolveParentMessageId } from '../threading/leaf.js';
 import { listPresets, savePreset } from '../presets/service.js';
-import { abortGeneration, getStatus, startGeneration } from '../chat/service.js';
+import {
+  abortGeneration,
+  getStatus,
+  startGeneration,
+  resumeToolApproval,
+  resumeAskUserQuestion,
+  steerGeneration,
+  cancelSteer,
+} from '../chat/service.js';
 import { contentPartsText, dispatchFrame } from '../stream/events.js';
 import { Picker, PromptInput, TogglePicker } from './picker.js';
 import { editorTheme, roles, selectListTheme, settingsListTheme } from './theme.js';
@@ -107,6 +121,28 @@ const CTRL_C_WINDOW_MS = 2000;
 const SPINNER_INTERVAL_MS = 90;
 const NEW_CONVERSATION_KEY = '__new__';
 const MCP_TOGGLE_PREFIX = 'mcp:';
+const MAX_ARGS_PREVIEW = 200;
+
+/** A compact, single-line preview of tool-call arguments for prompts/cards. */
+const argsToDisplay = (args: string | Record<string, unknown>): string => {
+  const text = typeof args === 'string' ? args : JSON.stringify(args);
+  if (!text || text === '{}') {
+    return '';
+  }
+  return text.length > MAX_ARGS_PREVIEW ? `${text.slice(0, MAX_ARGS_PREVIEW)}…` : text;
+};
+
+/** The editable JSON representation of tool-call arguments (always an object). */
+const argsToJson = (args: string | Record<string, unknown>): string => {
+  if (typeof args !== 'string') {
+    return JSON.stringify(args, null, 2);
+  }
+  try {
+    return JSON.stringify(JSON.parse(args), null, 2);
+  } catch {
+    return args;
+  }
+};
 
 interface TurnOptions {
   text: string;
@@ -156,6 +192,11 @@ export class App {
   private readonly toolsByConversation = new Map<string, ToolsState>();
   private toolsState: ToolsState = createToolsState();
   private gatingInputs: GatingInputs | null = null;
+
+  private pendingAction: Agents.PendingAction | null = null;
+  private readonly sessionAutoApprove = new Set<string>();
+  private readonly queuedSteers = new Map<string, { text: string; position: number }>();
+  private lastSteerId: string | null = null;
 
   constructor(
     private readonly session: Session,
@@ -225,6 +266,7 @@ export class App {
       continueGeneration: () => void this.continueGeneration(),
       showToolsPicker: () => void this.showToolsPicker(),
       showMcpMenu: () => void this.showMcpMenu(),
+      steer: (args) => void this.steer(args),
     };
   }
 
@@ -946,11 +988,25 @@ export class App {
         this.lastContext = resumeState.contextUsage;
         this.status.gauge = gaugeFrom(resumeState.contextUsage);
       }
+      this.recoverPendingSteers(resumeState.pendingSteers);
     }
     for (const event of frame.pendingEvents ?? []) {
       dispatchFrame(event, listener);
     }
+    if (resumeState?.pendingAction) {
+      this.onPendingAction(resumeState.pendingAction, model, rerender);
+    }
     rerender();
+  }
+
+  private recoverPendingSteers(steers?: TPendingSteer[]): void {
+    for (const steer of steers ?? []) {
+      this.notice(
+        `Steer still queued (not yet applied): "${steer.text}". Cancel with /steer cancel ${steer.steerId.slice(0, 8)}.`,
+      );
+      this.queuedSteers.set(steer.steerId, { text: steer.text, position: 0 });
+      this.lastSteerId = steer.steerId;
+    }
   }
 
   private captureFinal(frame: FinalFrame): void {
@@ -967,6 +1023,17 @@ export class App {
       this.lastUserMessageId = request.messageId ?? this.lastUserMessageId;
       this.lastUserParentId = request.parentMessageId ?? null;
     }
+    this.pendingAction = null;
+    this.reportUnappliedSteers(frame.pendingSteers);
+  }
+
+  private reportUnappliedSteers(steers?: TPendingSteer[]): void {
+    for (const steer of steers ?? []) {
+      this.queuedSteers.delete(steer.steerId);
+      this.notice(
+        `Steer not applied before the run ended: "${steer.text}". Resend it as a normal message.`,
+      );
+    }
   }
 
   private onStepEvent(
@@ -975,6 +1042,14 @@ export class App {
     model: AssistantModel,
     rerender: () => void,
   ): void {
+    if (name === ApprovalEvents.ON_PENDING_ACTION) {
+      this.onPendingAction(data as Agents.PendingAction, model, rerender);
+      return;
+    }
+    if (name === SteerEvents.ON_STEER_APPLIED) {
+      this.onSteerApplied(data as TSteerAppliedEvent);
+      return;
+    }
     if (name === StepEvents.ON_MESSAGE_DELTA) {
       model.appendText(data as MessageDeltaData);
       rerender();
@@ -1029,7 +1104,8 @@ export class App {
       return;
     }
     try {
-      await abortGeneration(this.session.client, this.streamId);
+      const result = await abortGeneration(this.session.client, this.streamId);
+      this.reportUnappliedSteers(result.pendingSteers);
     } catch (error) {
       this.notice(`abort failed: ${this.errorText(error)}`);
       this.tui.requestRender();
@@ -1503,6 +1579,435 @@ export class App {
     }
   }
 
+  // --- HITL approvals + ask_user_question --------------------------------
+
+  private onPendingAction(
+    action: Agents.PendingAction,
+    model: AssistantModel,
+    rerender: () => void,
+  ): void {
+    if (this.pendingAction?.actionId === action.actionId) {
+      return;
+    }
+    this.pendingAction = action;
+    const payload = action.payload;
+    if (payload.type === 'ask_user_question') {
+      void this.promptAskUserQuestion(action, payload.question);
+      return;
+    }
+    for (const request of payload.action_requests) {
+      model.ensureToolCard(request.tool_call_id, request.name, argsToDisplay(request.arguments));
+      model.setApproval(request.tool_call_id, 'pending');
+    }
+    rerender();
+    void this.promptToolApproval(action, payload, model, rerender);
+  }
+
+  private async promptToolApproval(
+    action: Agents.PendingAction,
+    payload: Agents.ToolApprovalInterruptPayload,
+    model: AssistantModel,
+    rerender: () => void,
+  ): Promise<void> {
+    const reviewByCallId = new Map(
+      payload.review_configs.map((config) => [config.tool_call_id, config]),
+    );
+    const decisions: Agents.ToolApprovalResolution[] = [];
+
+    for (const request of payload.action_requests) {
+      const allowed = reviewByCallId.get(request.tool_call_id)?.allowed_decisions ?? [
+        'approve',
+        'reject',
+        'edit',
+      ];
+
+      if (this.sessionAutoApprove.has(request.name) && allowed.includes('approve')) {
+        decisions.push({
+          tool_call_id: request.tool_call_id,
+          decision: 'approve',
+          scope: 'session',
+        });
+        model.setApproval(request.tool_call_id, 'approved');
+        this.notice(`Auto-approved "${request.name}" (session scope, client-side).`);
+        rerender();
+        continue;
+      }
+
+      const outcome = await this.collectDecision(request, allowed);
+      decisions.push(outcome.resolution);
+      model.setApproval(request.tool_call_id, outcome.stamp);
+      if (outcome.session) {
+        this.sessionAutoApprove.add(request.name);
+      }
+      rerender();
+    }
+
+    await this.sendResume(action, { decisions });
+  }
+
+  private async collectDecision(
+    request: Agents.ToolApprovalRequest,
+    allowed: Agents.ToolApprovalDecisionType[],
+  ): Promise<{
+    resolution: Agents.ToolApprovalResolution;
+    stamp: 'approved' | 'rejected' | 'edited' | 'responded';
+    session: boolean;
+  }> {
+    const reject = (
+      reason?: string,
+    ): {
+      resolution: Agents.ToolApprovalResolution;
+      stamp: 'rejected';
+      session: boolean;
+    } => ({
+      resolution: { tool_call_id: request.tool_call_id, decision: 'reject', reason },
+      stamp: 'rejected',
+      session: false,
+    });
+
+    const preview = argsToDisplay(request.arguments);
+    this.notice(
+      `Tool approval requested: ${request.name}${preview ? ` — args: ${preview}` : ' (no arguments)'}`,
+    );
+
+    const options: PickerItem<string>[] = [];
+    if (allowed.includes('approve')) {
+      options.push({ value: 'approve', label: 'Approve — run the tool as-is', data: 'approve' });
+      options.push({
+        value: 'approve_session',
+        label: 'Approve + auto-approve this tool for the session (client-side only)',
+        data: 'approve_session',
+      });
+    }
+    if (allowed.includes('edit')) {
+      options.push({ value: 'edit', label: 'Edit arguments, then run', data: 'edit' });
+    }
+    if (allowed.includes('respond')) {
+      options.push({
+        value: 'respond',
+        label: 'Respond with text (skip the tool, feed text to the model)',
+        data: 'respond',
+      });
+    }
+    if (allowed.includes('reject')) {
+      options.push({ value: 'reject', label: 'Reject — skip the tool', data: 'reject' });
+    }
+
+    const choice = await this.selectFromList(`Approve tool: ${request.name}`, options);
+    if (choice === null) {
+      this.notice('Approval cancelled — rejecting this tool call.');
+      return reject('User cancelled the approval prompt');
+    }
+    if (choice === 'reject') {
+      return reject();
+    }
+    if (choice === 'approve' || choice === 'approve_session') {
+      const session = choice === 'approve_session';
+      return {
+        resolution: {
+          tool_call_id: request.tool_call_id,
+          decision: 'approve',
+          scope: session ? 'session' : 'once',
+        },
+        stamp: 'approved',
+        session,
+      };
+    }
+    if (choice === 'edit') {
+      const edited = await this.promptEditArguments(request);
+      if (edited === null) {
+        this.notice('Edit cancelled — rejecting this tool call.');
+        return reject('User cancelled argument editing');
+      }
+      return {
+        resolution: {
+          tool_call_id: request.tool_call_id,
+          decision: 'edit',
+          editedArguments: edited,
+        },
+        stamp: 'edited',
+        session: false,
+      };
+    }
+    const responseText = await this.promptResponseText(request);
+    if (responseText === null) {
+      this.notice('Response cancelled — rejecting this tool call.');
+      return reject('User cancelled the tool response');
+    }
+    return {
+      resolution: { tool_call_id: request.tool_call_id, decision: 'respond', responseText },
+      stamp: 'responded',
+      session: false,
+    };
+  }
+
+  private async promptEditArguments(
+    request: Agents.ToolApprovalRequest,
+  ): Promise<Record<string, unknown> | null> {
+    let current = argsToJson(request.arguments);
+    for (;;) {
+      const value = await this.promptForValue(`Edit arguments for ${request.name} (JSON object)`, {
+        hint: 'Valid JSON object. Enter to submit, Esc to cancel.',
+        initial: current,
+      });
+      if (value === null) {
+        return null;
+      }
+      current = value;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(value);
+      } catch {
+        this.notice('Invalid JSON — please try again.');
+        continue;
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        this.notice('Edited arguments must be a JSON object — please try again.');
+        continue;
+      }
+      return parsed as Record<string, unknown>;
+    }
+  }
+
+  private async promptResponseText(request: Agents.ToolApprovalRequest): Promise<string | null> {
+    for (;;) {
+      const value = await this.promptForValue(`Response for ${request.name} (fed to the model)`, {
+        hint: 'Non-empty text. Enter to submit, Esc to cancel.',
+      });
+      if (value === null) {
+        return null;
+      }
+      if (value.trim() !== '') {
+        return value;
+      }
+      this.notice('Response text cannot be empty — please try again.');
+    }
+  }
+
+  private async promptAskUserQuestion(
+    action: Agents.PendingAction,
+    question: Agents.AskUserQuestionRequest,
+  ): Promise<void> {
+    this.notice(`The model is asking: ${question.question}`);
+    if (question.description) {
+      this.notice(question.description);
+    }
+
+    let answer: string | null;
+    if (question.options && question.options.length > 0) {
+      answer = question.multiSelect
+        ? await this.multiSelectAnswer(question)
+        : await this.selectFromList(
+            'Choose an answer',
+            question.options.map((option) => ({
+              value: option.value,
+              label: option.label,
+              data: option.value,
+            })),
+          );
+    } else {
+      answer = await this.promptForValue('Your answer', {
+        hint: 'Enter to submit, Esc to leave the run paused.',
+      });
+    }
+
+    if (answer === null || answer.trim() === '') {
+      this.notice('No answer given — the run stays paused.');
+      return;
+    }
+    await this.sendResume(action, { answer });
+  }
+
+  private multiSelectAnswer(question: Agents.AskUserQuestionRequest): Promise<string | null> {
+    return new Promise((resolve) => {
+      const selected = new Set<string>();
+      const rows: ToggleRow[] = (question.options ?? []).map((option) => ({
+        id: option.value,
+        label: option.label,
+        enabled: false,
+        available: true,
+      }));
+      const picker = new TogglePicker(`${question.question} (select any)`, rows, settingsListTheme);
+      picker.onToggle = (id, enabled) => {
+        if (enabled) {
+          selected.add(id);
+        } else {
+          selected.delete(id);
+        }
+      };
+      picker.onClose = () => {
+        this.restoreEditor();
+        resolve(selected.size > 0 ? [...selected].join(', ') : null);
+      };
+      this.swapEditor(picker, picker);
+    });
+  }
+
+  private selectFromList<T>(title: string, items: PickerItem<T>[]): Promise<T | null> {
+    return new Promise((resolve) => {
+      const picker = new Picker<T>(title, items, selectListTheme);
+      picker.onCancel = () => {
+        this.restoreEditor();
+        resolve(null);
+      };
+      picker.onSubmit = (item) => {
+        this.restoreEditor();
+        resolve(item.data);
+      };
+      this.swapEditor(picker, picker);
+    });
+  }
+
+  private resumeEcho(): ResumeContextEcho {
+    return {
+      endpoint: this.selection.endpoint,
+      endpointType: this.selection.endpointType,
+      agentId: this.selection.agentId,
+      model: this.selection.model,
+      spec: this.selection.spec,
+      ephemeralAgent: toEphemeralAgent(this.toolsState),
+      isTemporary: this.conversationId ? this.activeConversationTemporary : this.pendingTemporary,
+    };
+  }
+
+  private async sendResume(
+    action: Agents.PendingAction,
+    body: { decisions: Agents.ToolApprovalResolution[] } | { answer: string },
+  ): Promise<void> {
+    const conversationId = action.conversationId ?? action.streamId ?? this.conversationId ?? '';
+    const echo = this.resumeEcho();
+    try {
+      if ('answer' in body) {
+        await resumeAskUserQuestion(this.session.client, {
+          ...echo,
+          conversationId,
+          actionId: action.actionId,
+          answer: body.answer,
+        });
+      } else {
+        await resumeToolApproval(this.session.client, {
+          ...echo,
+          conversationId,
+          actionId: action.actionId,
+          decisions: body.decisions,
+        });
+      }
+      this.pendingAction = null;
+      this.notice('Decision sent — continuing on the existing stream…');
+    } catch (error) {
+      this.notice(`Resume failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  // --- steering ----------------------------------------------------------
+
+  private async steer(args: string): Promise<void> {
+    const trimmed = args.trim();
+    if (trimmed.startsWith('cancel')) {
+      await this.cancelSteerCommand(trimmed.slice('cancel'.length).trim());
+      return;
+    }
+    if (trimmed === '') {
+      this.notice('Usage: /steer <text>  or  /steer cancel <id|last>');
+      this.tui.requestRender();
+      return;
+    }
+    const conversationId = this.streamId ?? this.conversationId;
+    if (!conversationId) {
+      this.notice('Nothing to steer — start a message first.');
+      this.tui.requestRender();
+      return;
+    }
+
+    const result = await steerGeneration(this.session.client, conversationId, trimmed);
+    if (result.ok) {
+      this.queuedSteers.set(result.steerId, { text: trimmed, position: result.position });
+      this.lastSteerId = result.steerId;
+      this.notice(
+        `Steer queued at position ${result.position} (${result.steerId.slice(0, 8)}). ` +
+          'Cancel with /steer cancel last.',
+      );
+    } else {
+      this.notice(this.steerDegradationMessage(result));
+    }
+    this.tui.requestRender();
+  }
+
+  private steerDegradationMessage(result: SteerRejected): string {
+    switch (result.code) {
+      case 'NO_ACTIVE_RUN':
+        return 'No active generation to steer — send your text as a normal message instead.';
+      case 'RUN_PAUSED':
+        return 'The run is paused for approval — resolve the approval prompt first, then steer.';
+      case 'STEER_TOO_LONG':
+        return `Steer text is too long (max ${result.maxLength ?? 'n/a'} chars). Shorten it.`;
+      case 'STEER_QUEUE_FULL':
+        return 'Too many queued steers — wait for some to apply before adding more.';
+      case 'STEER_UNSUPPORTED':
+        return 'This model/run cannot accept steers.';
+      case 'EMPTY_TEXT':
+        return 'Steer text is empty.';
+      case 'INVALID_CONVERSATION':
+        return 'Cannot steer this conversation.';
+      case 'TOO_MANY_FILES':
+      case 'INVALID_FILES':
+        return 'Steer file attachments were rejected.';
+      case 'UNAUTHORIZED':
+      case 'FORBIDDEN':
+        return 'You are not permitted to steer this run.';
+      default:
+        return `Steer failed${result.status ? ` (HTTP ${result.status})` : ''}${
+          result.code ? `: ${result.code}` : ''
+        }.`;
+    }
+  }
+
+  private async cancelSteerCommand(idArg: string): Promise<void> {
+    const conversationId = this.streamId ?? this.conversationId;
+    if (!conversationId) {
+      this.notice('No active run to cancel a steer on.');
+      this.tui.requestRender();
+      return;
+    }
+    const steerId =
+      idArg === '' || idArg === 'last' ? this.lastSteerId : this.resolveSteerId(idArg);
+    if (!steerId) {
+      this.notice('No queued steer to cancel.');
+      this.tui.requestRender();
+      return;
+    }
+    const { removed } = await cancelSteer(this.session.client, conversationId, steerId);
+    if (removed) {
+      this.queuedSteers.delete(steerId);
+      this.notice(`Cancelled steer ${steerId.slice(0, 8)}.`);
+    } else {
+      this.notice('Steer not cancelled — it was already applied or the run ended.');
+    }
+    this.tui.requestRender();
+  }
+
+  private resolveSteerId(idArg: string): string | null {
+    if (this.queuedSteers.has(idArg)) {
+      return idArg;
+    }
+    for (const steerId of this.queuedSteers.keys()) {
+      if (steerId.startsWith(idArg)) {
+        return steerId;
+      }
+    }
+    return null;
+  }
+
+  private onSteerApplied(event: TSteerAppliedEvent): void {
+    if (event.steerId) {
+      this.queuedSteers.delete(event.steerId);
+    }
+    const text = event.part?.[ContentTypes.STEER] ?? '';
+    this.notice(`↪ steer applied: ${text}`);
+    this.tui.requestRender();
+  }
+
   // --- modal editor swap (showSelector pattern) --------------------------
 
   private swapEditor(component: Component, focus: Component): void {
@@ -1521,7 +2026,7 @@ export class App {
 
   private promptForValue(
     label: string,
-    options: { mask?: boolean; hint?: string },
+    options: { mask?: boolean; hint?: string; initial?: string },
   ): Promise<string | null> {
     return new Promise((resolve) => {
       const prompt = new PromptInput(label, options);

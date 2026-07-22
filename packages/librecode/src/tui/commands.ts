@@ -19,6 +19,7 @@ export interface CommandContext {
   continueGeneration(): void;
   showToolsPicker(): void;
   showMcpMenu(): void;
+  steer(args: string): void;
 }
 
 export interface Command {
@@ -94,6 +95,12 @@ export const buildRegistry = (): Map<string, Command> => {
       name: 'mcp',
       description: 'Manage MCP servers (tools, credentials, auth)',
       run: (ctx) => ctx.showMcpMenu(),
+    },
+    {
+      name: 'steer',
+      description: 'Steer the live run (/steer <text> · /steer cancel <id|last>)',
+      argumentHint: '<text> | cancel <id|last>',
+      run: (ctx, args) => ctx.steer(args),
     },
     {
       name: 'temp',

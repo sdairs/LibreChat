@@ -1,4 +1,11 @@
-import { Permissions, EModelEndpoint, PermissionTypes, StepEvents } from 'librechat-data-provider';
+import {
+  Permissions,
+  SteerEvents,
+  EModelEndpoint,
+  ApprovalEvents,
+  PermissionTypes,
+  StepEvents,
+} from 'librechat-data-provider';
 
 import type {
   Agents,
@@ -6,15 +13,25 @@ import type {
   TStartupConfig,
   TEndpointsConfig,
   TModelsConfig,
+  TSteerAppliedEvent,
 } from 'librechat-data-provider';
 import type { FinalFrame, MessageDeltaData, StreamListener } from './stream/events.js';
+import type { ResumeContextEcho, SteerResult } from './chat/service.js';
 import type { Session } from './session.js';
 
 import { resolveDefaultSelection, selectionForAgent, modelSelectEnabled } from './tui/selection.js';
 import { checkUserKey, putUserKey, deleteUserKey, chatKeyValue } from './keys/service.js';
 import { getMessages, listConversations } from './conversations/service.js';
 import { listPresets, savePreset, deletePreset } from './presets/service.js';
-import { abortGeneration, startGeneration } from './chat/service.js';
+import {
+  abortGeneration,
+  startGeneration,
+  getStatus,
+  resumeToolApproval,
+  resumeAskUserQuestion,
+  steerGeneration,
+  cancelSteer,
+} from './chat/service.js';
 import { activeBranch, resolveParentMessageId } from './threading/leaf.js';
 import { deltaText, contentPartsText } from './stream/events.js';
 import { AGENT_VIEW_PERMISSION, listAgents } from './agents/service.js';
@@ -74,21 +91,74 @@ const streamRun = async (
   return { final, text };
 };
 
-/** Streams a run into an {@link AssistantModel}, capturing text + tool-call parts. */
-const streamRunWithTools = async (
+type HitlDecision =
+  | { decisions: Agents.ToolApprovalResolution[] }
+  | { answer: string }
+  | { observe: true };
+
+interface HitlRunResult {
+  final: FinalFrame | null;
+  text: string;
+  tools: ToolPart[];
+  pendingActions: Agents.PendingAction[];
+  steerApplied: TSteerAppliedEvent[];
+}
+
+interface HitlRunOptions {
+  conversationId: string;
+  echo: ResumeContextEcho;
+  resume?: boolean;
+  signal?: AbortSignal;
+  decide?: (action: Agents.PendingAction) => HitlDecision;
+  onFirstDelta?: () => void;
+}
+
+const argsText = (args: string | Record<string, unknown>): string =>
+  typeof args === 'string' ? args : JSON.stringify(args);
+
+/**
+ * Streams a run, capturing pending actions + steer-applied events, and resolves
+ * each pending action headlessly via the `decide` callback by POSTing /resume on
+ * the SAME open stream — exactly the App's live HITL path.
+ */
+const streamRunHitl = async (
   session: Session,
   streamId: string,
-): Promise<{ final: FinalFrame | null; text: string; tools: ToolPart[] }> => {
+  opts: HitlRunOptions,
+): Promise<HitlRunResult> => {
   const model = new AssistantModel();
   let final: FinalFrame | null = null;
   let text = '';
+  let firstDeltaFired = false;
+  const pendingActions: Agents.PendingAction[] = [];
+  const steerApplied: TSteerAppliedEvent[] = [];
+  const resumePromises: Promise<unknown>[] = [];
+
   const listener: StreamListener = {
+    onSync: (frame) => {
+      const action = frame.resumeState?.pendingAction;
+      if (action) {
+        handlePending(action);
+      }
+    },
     onStepEvent: (name, data: StepEventData) => {
+      if (name === ApprovalEvents.ON_PENDING_ACTION) {
+        handlePending(data as Agents.PendingAction);
+        return;
+      }
+      if (name === SteerEvents.ON_STEER_APPLIED) {
+        steerApplied.push(data as TSteerAppliedEvent);
+        return;
+      }
       if (name === StepEvents.ON_MESSAGE_DELTA) {
         const chunk = deltaText(data as MessageDeltaData);
         if (chunk) {
           text += chunk;
           model.appendText(data as MessageDeltaData);
+          if (!firstDeltaFired) {
+            firstDeltaFired = true;
+            opts.onFirstDelta?.();
+          }
         }
         return;
       }
@@ -111,9 +181,62 @@ const streamRunWithTools = async (
       throw new Error(error.message ?? error.error ?? 'stream error');
     },
   };
-  await subscribeStream(session.baseURL, session.token, streamId, listener, {});
+
+  const handlePending = (action: Agents.PendingAction): void => {
+    if (pendingActions.some((existing) => existing.actionId === action.actionId)) {
+      return;
+    }
+    pendingActions.push(action);
+    if (action.payload.type === 'tool_approval') {
+      for (const request of action.payload.action_requests) {
+        model.ensureToolCard(request.tool_call_id, request.name, argsText(request.arguments));
+        model.setApproval(request.tool_call_id, 'pending');
+      }
+    }
+    const decision = opts.decide?.(action);
+    if (!decision || 'observe' in decision) {
+      return;
+    }
+    resumePromises.push(
+      (async () => {
+        if ('answer' in decision) {
+          await resumeAskUserQuestion(session.client, {
+            ...opts.echo,
+            conversationId: opts.conversationId,
+            actionId: action.actionId,
+            answer: decision.answer,
+          });
+        } else {
+          await resumeToolApproval(session.client, {
+            ...opts.echo,
+            conversationId: opts.conversationId,
+            actionId: action.actionId,
+            decisions: decision.decisions,
+          });
+        }
+      })(),
+    );
+  };
+
+  await subscribeStream(session.baseURL, session.token, streamId, listener, {
+    resume: opts.resume,
+    signal: opts.signal,
+  });
+  await Promise.allSettled(resumePromises);
   const tools = model.parts.filter((part): part is ToolPart => part.kind === 'tool');
-  return { final, text, tools };
+  return { final, text, tools, pendingActions, steerApplied };
+};
+
+const approveAll = (action: Agents.PendingAction): HitlDecision => {
+  if (action.payload.type !== 'tool_approval') {
+    return { answer: 'ok' };
+  }
+  return {
+    decisions: action.payload.action_requests.map((request) => ({
+      tool_call_id: request.tool_call_id,
+      decision: 'approve' as const,
+    })),
+  };
 };
 
 // --- selection policy (pure) ------------------------------------------------
@@ -704,9 +827,16 @@ const verifyMcp = async (session: Session): Promise<void> => {
       `mcpToolsAllowed=${mcpToolsAllowed(liveGate)}, everything offered=${liveMcp[0]?.available}, webSearchAuth=${webAuth}`,
     );
 
-    // Send on the openAI endpoint with the MCP server enabled ephemerally.
+    // Send on the openAI endpoint with the MCP server enabled ephemerally. With
+    // toolApproval enabled the get-sum call pauses; approve it headlessly so this
+    // step keeps verifying the tool path (HITL approve is covered in its own step).
     const state = createToolsState();
     state.mcp.add('everything');
+    const echo: ResumeContextEcho = {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      ephemeralAgent: toEphemeralAgent(state),
+    };
     const start = await startGeneration(session.client, {
       endpoint: ENDPOINT,
       model: MODEL,
@@ -714,7 +844,16 @@ const verifyMcp = async (session: Session): Promise<void> => {
       conversationId: null,
       ephemeralAgent: toEphemeralAgent(state),
     });
-    const { final, text, tools: toolParts } = await streamRunWithTools(session, start.streamId);
+    const {
+      final,
+      text,
+      tools: toolParts,
+      pendingActions,
+    } = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      decide: approveAll,
+    });
     const sumCall = toolParts.find((t) => /sum/i.test(t.name));
     const output = sumCall?.output ?? '';
     const answered =
@@ -722,7 +861,7 @@ const verifyMcp = async (session: Session): Promise<void> => {
     record(
       'mcp.ephemeralToolCall',
       Boolean(sumCall) && /7/.test(output) && answered,
-      `toolCall name=${sumCall?.name} status=${sumCall?.status} args="${sumCall?.args.trim()}" output="${output.trim().slice(0, 60)}" answer7=${answered}`,
+      `toolCall name=${sumCall?.name} status=${sumCall?.status} args="${sumCall?.args.trim()}" output="${output.trim().slice(0, 60)}" answer7=${answered} (HITL pauses=${pendingActions.length}, auto-approved)`,
     );
 
     // Persisted tool-call part (cross-client) + tools/calls route reality.
@@ -780,6 +919,419 @@ const verifyOAuth = async (session: Session): Promise<void> => {
   }
 };
 
+// --- M3 part 2: HITL tool approval (approve / reject / edit / respond) -------
+
+const msg = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+const answerHas = (result: { text: string; final: FinalFrame | null }, needle: RegExp): boolean =>
+  needle.test(result.text) || needle.test(contentPartsText(result.final?.responseMessage?.content));
+
+const firstToolApproval = (
+  action?: Agents.PendingAction,
+): Agents.ToolApprovalRequest | undefined =>
+  action?.payload.type === 'tool_approval' ? action.payload.action_requests[0] : undefined;
+
+const SUM_PROMPT = 'Use the get-sum tool to add 3 and 4, then state only the numeric result.';
+
+const ephemeralMcpEcho = (): {
+  echo: ResumeContextEcho;
+  ephemeralAgent: ReturnType<typeof toEphemeralAgent>;
+} => {
+  const state = createToolsState();
+  state.mcp.add('everything');
+  const ephemeralAgent = toEphemeralAgent(state);
+  return { echo: { endpoint: ENDPOINT, model: MODEL, ephemeralAgent }, ephemeralAgent };
+};
+
+const buildEditedSum = (
+  original: Record<string, unknown>,
+): { editedArguments: Record<string, unknown>; expected: number } => {
+  const keys = Object.keys(original);
+  for (const key of keys) {
+    if (Array.isArray(original[key])) {
+      return { editedArguments: { [key]: [10, 20] }, expected: 30 };
+    }
+  }
+  if (keys.length >= 2) {
+    return { editedArguments: { [keys[0]]: 10, [keys[1]]: 20 }, expected: 30 };
+  }
+  return { editedArguments: { a: 10, b: 20 }, expected: 30 };
+};
+
+const verifyHitl = async (session: Session): Promise<void> => {
+  heading('13 — HITL tool approval (approve / reject / edit)');
+  const { echo, ephemeralAgent } = ephemeralMcpEcho();
+
+  try {
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: SUM_PROMPT,
+      conversationId: null,
+      ephemeralAgent,
+    });
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      decide: approveAll,
+    });
+    const request = firstToolApproval(result.pendingActions[0]);
+    const review =
+      result.pendingActions[0]?.payload.type === 'tool_approval'
+        ? result.pendingActions[0].payload.review_configs[0]
+        : undefined;
+    const sum = result.tools.find((tool) => /sum/i.test(tool.name));
+    const answered = answerHas(result, /\b7\b/);
+    record(
+      'hitl.approve',
+      Boolean(request) &&
+        request?.tool_call_id === review?.tool_call_id &&
+        /7/.test(sum?.output ?? '') &&
+        answered,
+      `pauses=${result.pendingActions.length} allowed=[${review?.allowed_decisions?.join(',')}] joinByCallId=${request?.tool_call_id === review?.tool_call_id} toolStamp=${sum?.approval} output="${(sum?.output ?? '').trim().slice(0, 30)}" answered7=${answered}`,
+    );
+  } catch (error) {
+    record('hitl.approve', false, msg(error));
+  }
+
+  try {
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: SUM_PROMPT,
+      conversationId: null,
+      ephemeralAgent,
+    });
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      decide: (action) =>
+        action.payload.type === 'tool_approval'
+          ? {
+              decisions: action.payload.action_requests.map((requestItem) => ({
+                tool_call_id: requestItem.tool_call_id,
+                decision: 'reject' as const,
+                reason: 'verify: rejected by user',
+              })),
+            }
+          : { answer: 'no' },
+    });
+    const sum = result.tools.find((tool) => /sum/i.test(tool.name));
+    record(
+      'hitl.reject',
+      result.pendingActions.length >= 1 &&
+        result.final?.responseMessage != null &&
+        !/7/.test(sum?.output ?? ''),
+      `pauses=${result.pendingActions.length} completed=${result.final?.responseMessage != null} toolStamp=${sum?.approval} toolOutput="${(sum?.output ?? '').trim().slice(0, 30)}" reply="${result.text.trim().slice(0, 60)}"`,
+    );
+  } catch (error) {
+    record('hitl.reject', false, msg(error));
+  }
+
+  try {
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: SUM_PROMPT,
+      conversationId: null,
+      ephemeralAgent,
+    });
+    let editedArguments: Record<string, unknown> = { a: 10, b: 20 };
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      decide: (action) => {
+        if (action.payload.type !== 'tool_approval') {
+          return { answer: 'ok' };
+        }
+        const request = action.payload.action_requests[0];
+        const original = typeof request.arguments === 'string' ? {} : (request.arguments ?? {});
+        editedArguments = buildEditedSum(original).editedArguments;
+        return {
+          decisions: action.payload.action_requests.map((requestItem) => ({
+            tool_call_id: requestItem.tool_call_id,
+            decision: 'edit' as const,
+            editedArguments,
+          })),
+        };
+      },
+    });
+    const sum = result.tools.find((tool) => /sum/i.test(tool.name));
+    const got30 = /30/.test(sum?.output ?? '') || answerHas(result, /\b30\b/);
+    record(
+      'hitl.edit',
+      result.pendingActions.length >= 1 && got30 && !/\b7\b/.test(sum?.output ?? ''),
+      `editedArgs=${JSON.stringify(editedArguments)} toolStamp=${sum?.approval} output="${(sum?.output ?? '').trim().slice(0, 30)}" executed30=${got30} (original 3+4=7 replaced)`,
+    );
+  } catch (error) {
+    record('hitl.edit', false, msg(error));
+  }
+};
+
+const verifyHitlSavedAgent = async (session: Session): Promise<void> => {
+  heading('14 — HITL saved-agent fixture (MCP tool + endpoint approval)');
+  let agentId = '';
+  try {
+    const tools = await getMcpTools(session.client);
+    const getSum = tools.servers.everything?.tools.find((tool) => tool.name === 'get-sum');
+    const created = await session.client.post<{ id: string; name: string }, unknown>(
+      routes.agents,
+      {
+        name: 'LibreCode HITL Fixture',
+        provider: 'openAI',
+        model: MODEL,
+        instructions:
+          'When asked to add numbers, always call the get-sum tool and report only the numeric result.',
+        tools: getSum ? [getSum.pluginKey] : [],
+        model_parameters: {},
+      },
+    );
+    agentId = created.id;
+    const echo: ResumeContextEcho = { endpoint: EModelEndpoint.agents, agentId };
+    const start = await startGeneration(session.client, {
+      endpoint: EModelEndpoint.agents,
+      agentId,
+      key: chatKeyValue(EModelEndpoint.agents, { state: 'never' }),
+      text: 'Add 8 and 5 using your tool.',
+      conversationId: null,
+    });
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      decide: approveAll,
+    });
+    const answered = answerHas(result, /\b13\b/);
+    record(
+      'hitl.savedAgent',
+      result.pendingActions.length >= 1 && answered,
+      `agent=${agentId} toolAttached=${Boolean(getSum)} pauses=${result.pendingActions.length} answered13=${answered}`,
+    );
+  } catch (error) {
+    record('hitl.savedAgent', false, msg(error));
+  } finally {
+    if (agentId) {
+      await session.client.del<unknown>(routes.agentById(agentId)).catch(() => undefined);
+    }
+  }
+};
+
+const verifyAskUserQuestion = async (session: Session): Promise<void> => {
+  heading('15 — ask_user_question round-trip');
+  const state = createToolsState();
+  state.ask_user_question = true;
+  const ephemeralAgent = toEphemeralAgent(state);
+  const echo: ResumeContextEcho = { endpoint: ENDPOINT, model: MODEL, ephemeralAgent };
+  try {
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text:
+        'You MUST call the ask_user_question tool to ask me for my favorite color before answering. ' +
+        'Do not guess or answer until you have asked. After I answer, acknowledge my color.',
+      conversationId: null,
+      ephemeralAgent,
+    });
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      decide: (action) =>
+        action.payload.type === 'ask_user_question' ? { answer: 'blue' } : approveAll(action),
+    });
+    const ask = result.pendingActions.find((action) => action.payload.type === 'ask_user_question');
+    const question =
+      ask?.payload.type === 'ask_user_question' ? ask.payload.question.question : '(none)';
+    const mentioned = answerHas(result, /blue/i);
+    record(
+      'ask.roundtrip',
+      Boolean(ask) && result.final?.responseMessage != null && mentioned,
+      `askFired=${Boolean(ask)} question="${question.slice(0, 40)}" answered=blue mentionedInReply=${mentioned}`,
+    );
+  } catch (error) {
+    record('ask.roundtrip', false, msg(error));
+  }
+};
+
+const verifyReconnectApproval = async (session: Session): Promise<void> => {
+  heading('16 — reconnect into a paused approval (status + resumeState)');
+  const { echo, ephemeralAgent } = ephemeralMcpEcho();
+  try {
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: SUM_PROMPT,
+      conversationId: null,
+      ephemeralAgent,
+    });
+
+    const controller = new AbortController();
+    let pending: Agents.PendingAction | null = null;
+    let resolvePending: () => void = () => undefined;
+    const gotPending = new Promise<void>((resolve) => {
+      resolvePending = resolve;
+    });
+    const detach = subscribeStream(
+      session.baseURL,
+      session.token,
+      start.streamId,
+      {
+        onStepEvent: (name, data) => {
+          if (name === ApprovalEvents.ON_PENDING_ACTION) {
+            pending = data as Agents.PendingAction;
+            resolvePending();
+          }
+        },
+        onError: () => undefined,
+      },
+      { signal: controller.signal },
+    );
+    await gotPending;
+    controller.abort();
+    await detach.catch(() => undefined);
+
+    const status = await getStatus(session.client, start.conversationId);
+    const statusHasPending =
+      status.active === true &&
+      status.status === 'requires_action' &&
+      Boolean(status.pendingAction);
+
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      resume: true,
+      decide: approveAll,
+    });
+    const answered = answerHas(result, /\b7\b/);
+    record(
+      'reconnect.pausedApproval',
+      Boolean(pending) && statusHasPending && result.pendingActions.length >= 1 && answered,
+      `initialPause=${Boolean(pending)} status.active=${status.active} status.status=${status.status} status.pendingAction=${Boolean(status.pendingAction)} reattachSawPending=${result.pendingActions.length >= 1} completedAfterApprove=${answered}`,
+    );
+  } catch (error) {
+    record('reconnect.pausedApproval', false, msg(error));
+  }
+};
+
+const verifySteering = async (session: Session): Promise<void> => {
+  heading('17 — steering (queue at tool boundary, on_steer_applied, 404 after end)');
+  const { echo, ephemeralAgent } = ephemeralMcpEcho();
+  let conversationId = '';
+  try {
+    // A long-running MCP tool gives a wide `running` window: approve it, then
+    // steer WHILE it executes (steering a paused job returns 409 RUN_PAUSED), so
+    // the queued steer drains at the tool-batch boundary → on_steer_applied.
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text:
+        'Call the trigger-long-running-operation tool with duration 8 and steps 8. After it ' +
+        'finishes, write a one-sentence summary.',
+      conversationId: null,
+      ephemeralAgent,
+    });
+    conversationId = start.conversationId;
+
+    const steerBox: { value: SteerResult | null } = { value: null };
+    let steered = false;
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId,
+      echo,
+      decide: (action) => {
+        if (!steered && action.payload.type === 'tool_approval') {
+          steered = true;
+          setTimeout(() => {
+            void steerGeneration(
+              session.client,
+              conversationId,
+              'End your final message with the exact word BANANABREAD.',
+            ).then((outcome) => {
+              steerBox.value = outcome;
+            });
+          }, 1500);
+        }
+        return approveAll(action);
+      },
+    });
+
+    const steer = steerBox.value;
+    const queued = steer?.ok === true;
+    const applied = result.steerApplied.length > 0;
+    const affected = answerHas(result, /BANANABREAD/);
+    record(
+      'steer.queueAndApply',
+      queued && applied,
+      `queued=${queued} steerId=${steer && steer.ok ? steer.steerId.slice(0, 8) : 'n/a'} position=${steer && steer.ok ? steer.position : 'n/a'} on_steer_applied=${applied} outputAffected=${affected} (steer accepted only while running; injected at the tool-batch boundary)`,
+    );
+  } catch (error) {
+    record('steer.queueAndApply', false, msg(error));
+  }
+
+  try {
+    const done = await steerGeneration(
+      session.client,
+      conversationId || 'no-such-conversation',
+      'this run already ended',
+    );
+    const rejected = done.ok ? null : done;
+    const friendly =
+      rejected != null && (rejected.code === 'NO_ACTIVE_RUN' || rejected.status === 404);
+    record(
+      'steer.noActiveRun',
+      !done.ok,
+      `ok=${done.ok} status=${rejected?.status} code=${rejected?.code} friendlyNoActiveRun=${friendly}`,
+    );
+  } catch (error) {
+    record('steer.noActiveRun', false, msg(error));
+  }
+};
+
+const verifySteerCancel = async (session: Session): Promise<void> => {
+  heading('18 — steer cancel (queue then cancel on a tool-less run)');
+  try {
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: 'Count slowly from 1 to 200, one number per line. Output only the numbers.',
+      conversationId: null,
+    });
+    const conversationId = start.conversationId;
+    const controller = new AbortController();
+    let resolveFirst: () => void = () => undefined;
+    const gotFirst = new Promise<void>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const stream = subscribeStream(
+      session.baseURL,
+      session.token,
+      start.streamId,
+      {
+        onStepEvent: (name, data) => {
+          if (name === StepEvents.ON_MESSAGE_DELTA && deltaText(data as MessageDeltaData)) {
+            resolveFirst();
+          }
+        },
+        onError: () => undefined,
+      },
+      { signal: controller.signal },
+    );
+    await gotFirst;
+    const steer = await steerGeneration(session.client, conversationId, 'steer to be cancelled');
+    let removed = false;
+    if (steer.ok) {
+      ({ removed } = await cancelSteer(session.client, conversationId, steer.steerId));
+    }
+    controller.abort();
+    await stream.catch(() => undefined);
+    await abortGeneration(session.client, start.streamId).catch(() => undefined);
+    record(
+      'steer.cancel',
+      steer.ok === true,
+      `queued=${steer.ok} steerId=${steer.ok ? steer.steerId.slice(0, 8) : 'n/a'} cancel.removed=${removed} (removed:false is a valid race outcome)`,
+    );
+  } catch (error) {
+    record('steer.cancel', false, msg(error));
+  }
+};
+
 const run = async (): Promise<void> => {
   const session = await resolveSession();
   write(`session: ${session.user?.email ?? '(unknown)'} @ ${session.baseURL}\n`);
@@ -796,6 +1348,12 @@ const run = async (): Promise<void> => {
   verifyToolGating();
   await verifyMcp(session);
   await verifyOAuth(session);
+  await verifyHitl(session);
+  await verifyHitlSavedAgent(session);
+  await verifyAskUserQuestion(session);
+  await verifyReconnectApproval(session);
+  await verifySteering(session);
+  await verifySteerCancel(session);
 };
 
 run()
