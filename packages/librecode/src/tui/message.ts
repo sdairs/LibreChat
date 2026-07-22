@@ -1,13 +1,11 @@
 import { Text, Markdown, Container } from '@earendil-works/pi-tui';
 
 import type { Component } from '@earendil-works/pi-tui';
-
-import { roles } from './theme.js';
-import { renderToolCard } from './tool.js';
-import { markdownTheme } from './theme.js';
-import { dim, italic } from './ansi.js';
-
 import type { AssistantModel } from './model.js';
+
+import { roles, markdownTheme } from './theme.js';
+import { renderToolCard } from './tool.js';
+import { dim, italic } from './ansi.js';
 
 const reasoningStyle = { color: dim, italic: true } as const;
 
@@ -79,7 +77,7 @@ export class AssistantMessage extends Container {
 
   private reasoningComponent(text: string): Component {
     if (this.reasoningCollapsed) {
-      const summary = `${italic('reasoning')} (${text.length} chars — Ctrl+R to expand)`;
+      const summary = `${italic('reasoning')} (${text.length} chars — Ctrl+T to expand)`;
       return new Text(dim(summary), 1, 0);
     }
     return new Markdown(text, 1, 0, markdownTheme, reasoningStyle);

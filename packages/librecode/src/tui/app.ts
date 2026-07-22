@@ -220,6 +220,21 @@ const NEW_CONVERSATION_KEY = '__new__';
 const MCP_TOGGLE_PREFIX = 'mcp:';
 const MAX_ARGS_PREVIEW = 200;
 
+/**
+ * Commands that switch the active conversation or start a new stream. Running
+ * them mid-generation would corrupt conversationId/parentMessageId threading and
+ * leak the live stream's listener into the new conversation, so they are refused
+ * while a response is streaming (the user must finish it or /stop first).
+ */
+export const STATE_MUTATING_COMMANDS = new Set<string>([
+  'new',
+  'resume',
+  'preset',
+  'fork',
+  'duplicate',
+  'search',
+]);
+
 /** The collected result of the sequential agent create/edit form. */
 interface AgentFormResult {
   name: string;
@@ -292,6 +307,7 @@ export class App {
 
   private streamAbort: AbortController | null = null;
   private streamId: string | null = null;
+  private streamGeneration = 0;
   private model: AssistantModel | null = null;
   private assistant: AssistantMessage | null = null;
   private lastContext: TContextUsageEvent | null = null;
@@ -543,6 +559,13 @@ export class App {
         this.tui.requestRender();
         return;
       }
+      if (this.isStreaming() && STATE_MUTATING_COMMANDS.has(parsed.name)) {
+        this.notice(
+          `/${parsed.name} can't run while a response is streaming — finish or /stop the current response first.`,
+        );
+        this.tui.requestRender();
+        return;
+      }
       command.run(this.context, parsed.args);
       this.tui.requestRender();
       return;
@@ -768,32 +791,42 @@ export class App {
   /** Lists the caller's editable agents (requiredPermission=EDIT) for management. */
   private async pickEditableAgent(title: string): Promise<Agent | null> {
     let cursor: string | undefined;
+    let failed = false;
     const collected: PickerItem<Agent>[] = [];
     const seen = new Set<string>();
-    const loadInto = async (picker: Picker<Agent>): Promise<void> => {
-      const page = await listAgents(this.session.client, {
-        requiredPermission: AGENT_EDIT_PERMISSION,
-        cursor,
-      });
-      for (const agent of page.data) {
-        if (seen.has(agent.id)) {
-          continue;
-        }
-        seen.add(agent.id);
-        collected.push({
-          value: agent.id,
-          label: agent.name ?? agent.id,
-          description: `${agent.provider} · ${agent.model ?? ''}`.trim(),
-          data: agent,
-        });
-      }
-      cursor = page.has_more ? page.after : undefined;
-      picker.setItems(collected, cursor ? 'Load more…' : null);
-      this.tui.requestRender();
-    };
 
     return new Promise<Agent | null>((resolve) => {
       const picker = new Picker<Agent>(title, [], selectListTheme);
+
+      const loadInto = async (): Promise<void> => {
+        try {
+          const page = await listAgents(this.session.client, {
+            requiredPermission: AGENT_EDIT_PERMISSION,
+            cursor,
+          });
+          for (const agent of page.data) {
+            if (seen.has(agent.id)) {
+              continue;
+            }
+            seen.add(agent.id);
+            collected.push({
+              value: agent.id,
+              label: agent.name ?? agent.id,
+              description: `${agent.provider} · ${agent.model ?? ''}`.trim(),
+              data: agent,
+            });
+          }
+          cursor = page.has_more ? page.after : undefined;
+          picker.setItems(collected, cursor ? 'Load more…' : null);
+          this.tui.requestRender();
+        } catch (error) {
+          failed = true;
+          this.restoreEditor();
+          this.notice(`Failed to list agents: ${this.errorText(error)}`);
+          resolve(null);
+        }
+      };
+
       picker.onCancel = () => {
         this.restoreEditor();
         resolve(null);
@@ -802,10 +835,10 @@ export class App {
         this.restoreEditor();
         resolve(item.data);
       };
-      picker.onLoadMore = () => void loadInto(picker);
+      picker.onLoadMore = () => void loadInto();
       this.swapEditor(picker, picker);
-      void loadInto(picker).then(() => {
-        if (collected.length === 0) {
+      void loadInto().then(() => {
+        if (!failed && collected.length === 0) {
           this.restoreEditor();
           this.notice('You have no editable agents yet. Create one with /agents new.');
           resolve(null);
@@ -1673,6 +1706,9 @@ export class App {
     this.conversationId = conversationId;
     this.parentMessageId = resolveParentMessageId(messages);
     this.activeConversationTemporary = convo.isTemporary === true;
+    this.pendingEditParent = undefined;
+    this.queuedSteers.clear();
+    this.lastSteerId = null;
     this.status.totals = emptyTotals();
     this.status.gauge = null;
     this.applySelection(this.selectionFromConversation(convo));
@@ -3278,34 +3314,73 @@ export class App {
     streamId: string,
     resume: boolean,
   ): Promise<void> {
+    if (this.streamAbort) {
+      this.streamAbort.abort();
+      this.streamAbort = null;
+    }
     const controller = new AbortController();
+    const generation = (this.streamGeneration += 1);
     this.streamAbort = controller;
     this.streamId = streamId;
     await subscribeStream(
       this.session.baseURL,
       this.session.token,
       streamId,
-      this.streamListener(model, assistant),
+      this.streamListener(model, assistant, generation),
       { resume, signal: controller.signal },
     );
   }
 
-  private streamListener(model: AssistantModel, assistant: AssistantMessage): StreamListener {
+  /**
+   * Builds a stream listener bound to a generation counter. Once a newer stream
+   * attaches (`attachStream` bumps `streamGeneration`), every callback from a
+   * superseded stream becomes a no-op, so a late frame from a previous
+   * conversation can never mutate the current conversation's state.
+   */
+  private streamListener(
+    model: AssistantModel,
+    assistant: AssistantMessage,
+    generation: number,
+  ): StreamListener {
+    const isCurrent = (): boolean => generation === this.streamGeneration;
     const rerender = (): void => {
+      if (!isCurrent()) {
+        return;
+      }
       assistant.updateContent(model);
       this.tui.requestRender();
     };
 
     const listener: StreamListener = {
-      onSync: (frame: SyncFrame) => this.onSync(frame, model, listener, rerender),
-      onStepEvent: (name: StreamEventName, data: StepEventData) =>
-        this.onStepEvent(name, data, model, rerender),
+      onSync: (frame: SyncFrame) => {
+        if (!isCurrent()) {
+          return;
+        }
+        this.onSync(frame, model, listener, rerender);
+      },
+      onStepEvent: (name: StreamEventName, data: StepEventData) => {
+        if (!isCurrent()) {
+          return;
+        }
+        this.onStepEvent(name, data, model, rerender);
+      },
       onTitle: (data: TitleData) => {
+        if (!isCurrent()) {
+          return;
+        }
         this.setTitle(data.title);
         this.tui.requestRender();
       },
-      onAttachment: (attachment: TAttachment) => void this.handleAttachment(attachment),
+      onAttachment: (attachment: TAttachment) => {
+        if (!isCurrent()) {
+          return;
+        }
+        void this.handleAttachment(attachment);
+      },
       onFinal: (frame: FinalFrame) => {
+        if (!isCurrent()) {
+          return;
+        }
         this.captureFinal(frame);
         if (frame.aborted === true) {
           this.notice('generation aborted.');
@@ -3313,6 +3388,9 @@ export class App {
         rerender();
       },
       onError: (error: StreamErrorPayload) => {
+        if (!isCurrent()) {
+          return;
+        }
         assistant.setError(error.message ?? error.error ?? 'stream error');
         this.tui.requestRender();
       },
@@ -3472,6 +3550,8 @@ export class App {
     this.lastUserParentId = null;
     this.lastResponseId = null;
     this.pendingEditParent = undefined;
+    this.queuedSteers.clear();
+    this.lastSteerId = null;
     this.status.totals = emptyTotals();
     this.status.gauge = null;
     this.chatContainer.clear();
@@ -3897,16 +3977,26 @@ export class App {
     this.tui.requestRender();
 
     let lastTick = -1;
-    const outcome = await pollOAuth(this.session.client, flowId, {
-      onTick: (elapsed) => {
-        const seconds = Math.floor(elapsed / 1000);
-        if (seconds !== lastTick && seconds % 10 === 0 && seconds > 0) {
-          lastTick = seconds;
-          this.notice(`…still waiting (${seconds}s)`);
-          this.tui.requestRender();
-        }
-      },
-    });
+    let outcome: Awaited<ReturnType<typeof pollOAuth>>;
+    try {
+      outcome = await pollOAuth(this.session.client, flowId, {
+        onTick: (elapsed) => {
+          const seconds = Math.floor(elapsed / 1000);
+          if (seconds !== lastTick && seconds % 10 === 0 && seconds > 0) {
+            lastTick = seconds;
+            this.notice(`…still waiting (${seconds}s)`);
+            this.tui.requestRender();
+          }
+        },
+      });
+    } catch (error) {
+      this.notice(
+        `OAuth polling failed for "${serverName}": ${this.errorText(error)}. ` +
+          'Try /mcp → reinitialize again.',
+      );
+      this.tui.requestRender();
+      return;
+    }
 
     if (outcome === 'COMPLETED') {
       this.notice(`Authorized "${serverName}".`);
@@ -4165,7 +4255,8 @@ export class App {
     }
 
     if (answer === null || answer.trim() === '') {
-      this.notice('No answer given — the run stays paused.');
+      this.pendingAction = null;
+      this.notice('No answer given — the run stays paused. Answer again if the model re-asks.');
       return;
     }
     await this.sendResume(action, { answer });
@@ -4248,7 +4339,10 @@ export class App {
       this.pendingAction = null;
       this.notice('Decision sent — continuing on the existing stream…');
     } catch (error) {
-      this.notice(`Resume failed: ${this.errorText(error)}`);
+      this.pendingAction = null;
+      this.notice(
+        `Resume failed: ${this.errorText(error)}. The prompt will reopen if it re-arrives.`,
+      );
     }
     this.tui.requestRender();
   }

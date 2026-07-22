@@ -33,6 +33,53 @@ const printableChar = (data: string): string | null => {
   return null;
 };
 
+const ESC = '';
+const DEL = 0x7f;
+const FIRST_PRINTABLE = 0x20;
+
+const isCsiFinal = (code: number): boolean => code >= 0x40 && code <= 0x7e;
+
+/** Advances past an escape sequence starting at `start` (the ESC byte). */
+const skipEscape = (data: string, start: number): number => {
+  let i = start + 1;
+  if (data[i] !== '[') {
+    return i + 1;
+  }
+  i += 1;
+  while (i < data.length && !isCsiFinal(data.charCodeAt(i))) {
+    i += 1;
+  }
+  return i + 1;
+};
+
+/**
+ * Extracts the printable text from a raw input chunk so multi-character pastes
+ * (API keys, secrets) survive. Bracketed-paste markers (`\x1b[200~`/`\x1b[201~`)
+ * and any other escape sequences or control bytes are dropped; kitty-encoded
+ * single keypresses decode as before. Returns the empty string when nothing
+ * printable remains.
+ */
+const printableChunk = (data: string): string => {
+  const decoded = decodeKittyPrintable(data);
+  if (decoded) {
+    return decoded;
+  }
+  let result = '';
+  let i = 0;
+  while (i < data.length) {
+    if (data[i] === ESC) {
+      i = skipEscape(data, i);
+      continue;
+    }
+    const code = data.charCodeAt(i);
+    if (code >= FIRST_PRINTABLE && code !== DEL) {
+      result += data[i];
+    }
+    i += 1;
+  }
+  return result;
+};
+
 export interface PickerItem<T> {
   value: string;
   label: string;
@@ -130,9 +177,9 @@ export class Picker<T> extends Container implements Component {
       }
       return;
     }
-    const char = printableChar(data);
-    if (char) {
-      this.query += char;
+    const chunk = printableChunk(data);
+    if (chunk) {
+      this.query += chunk;
       this.rebuild();
     }
   }
@@ -322,9 +369,9 @@ export class PromptInput extends Container implements Component {
       }
       return;
     }
-    const char = printableChar(data);
-    if (char) {
-      this.value += char;
+    const chunk = printableChunk(data);
+    if (chunk) {
+      this.value += chunk;
       this.rebuild();
     }
   }

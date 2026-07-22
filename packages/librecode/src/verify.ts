@@ -62,6 +62,7 @@ import {
   deleteShareLink,
   shareUrl,
 } from './share/service.js';
+import { STATE_MUTATING_COMMANDS } from './tui/app.js';
 import { Picker, TogglePicker, ConfirmPrompt, PromptInput, MultilineInput } from './tui/picker.js';
 import { selectListTheme, settingsListTheme } from './tui/theme.js';
 import { createHttpClient, httpStatus } from './http/client.js';
@@ -1870,6 +1871,66 @@ const verifyManageUi = (): void => {
   );
 };
 
+const verifyInputPaste = (): void => {
+  heading('24b — paste handling (bracketed-paste markers stripped, full chunk kept)');
+
+  const ESC = '\x1b';
+  const secret = 'sk-live-AbC123_xyz.KEY';
+
+  // Masked key prompt: a bracketed paste must land verbatim, not be dropped.
+  let submitted = '';
+  const prompt = new PromptInput('API key', { mask: true });
+  prompt.onSubmit = (value) => {
+    submitted = value;
+  };
+  prompt.handleInput(`${ESC}[200~${secret}${ESC}[201~`);
+  const maskedRender = prompt.render(80).join('\n');
+  prompt.handleInput('\r');
+  record(
+    'ui.pastePromptInput',
+    submitted === secret && maskedRender.includes('*'.repeat(secret.length)),
+    `submitted="${submitted}" masked=${maskedRender.includes('*'.repeat(secret.length))}`,
+  );
+
+  // Embedded control bytes (tab/newline) inside a paste are stripped; the
+  // printable run survives.
+  let dirty = '';
+  const dirtyPrompt = new PromptInput('Value');
+  dirtyPrompt.onSubmit = (value) => {
+    dirty = value;
+  };
+  dirtyPrompt.handleInput(`${ESC}[200~ab\tcd\r\nef${ESC}[201~`);
+  dirtyPrompt.handleInput('\r');
+  record('ui.pasteStripsControls', dirty === 'abcdef', `submitted="${dirty}" (expected "abcdef")`);
+
+  // Picker filter: a pasted multi-character query filters the list.
+  const picker = new Picker<string>(
+    'Pick',
+    [
+      { value: 'alpha', label: 'alpha', data: 'alpha' },
+      { value: 'beta', label: 'beta', data: 'beta' },
+    ],
+    selectListTheme,
+  );
+  picker.handleInput(`${ESC}[200~alph${ESC}[201~`);
+  const filterRender = picker.render(80).join('\n');
+  record(
+    'ui.pastePickerFilter',
+    /search:.*alph/.test(filterRender) && /alpha/.test(filterRender) && !/beta/.test(filterRender),
+    `rendered="${filterRender.replace(/\n/g, ' ⏎ ').slice(0, 120)}"`,
+  );
+
+  // The mid-stream command gate must cover the conversation-switching commands.
+  const gated = ['new', 'resume', 'preset', 'fork', 'duplicate', 'search'];
+  record(
+    'ui.midStreamGate',
+    gated.every((name) => STATE_MUTATING_COMMANDS.has(name)) &&
+      !STATE_MUTATING_COMMANDS.has('steer') &&
+      !STATE_MUTATING_COMMANDS.has('help'),
+    `gated=[${[...STATE_MUTATING_COMMANDS].join(',')}]`,
+  );
+};
+
 // --- M5: files (upload / attach / download / delete + rag_api) --------------
 
 const pngChunk = (type: string, data: Buffer): Buffer => {
@@ -2888,6 +2949,7 @@ const run = async (): Promise<void> => {
   await verifyImportExport(session);
   await verifySearch(session);
   verifyManageUi();
+  verifyInputPaste();
   await verifyFileContext(session);
   await verifyFileVision(session);
   await verifyFileSearch(session);
