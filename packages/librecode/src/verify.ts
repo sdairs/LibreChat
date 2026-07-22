@@ -1,6 +1,12 @@
-import { EModelEndpoint } from 'librechat-data-provider';
+import { Permissions, EModelEndpoint, PermissionTypes, StepEvents } from 'librechat-data-provider';
 
-import type { TStartupConfig, TEndpointsConfig, TModelsConfig } from 'librechat-data-provider';
+import type {
+  Agents,
+  TRole,
+  TStartupConfig,
+  TEndpointsConfig,
+  TModelsConfig,
+} from 'librechat-data-provider';
 import type { FinalFrame, MessageDeltaData, StreamListener } from './stream/events.js';
 import type { Session } from './session.js';
 
@@ -15,6 +21,17 @@ import { AGENT_VIEW_PERMISSION, listAgents } from './agents/service.js';
 import { subscribeStream } from './stream/client.js';
 import { resolveSession } from './session.js';
 import { routes } from './http/routes.js';
+import { gateToggles, gateMcpServers, mcpToolsAllowed } from './tools/gating.js';
+import { createToolsState, toEphemeralAgent, summarizeToolsState } from './tools/state.js';
+import { getToolCalls, getWebSearchAuth } from './tools/service.js';
+import { getMcpTools, getConnectionStatus, getOAuthStatus } from './mcp/service.js';
+import { buildFlowId, pollOAuth } from './mcp/oauth.js';
+import { getRole } from './roles/service.js';
+import { getCurrentUser } from './user/service.js';
+import { AssistantModel } from './tui/model.js';
+
+import type { ToolPart, ToolCompletedData } from './tui/model.js';
+import type { StepEventData, RunStepData } from './stream/events.js';
 
 const ENDPOINT = 'openAI';
 const MODEL = 'gpt-4o-mini';
@@ -55,6 +72,48 @@ const streamRun = async (
   };
   await subscribeStream(session.baseURL, session.token, streamId, listener, {});
   return { final, text };
+};
+
+/** Streams a run into an {@link AssistantModel}, capturing text + tool-call parts. */
+const streamRunWithTools = async (
+  session: Session,
+  streamId: string,
+): Promise<{ final: FinalFrame | null; text: string; tools: ToolPart[] }> => {
+  const model = new AssistantModel();
+  let final: FinalFrame | null = null;
+  let text = '';
+  const listener: StreamListener = {
+    onStepEvent: (name, data: StepEventData) => {
+      if (name === StepEvents.ON_MESSAGE_DELTA) {
+        const chunk = deltaText(data as MessageDeltaData);
+        if (chunk) {
+          text += chunk;
+          model.appendText(data as MessageDeltaData);
+        }
+        return;
+      }
+      if (name === StepEvents.ON_RUN_STEP) {
+        model.onRunStep(data as RunStepData & { stepDetails?: Agents.StepDetails });
+        return;
+      }
+      if (name === StepEvents.ON_RUN_STEP_DELTA) {
+        model.onRunStepDelta(data as { id?: string; delta?: Agents.ToolCallDelta });
+        return;
+      }
+      if (name === StepEvents.ON_RUN_STEP_COMPLETED) {
+        model.onRunStepCompleted(data as ToolCompletedData);
+      }
+    },
+    onFinal: (frame) => {
+      final = frame;
+    },
+    onError: (error) => {
+      throw new Error(error.message ?? error.error ?? 'stream error');
+    },
+  };
+  await subscribeStream(session.baseURL, session.token, streamId, listener, {});
+  const tools = model.parts.filter((part): part is ToolPart => part.kind === 'tool');
+  return { final, text, tools };
 };
 
 // --- selection policy (pure) ------------------------------------------------
@@ -525,6 +584,202 @@ const verifyResume = async (session: Session): Promise<void> => {
   }
 };
 
+// --- M3: ephemeral-tools pre-gating (pure) ----------------------------------
+
+const stubRole = (
+  perms: Partial<Record<PermissionTypes, Partial<Record<Permissions, boolean>>>>,
+): TRole => ({ name: 'USER', permissions: perms }) as unknown as TRole;
+
+const verifyToolGating = (): void => {
+  heading('10 — ephemeral-tools pre-gating (pure)');
+
+  const role = stubRole({
+    [PermissionTypes.WEB_SEARCH]: { [Permissions.USE]: true },
+    [PermissionTypes.RUN_CODE]: { [Permissions.USE]: true },
+    [PermissionTypes.MCP_SERVERS]: { [Permissions.USE]: true },
+  });
+
+  // web_search capability present but no provider configured → offered-but-unavailable.
+  const gated = gateToggles({
+    capabilities: ['web_search', 'execute_code', 'tools'],
+    role,
+    webSearchAuthenticated: false,
+  });
+  const web = gated.find((t) => t.key === 'web_search');
+  const code = gated.find((t) => t.key === 'execute_code');
+  const memory = gated.find((t) => t.key === 'memory');
+  record(
+    'gating.webSearchUnavailable',
+    web != null && web.available === false && Boolean(web.unavailableReason),
+    `web_search offered=${web != null} available=${web?.available} reason="${web?.unavailableReason ?? ''}"`,
+  );
+  record(
+    'gating.capabilityAbsentOmitted',
+    memory === undefined && code?.available === true,
+    `memory omitted=${memory === undefined} (no capability), execute_code available=${code?.available}`,
+  );
+
+  // Missing RUN_CODE permission omits execute_code even with the capability.
+  const noPerm = gateToggles({
+    capabilities: ['execute_code'],
+    role: stubRole({}),
+    webSearchAuthenticated: true,
+  });
+  record(
+    'gating.permissionAbsentOmitted',
+    noPerm.length === 0,
+    `toggles offered without RUN_CODE:USE=${noPerm.length}`,
+  );
+
+  // MCP gate: tools capability + MCP_SERVERS:USE.
+  const mcpAllowed = mcpToolsAllowed({
+    capabilities: ['tools'],
+    role,
+    webSearchAuthenticated: false,
+  });
+  const mcpBlocked = mcpToolsAllowed({
+    capabilities: [],
+    role,
+    webSearchAuthenticated: false,
+  });
+  const mcpRows = gateMcpServers({ capabilities: ['tools'], role, webSearchAuthenticated: false }, [
+    { serverName: 'everything', connectionState: 'connected' },
+    { serverName: 'broken', connectionState: 'error' },
+  ]);
+  record(
+    'gating.mcpAllowedAndErrorMarked',
+    mcpAllowed &&
+      !mcpBlocked &&
+      mcpRows.find((r) => r.serverName === 'everything')?.available === true &&
+      mcpRows.find((r) => r.serverName === 'broken')?.available === false,
+    `allowed=${mcpAllowed} blocked(noTools)=${mcpBlocked} everything=${mcpRows[0]?.available} broken=${mcpRows[1]?.available}`,
+  );
+
+  // toEphemeralAgent / summarize.
+  const state = createToolsState();
+  const empty = toEphemeralAgent(state);
+  state.web_search = true;
+  state.mcp.add('everything');
+  const agent = toEphemeralAgent(state);
+  record(
+    'gating.ephemeralAgentSerialization',
+    empty === undefined &&
+      agent?.web_search === true &&
+      Array.isArray(agent?.mcp) &&
+      agent?.mcp?.[0] === 'everything' &&
+      summarizeToolsState(state).includes('mcp:everything'),
+    `emptyState→${empty}, active→${JSON.stringify(agent)}, summary=${summarizeToolsState(state).join(',')}`,
+  );
+};
+
+// --- M3: MCP discovery + ephemeral MCP tool call (live) ---------------------
+
+const verifyMcp = async (session: Session): Promise<void> => {
+  heading('11 — MCP discovery + ephemeral MCP tool call (live)');
+  try {
+    const tools = await getMcpTools(session.client);
+    const server = tools.servers.everything;
+    const getSum = server?.tools.find((t) => t.name === 'get-sum');
+    const status = await getConnectionStatus(session.client);
+    const connected = status.connectionStatus?.everything?.connectionState;
+    record(
+      'mcp.discovery',
+      Boolean(server) && Boolean(getSum) && connected === 'connected',
+      `server=${Boolean(server)}, tools=${server?.tools.length ?? 0}, get-sum pluginKey=${getSum?.pluginKey}, connection=${connected}`,
+    );
+
+    // Live gate against the real backend (endpoints capabilities + USER role).
+    const endpointsConfig = await session.client.get<TEndpointsConfig>(routes.endpoints);
+    const capabilities: string[] = endpointsConfig?.agents?.capabilities ?? [];
+    const user = await getCurrentUser(session.client);
+    const role = await getRole(session.client, user.role);
+    const webAuth = await getWebSearchAuth(session.client);
+    const liveGate = { capabilities, role, webSearchAuthenticated: webAuth };
+    const liveMcp = gateMcpServers(liveGate, [
+      { serverName: 'everything', connectionState: connected },
+    ]);
+    record(
+      'mcp.liveGate',
+      mcpToolsAllowed(liveGate) && liveMcp[0]?.available === true,
+      `mcpToolsAllowed=${mcpToolsAllowed(liveGate)}, everything offered=${liveMcp[0]?.available}, webSearchAuth=${webAuth}`,
+    );
+
+    // Send on the openAI endpoint with the MCP server enabled ephemerally.
+    const state = createToolsState();
+    state.mcp.add('everything');
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: 'Use the get-sum tool to add 3 and 4, then state the numeric result.',
+      conversationId: null,
+      ephemeralAgent: toEphemeralAgent(state),
+    });
+    const { final, text, tools: toolParts } = await streamRunWithTools(session, start.streamId);
+    const sumCall = toolParts.find((t) => /sum/i.test(t.name));
+    const output = sumCall?.output ?? '';
+    const answered =
+      /\b7\b/.test(text) || /\b7\b/.test(contentPartsText(final?.responseMessage?.content));
+    record(
+      'mcp.ephemeralToolCall',
+      Boolean(sumCall) && /7/.test(output) && answered,
+      `toolCall name=${sumCall?.name} status=${sumCall?.status} args="${sumCall?.args.trim()}" output="${output.trim().slice(0, 60)}" answer7=${answered}`,
+    );
+
+    // Persisted tool-call part (cross-client) + tools/calls route reality.
+    const messages = await getMessages(session.client, start.conversationId);
+    const assistant = messages.find((m) => !m.isCreatedByUser);
+    const persistedCall = (assistant?.content ?? []).some(
+      (p) =>
+        p?.type === 'tool_call' &&
+        /sum/i.test((p as { tool_call?: { name?: string } }).tool_call?.name ?? ''),
+    );
+    const calls = await getToolCalls(session.client, start.conversationId);
+    record(
+      'mcp.persistedAndCallsRoute',
+      persistedCall && Array.isArray(calls),
+      `persisted tool_call part=${persistedCall}, /tools/calls returned ${Array.isArray(calls) ? calls.length : 'non-array'} (empty is expected — output lives in message content)`,
+    );
+  } catch (error) {
+    record('mcp', false, error instanceof Error ? error.message : String(error));
+  }
+};
+
+// --- M3: OAuth flow plumbing (headless) -------------------------------------
+
+const verifyOAuth = async (session: Session): Promise<void> => {
+  heading('12 — MCP OAuth plumbing (headless — flowId + poll)');
+  try {
+    const user = await getCurrentUser(session.client);
+    const flowId = buildFlowId(user.id, 'everything');
+    const flowIdOk = flowId === `${user.id}:everything`;
+
+    // A non-existent flow: 404 normalized to synthetic PENDING.
+    const status = await getOAuthStatus(session.client, buildFlowId(user.id, '__no_such_server__'));
+    const pending404 = status.status === 'PENDING' && status.completed !== true;
+
+    // Polling a non-existent flow times out (bounded) rather than resolving.
+    const startedAt = Date.now();
+    const outcome = await pollOAuth(session.client, buildFlowId(user.id, '__no_such_server__'), {
+      intervalMs: 300,
+      timeoutMs: 1200,
+    });
+    const timedOut = outcome === 'TIMEOUT' && Date.now() - startedAt >= 1000;
+
+    record(
+      'oauth.plumbing',
+      flowIdOk && pending404 && timedOut,
+      `flowId="${flowId}" ok=${flowIdOk}, 404→${status.status}, poll outcome=${outcome}`,
+    );
+    write(
+      '  NOTE: untested headlessly — real provider redirect, browser callback, and ' +
+        'COMPLETED transition. server-everything requires no OAuth; verify against an ' +
+        'OAuth MCP server for the full bounce.\n',
+    );
+  } catch (error) {
+    record('oauth.plumbing', false, error instanceof Error ? error.message : String(error));
+  }
+};
+
 const run = async (): Promise<void> => {
   const session = await resolveSession();
   write(`session: ${session.user?.email ?? '(unknown)'} @ ${session.baseURL}\n`);
@@ -538,6 +793,9 @@ const run = async (): Promise<void> => {
   await verifyPresets(session);
   await verifyAgents(session);
   await verifyResume(session);
+  verifyToolGating();
+  await verifyMcp(session);
+  await verifyOAuth(session);
 };
 
 run()

@@ -17,6 +17,8 @@ export interface CommandContext {
   retry(): void;
   edit(): void;
   continueGeneration(): void;
+  showToolsPicker(): void;
+  showMcpMenu(): void;
 }
 
 export interface Command {
@@ -82,6 +84,16 @@ export const buildRegistry = (): Map<string, Command> => {
       name: 'continue',
       description: 'Continue last response (unsupported by this backend)',
       run: (ctx) => ctx.continueGeneration(),
+    },
+    {
+      name: 'tools',
+      description: 'Toggle ephemeral tools for this conversation',
+      run: (ctx) => ctx.showToolsPicker(),
+    },
+    {
+      name: 'mcp',
+      description: 'Manage MCP servers (tools, credentials, auth)',
+      run: (ctx) => ctx.showMcpMenu(),
     },
     {
       name: 'temp',

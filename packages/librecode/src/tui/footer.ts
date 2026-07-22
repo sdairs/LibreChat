@@ -20,6 +20,7 @@ export interface FooterStatus {
   spinnerFrame: number;
   totals: TokenTotals;
   gauge: ContextGauge | null;
+  tools: string[];
 }
 
 const targetSegment = (status: FooterStatus): string => {
@@ -54,6 +55,9 @@ export class Footer implements Component {
 
     if (this.status.temporary) {
       segments.push('temp');
+    }
+    if (this.status.tools.length > 0) {
+      segments.push(`tools:${this.status.tools.join(',')}`);
     }
     if (this.status.streaming) {
       segments.push(`${SPINNER[this.status.spinnerFrame % SPINNER.length]} streaming`);

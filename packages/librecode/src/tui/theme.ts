@@ -1,6 +1,11 @@
 import { highlight } from 'cli-highlight';
 
-import type { MarkdownTheme, EditorTheme, SelectListTheme } from '@earendil-works/pi-tui';
+import type {
+  EditorTheme,
+  MarkdownTheme,
+  SelectListTheme,
+  SettingsListTheme,
+} from '@earendil-works/pi-tui';
 
 import {
   red,
@@ -59,6 +64,14 @@ export const selectListTheme: SelectListTheme = {
 export const editorTheme: EditorTheme = {
   borderColor: gray,
   selectList: selectListTheme,
+};
+
+export const settingsListTheme: SettingsListTheme = {
+  label: (text, selected) => (selected ? cyan(bold(text)) : text),
+  value: (text, selected) => (selected ? cyan(text) : gray(text)),
+  description: gray,
+  cursor: cyan('❯'),
+  hint: gray,
 };
 
 export const roles = {

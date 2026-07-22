@@ -14,6 +14,7 @@ import type {
   TConversation,
   TEditedContent,
   TEndpointOption,
+  TEphemeralAgent,
   EndpointSchemaKey,
 } from 'librechat-data-provider';
 
@@ -41,6 +42,12 @@ export interface ChatRequest {
   /** Submission flag; the server derives `isEdited` from `editedContent` (§3). */
   isEdited?: boolean;
   editedContent?: TEditedContent;
+  /**
+   * Per-turn ephemeral tool toggles (web/code/file search, MCP servers, …).
+   * Honored on non-agents endpoints (agent_id forced to `ephemeral`); ignored by
+   * persisted-agent runs. Sent on every turn — server state is per-request.
+   */
+  ephemeralAgent?: TEphemeralAgent;
 }
 
 export interface BuiltPayload {
@@ -99,6 +106,7 @@ export const buildChatPayload = (request: ChatRequest): BuiltPayload => {
     isContinued: request.isContinued,
     isEdited: request.isEdited,
     editedContent: request.editedContent,
+    ephemeralAgent: request.ephemeralAgent,
   };
 
   const { server, payload } = createPayload(submission);

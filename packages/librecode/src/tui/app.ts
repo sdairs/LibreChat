@@ -8,11 +8,18 @@ import {
   ProcessTerminal,
   CombinedAutocompleteProvider,
 } from '@earendil-works/pi-tui';
-import { StepEvents, UsageEvents, EModelEndpoint, isAgentsEndpoint } from 'librechat-data-provider';
+import {
+  StepEvents,
+  UsageEvents,
+  EModelEndpoint,
+  isAgentsEndpoint,
+  defaultAgentCapabilities,
+} from 'librechat-data-provider';
 
 import type { Component } from '@earendil-works/pi-tui';
 import type {
   Agents,
+  TRole,
   TPreset,
   TMessage,
   TAttachment,
@@ -34,10 +41,14 @@ import type {
 import type { Session } from '../session.js';
 import type { Selection } from './selection.js';
 import type { FooterStatus } from './footer.js';
-import type { PickerItem } from './picker.js';
+import type { PickerItem, ToggleRow } from './picker.js';
 import type { BootstrapConfig } from './bootstrap.js';
 import type { UserKeyStatus } from '../keys/service.js';
 import type { Command, CommandContext } from './commands.js';
+import type { ToolCompletedData } from './model.js';
+import type { ToolsState, BooleanToggleKey } from '../tools/state.js';
+import type { GatingInputs } from '../tools/gating.js';
+import type { McpServerInfo, McpConnectionStatusEntry } from '../mcp/service.js';
 
 import {
   mapEndpoints,
@@ -67,15 +78,35 @@ import { activeBranch, resolveParentMessageId } from '../threading/leaf.js';
 import { listPresets, savePreset } from '../presets/service.js';
 import { abortGeneration, getStatus, startGeneration } from '../chat/service.js';
 import { contentPartsText, dispatchFrame } from '../stream/events.js';
-import { Picker, PromptInput } from './picker.js';
-import { editorTheme, roles, selectListTheme } from './theme.js';
+import { Picker, PromptInput, TogglePicker } from './picker.js';
+import { editorTheme, roles, selectListTheme, settingsListTheme } from './theme.js';
 import { subscribeStream } from '../stream/client.js';
 import { AssistantModel } from './model.js';
 import { cyan, gray } from './ansi.js';
 import { Footer } from './footer.js';
+import { createToolsState, toEphemeralAgent, summarizeToolsState } from '../tools/state.js';
+import {
+  gateToggles,
+  gateMcpServers,
+  mcpToolsAllowed,
+  mcpUnavailableReason,
+} from '../tools/gating.js';
+import { getWebSearchAuth } from '../tools/service.js';
+import { getRole } from '../roles/service.js';
+import { getCurrentUser } from '../user/service.js';
+import {
+  getMcpTools,
+  getAuthValues,
+  reinitialize,
+  setCredentials,
+  getConnectionStatus,
+} from '../mcp/service.js';
+import { buildFlowId, openInBrowser, pollOAuth } from '../mcp/oauth.js';
 
 const CTRL_C_WINDOW_MS = 2000;
 const SPINNER_INTERVAL_MS = 90;
+const NEW_CONVERSATION_KEY = '__new__';
+const MCP_TOGGLE_PREFIX = 'mcp:';
 
 interface TurnOptions {
   text: string;
@@ -122,6 +153,10 @@ export class App {
   private lastCtrlC = 0;
   private shuttingDown = false;
 
+  private readonly toolsByConversation = new Map<string, ToolsState>();
+  private toolsState: ToolsState = createToolsState();
+  private gatingInputs: GatingInputs | null = null;
+
   constructor(
     private readonly session: Session,
     private readonly config: BootstrapConfig,
@@ -143,9 +178,11 @@ export class App {
       spinnerFrame: 0,
       totals: emptyTotals(),
       gauge: null,
+      tools: [],
     };
     this.footer = new Footer(this.status);
 
+    this.toolsByConversation.set(NEW_CONVERSATION_KEY, this.toolsState);
     this.registry = buildRegistry();
     this.wireModelCompletions();
     this.context = this.buildContext();
@@ -186,6 +223,8 @@ export class App {
       retry: () => void this.retry(),
       edit: () => this.edit(),
       continueGeneration: () => void this.continueGeneration(),
+      showToolsPicker: () => void this.showToolsPicker(),
+      showMcpMenu: () => void this.showMcpMenu(),
     };
   }
 
@@ -593,6 +632,7 @@ export class App {
     this.status.gauge = null;
     this.applySelection(this.selectionFromConversation(convo));
     this.refreshTemporary();
+    this.useToolsState(conversationId);
 
     this.chatContainer.clear();
     this.renderHistory(messages);
@@ -771,9 +811,11 @@ export class App {
         isContinued: options.isContinued,
         isEdited: options.isEdited,
         isTemporary,
+        ephemeralAgent: toEphemeralAgent(this.toolsState),
       });
       this.conversationId = started.conversationId;
       if (isNew) {
+        this.migrateToolsState(started.conversationId);
         this.activeConversationTemporary = isTemporary;
         this.refreshTemporary();
       }
@@ -954,7 +996,7 @@ export class App {
       return;
     }
     if (name === StepEvents.ON_RUN_STEP_COMPLETED) {
-      model.onRunStepCompleted(data as Agents.ToolEndEvent);
+      model.onRunStepCompleted(data as ToolCompletedData);
       rerender();
       return;
     }
@@ -1008,6 +1050,7 @@ export class App {
     this.chatContainer.clear();
     this.setTitle(null);
     this.refreshTemporary();
+    this.useToolsState(NEW_CONVERSATION_KEY);
     this.notice('Started a new conversation.');
     this.tui.requestRender();
   }
@@ -1087,6 +1130,377 @@ export class App {
     this.streamId = null;
     this.persistSelection();
     this.tui.requestRender();
+  }
+
+  // --- ephemeral tools + MCP ---------------------------------------------
+
+  private useToolsState(key: string): void {
+    let state = this.toolsByConversation.get(key);
+    if (!state) {
+      state = createToolsState();
+      this.toolsByConversation.set(key, state);
+    }
+    this.toolsState = state;
+    this.refreshToolsStatus();
+  }
+
+  private migrateToolsState(newId: string): void {
+    const state = this.toolsState;
+    this.toolsByConversation.set(newId, state);
+    if (this.toolsByConversation.get(NEW_CONVERSATION_KEY) === state) {
+      this.toolsByConversation.set(NEW_CONVERSATION_KEY, createToolsState());
+    }
+  }
+
+  private refreshToolsStatus(): void {
+    this.status.tools = summarizeToolsState(this.toolsState);
+  }
+
+  private setBooleanToggle(key: BooleanToggleKey, value: boolean): void {
+    this.toolsState[key] = value;
+  }
+
+  private async ensureGating(): Promise<GatingInputs> {
+    if (this.gatingInputs) {
+      return this.gatingInputs;
+    }
+    const capabilities = this.config.endpointsConfig?.agents?.capabilities ?? [
+      ...defaultAgentCapabilities,
+    ];
+    let role: TRole | undefined;
+    try {
+      const user = await getCurrentUser(this.session.client);
+      role = await getRole(this.session.client, user.role);
+    } catch {
+      role = undefined;
+    }
+    const webSearchAuthenticated = await getWebSearchAuth(this.session.client);
+    this.gatingInputs = { capabilities, role, webSearchAuthenticated };
+    return this.gatingInputs;
+  }
+
+  private async loadMcp(): Promise<{
+    servers: McpServerInfo[];
+    status: Record<string, McpConnectionStatusEntry>;
+  }> {
+    const [tools, connection] = await Promise.all([
+      getMcpTools(this.session.client),
+      getConnectionStatus(this.session.client).catch(() => null),
+    ]);
+    return {
+      servers: Object.values(tools.servers ?? {}),
+      status: connection?.connectionStatus ?? {},
+    };
+  }
+
+  private async showToolsPicker(): Promise<void> {
+    if (this.selection.agentId) {
+      this.notice(
+        'Note: saved-agent runs use the agent’s own tools — these toggles apply only ' +
+          'to model-endpoint (ephemeral) runs.',
+      );
+    }
+    const gating = await this.ensureGating();
+    const toggles = gateToggles(gating);
+
+    let mcpRows: ToggleRow[] = [];
+    if (mcpToolsAllowed(gating)) {
+      try {
+        const { servers, status } = await this.loadMcp();
+        mcpRows = gateMcpServers(
+          gating,
+          servers.map((server) => ({
+            serverName: server.name,
+            connectionState: status[server.name]?.connectionState,
+            requiresOAuth: status[server.name]?.requiresOAuth,
+          })),
+        ).map((descriptor) => ({
+          id: `${MCP_TOGGLE_PREFIX}${descriptor.serverName}`,
+          label: `MCP: ${descriptor.serverName}`,
+          description: descriptor.connectionState
+            ? `connection ${descriptor.connectionState}`
+            : 'MCP server',
+          enabled: this.toolsState.mcp.has(descriptor.serverName),
+          available: descriptor.available,
+          unavailableReason: descriptor.unavailableReason,
+        }));
+      } catch (error) {
+        this.notice(`Could not load MCP servers: ${this.errorText(error)}`);
+      }
+    }
+
+    const toggleRows: ToggleRow[] = toggles.map((descriptor) => ({
+      id: descriptor.key,
+      label: descriptor.label,
+      description: descriptor.description,
+      enabled: this.toolsState[descriptor.key],
+      available: descriptor.available,
+      unavailableReason: descriptor.unavailableReason,
+    }));
+
+    const rows = [...toggleRows, ...mcpRows];
+    if (rows.length === 0) {
+      this.notice(
+        `No tools are available for you here: ${mcpUnavailableReason(gating)}, and no ` +
+          'boolean tool capabilities are enabled on the agents endpoint.',
+      );
+      this.tui.requestRender();
+      return;
+    }
+
+    const picker = new TogglePicker('Ephemeral tools', rows, settingsListTheme);
+    picker.onToggle = (id, enabled) => {
+      if (id.startsWith(MCP_TOGGLE_PREFIX)) {
+        const server = id.slice(MCP_TOGGLE_PREFIX.length);
+        if (enabled) {
+          this.toolsState.mcp.add(server);
+        } else {
+          this.toolsState.mcp.delete(server);
+        }
+      } else {
+        this.setBooleanToggle(id as BooleanToggleKey, enabled);
+      }
+      this.refreshToolsStatus();
+      this.tui.requestRender();
+    };
+    picker.onClose = () => {
+      this.restoreEditor();
+      const active = summarizeToolsState(this.toolsState);
+      this.notice(active.length > 0 ? `Active tools: ${active.join(', ')}.` : 'No tools active.');
+    };
+    this.swapEditor(picker, picker);
+  }
+
+  private async showMcpMenu(): Promise<void> {
+    const gating = await this.ensureGating();
+    if (!mcpToolsAllowed(gating)) {
+      this.notice(`MCP is unavailable: ${mcpUnavailableReason(gating)}.`);
+      this.tui.requestRender();
+      return;
+    }
+
+    let servers: McpServerInfo[];
+    let status: Record<string, McpConnectionStatusEntry>;
+    try {
+      ({ servers, status } = await this.loadMcp());
+    } catch (error) {
+      this.notice(`Failed to load MCP servers: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    if (servers.length === 0) {
+      this.notice('No MCP servers are configured on this backend.');
+      this.tui.requestRender();
+      return;
+    }
+
+    const items: PickerItem<McpServerInfo>[] = servers.map((server) => {
+      const state = status[server.name]?.connectionState ?? 'unknown';
+      const enabled = this.toolsState.mcp.has(server.name) ? ' · enabled' : '';
+      const auth = server.authConfig.length > 0 && !server.authenticated ? ' · needs creds' : '';
+      return {
+        value: server.name,
+        label: server.name,
+        description: `${state} · ${server.tools.length} tools${auth}${enabled}`,
+        data: server,
+      };
+    });
+    const picker = new Picker('MCP servers', items, selectListTheme);
+    picker.onCancel = () => this.restoreEditor();
+    picker.onSubmit = (item) => {
+      void this.showMcpServerMenu(item.data, status[item.data.name]);
+    };
+    this.swapEditor(picker, picker);
+  }
+
+  private showMcpServerMenu(server: McpServerInfo, status?: McpConnectionStatusEntry): void {
+    const enabled = this.toolsState.mcp.has(server.name);
+    const actions: PickerItem<string>[] = [
+      { value: 'view', label: `View tools (${server.tools.length})`, data: 'view' },
+      {
+        value: 'toggle',
+        label: enabled ? 'Disable in this conversation' : 'Enable in this conversation',
+        data: 'toggle',
+      },
+    ];
+    if (server.authConfig.length > 0) {
+      actions.push({
+        value: 'credentials',
+        label: 'Set credential variables',
+        description: server.authConfig.map((field) => field.authField).join(', '),
+        data: 'credentials',
+      });
+    }
+    actions.push({
+      value: 'reinitialize',
+      label: 'Reinitialize (reconnect / OAuth)',
+      description: status?.requiresOAuth ? 'requires OAuth' : undefined,
+      data: 'reinitialize',
+    });
+
+    const picker = new Picker(`MCP: ${server.name}`, actions, selectListTheme);
+    picker.onCancel = () => void this.showMcpMenu();
+    picker.onSubmit = (item) => {
+      if (item.data === 'view') {
+        this.viewMcpTools(server);
+        return;
+      }
+      if (item.data === 'toggle') {
+        this.toggleMcpServer(server.name);
+        return;
+      }
+      if (item.data === 'credentials') {
+        void this.setMcpCredentials(server);
+        return;
+      }
+      void this.reinitializeMcp(server.name);
+    };
+    this.swapEditor(picker, picker);
+  }
+
+  private viewMcpTools(server: McpServerInfo): void {
+    const items: PickerItem<string>[] = server.tools.map((tool) => ({
+      value: tool.pluginKey,
+      label: tool.name,
+      description: tool.description,
+      data: tool.pluginKey,
+    }));
+    const picker = new Picker(`${server.name} tools`, items, selectListTheme);
+    const back = (): void => this.showMcpServerMenu(server);
+    picker.onCancel = back;
+    picker.onSubmit = back;
+    this.swapEditor(picker, picker);
+  }
+
+  private toggleMcpServer(serverName: string): void {
+    if (this.toolsState.mcp.has(serverName)) {
+      this.toolsState.mcp.delete(serverName);
+      this.notice(`MCP server "${serverName}" disabled for this conversation.`);
+    } else {
+      this.toolsState.mcp.add(serverName);
+      this.notice(`MCP server "${serverName}" enabled for this conversation.`);
+    }
+    this.refreshToolsStatus();
+    this.restoreEditor();
+  }
+
+  private async setMcpCredentials(server: McpServerInfo): Promise<void> {
+    let flags: Record<string, boolean> = {};
+    try {
+      const values = await getAuthValues(this.session.client, server.name);
+      flags = values.authValueFlags ?? {};
+    } catch {
+      flags = {};
+    }
+
+    const auth: Record<string, string> = {};
+    for (const field of server.authConfig) {
+      const isSet = flags[field.authField] === true;
+      const label = `${field.label ?? field.authField}${isSet ? ' (already set)' : ''}`;
+      const value = await this.promptForValue(`${server.name} · ${label}`, {
+        mask: field.sensitive !== false,
+        hint: field.description ?? 'Stored encrypted on the server. Enter to skip, Esc to cancel.',
+      });
+      if (value === null) {
+        this.notice('Credential entry cancelled.');
+        this.showMcpServerMenu(server);
+        return;
+      }
+      if (value.trim() !== '') {
+        auth[field.authField] = value.trim();
+      }
+    }
+
+    if (Object.keys(auth).length === 0) {
+      this.notice('No credential values entered — nothing changed.');
+      this.showMcpServerMenu(server);
+      return;
+    }
+    try {
+      await setCredentials(this.session.client, server.name, auth);
+      this.notice(`Stored ${Object.keys(auth).length} credential variable(s) for ${server.name}.`);
+    } catch (error) {
+      this.notice(`Failed to store credentials: ${this.errorText(error)}`);
+    }
+    void this.reinitializeMcp(server.name);
+  }
+
+  private async reinitializeMcp(serverName: string): Promise<void> {
+    this.restoreEditor();
+    this.notice(`Reinitializing MCP server "${serverName}"…`);
+    this.tui.requestRender();
+    let result: Awaited<ReturnType<typeof reinitialize>>;
+    try {
+      result = await reinitialize(this.session.client, serverName);
+    } catch (error) {
+      this.notice(`Reinitialize failed: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+
+    if (result.oauthRequired && result.oauthUrl) {
+      await this.runOAuthBounce(serverName, result.oauthUrl);
+      return;
+    }
+    if (result.connectionDeferred) {
+      this.notice(`"${serverName}" will connect on first use (deferred connection).`);
+    } else {
+      this.notice(result.message ?? `"${serverName}" reinitialized.`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async runOAuthBounce(serverName: string, url: string): Promise<void> {
+    const userId = await this.resolveUserId();
+    if (!userId) {
+      this.notice('Cannot poll OAuth: unknown user id. Open this URL to authorize:');
+      this.notice(url);
+      this.tui.requestRender();
+      return;
+    }
+    const flowId = buildFlowId(userId, serverName);
+    const opened = openInBrowser(url);
+    this.notice(
+      `OAuth required for "${serverName}". ${opened ? 'Opened in your browser.' : 'Open this URL:'}`,
+    );
+    this.notice(url);
+    this.notice('Waiting for authorization…');
+    this.tui.requestRender();
+
+    let lastTick = -1;
+    const outcome = await pollOAuth(this.session.client, flowId, {
+      onTick: (elapsed) => {
+        const seconds = Math.floor(elapsed / 1000);
+        if (seconds !== lastTick && seconds % 10 === 0 && seconds > 0) {
+          lastTick = seconds;
+          this.notice(`…still waiting (${seconds}s)`);
+          this.tui.requestRender();
+        }
+      },
+    });
+
+    if (outcome === 'COMPLETED') {
+      this.notice(`Authorized "${serverName}".`);
+    } else if (outcome === 'TIMEOUT') {
+      this.notice(`OAuth timed out for "${serverName}". Try /mcp → reinitialize again.`);
+    } else if (outcome === 'CANCELLED') {
+      this.notice(`OAuth cancelled for "${serverName}".`);
+    } else {
+      this.notice(`OAuth ${outcome.toLowerCase()} for "${serverName}".`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async resolveUserId(): Promise<string | null> {
+    if (this.session.user?.id) {
+      return this.session.user.id;
+    }
+    try {
+      const user = await getCurrentUser(this.session.client);
+      return user.id ?? null;
+    } catch {
+      return null;
+    }
   }
 
   // --- modal editor swap (showSelector pattern) --------------------------

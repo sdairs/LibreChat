@@ -40,7 +40,27 @@ const argsToString = (args?: string | Record<string, unknown>): string => {
   if (args === undefined) {
     return '';
   }
-  return typeof args === 'string' ? args : JSON.stringify(args);
+  if (typeof args === 'string') {
+    return args;
+  }
+  const serialized = JSON.stringify(args);
+  return serialized === '{}' ? '' : serialized;
+};
+
+/**
+ * The wire `on_run_step_completed` frame nests the {@link Agents.ToolEndEvent}
+ * under a `result` key; older shapes carry it flat. Accept both.
+ */
+export type ToolCompletedData = Agents.ToolEndEvent | { result?: Agents.ToolEndEvent };
+
+const unwrapToolEnd = (data: ToolCompletedData): Agents.ToolEndEvent | undefined => {
+  if ('result' in data && data.result) {
+    return data.result;
+  }
+  if ('tool_call' in data || 'id' in data) {
+    return data as Agents.ToolEndEvent;
+  }
+  return undefined;
 };
 
 /** Flattens the two AgentToolCall shapes (agents `tool_call` and legacy `function`). */
@@ -150,12 +170,13 @@ export class AssistantModel {
     }
   }
 
-  onRunStepCompleted(data: Agents.ToolEndEvent): void {
-    if (!data.tool_call) {
+  onRunStepCompleted(data: ToolCompletedData): void {
+    const event = unwrapToolEnd(data);
+    if (!event?.tool_call) {
       return;
     }
-    const call = normalizeCall(data.tool_call);
-    const ids = this.stepToolIds.get(data.id) ?? [];
+    const call = normalizeCall(event.tool_call);
+    const ids = this.stepToolIds.get(event.id) ?? [];
     const toolId = call.id ?? ids[0];
     const part = toolId ? this.toolsById.get(toolId) : undefined;
     if (!part) {

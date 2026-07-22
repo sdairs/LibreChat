@@ -5,10 +5,17 @@ import {
   matchesKey,
   SelectList,
   fuzzyFilter,
+  SettingsList,
   decodeKittyPrintable,
 } from '@earendil-works/pi-tui';
 
-import type { Component, SelectItem, SelectListTheme } from '@earendil-works/pi-tui';
+import type {
+  Component,
+  SelectItem,
+  SettingItem,
+  SelectListTheme,
+  SettingsListTheme,
+} from '@earendil-works/pi-tui';
 
 import { cyan, gray, dim } from './ansi.js';
 
@@ -123,6 +130,71 @@ export class Picker<T> extends Container implements Component {
       this.query += char;
       this.rebuild();
     }
+  }
+}
+
+const TOGGLE_ON = 'on';
+const TOGGLE_OFF = 'off';
+const TOGGLE_NA = 'unavailable';
+const MAX_TOGGLES_VISIBLE = 12;
+
+/** One row in a {@link TogglePicker}. Unavailable rows cannot be cycled. */
+export interface ToggleRow {
+  id: string;
+  label: string;
+  description?: string;
+  enabled: boolean;
+  available: boolean;
+  unavailableReason?: string;
+}
+
+/**
+ * A modal multi-toggle picker over a {@link SettingsList}. Space/Enter cycles an
+ * available row on/off (reported live via {@link onToggle}); unavailable rows
+ * show `unavailable` and their reason. Esc closes.
+ */
+export class TogglePicker extends Container implements Component {
+  private readonly list: SettingsList;
+
+  onToggle?: (id: string, enabled: boolean) => void;
+  onClose?: () => void;
+
+  constructor(title: string, rows: ToggleRow[], theme: SettingsListTheme) {
+    super();
+    const items: SettingItem[] = rows.map((row) => {
+      if (!row.available) {
+        const reason = row.unavailableReason ? ` — ${row.unavailableReason}` : '';
+        return {
+          id: row.id,
+          label: row.label,
+          description: `${row.description ?? ''}${reason}`.trim(),
+          currentValue: TOGGLE_NA,
+        };
+      }
+      return {
+        id: row.id,
+        label: row.label,
+        description: row.description,
+        currentValue: row.enabled ? TOGGLE_ON : TOGGLE_OFF,
+        values: [TOGGLE_OFF, TOGGLE_ON],
+      };
+    });
+
+    this.list = new SettingsList(
+      items,
+      MAX_TOGGLES_VISIBLE,
+      theme,
+      (id, newValue) => this.onToggle?.(id, newValue === TOGGLE_ON),
+      () => this.onClose?.(),
+    );
+
+    const heading = `${cyan(title)} ${gray('(Space/Enter toggle · Esc done)')}`;
+    this.addChild(new Text(heading, 1, 0));
+    this.addChild(this.list);
+  }
+
+  handleInput(data: string): void {
+    this.list.handleInput(data);
   }
 }
 

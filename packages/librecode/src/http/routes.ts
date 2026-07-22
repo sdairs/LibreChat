@@ -29,4 +29,20 @@ export const routes = {
     const base = `/api/agents/chat/stream/${encodeURIComponent(streamId)}`;
     return resume ? `${base}?resume=true` : base;
   },
+  agentsToolCalls: (conversationId: string): string =>
+    `/api/agents/tools/calls?conversationId=${encodeURIComponent(conversationId)}`,
+  toolAuth: (toolId: string): string => `/api/agents/tools/${encodeURIComponent(toolId)}/auth`,
+  roleByName: (roleName: string): string => `/api/roles/${encodeURIComponent(roleName)}`,
+  userPlugins: '/api/user/plugins',
+  mcpTools: '/api/mcp/tools',
+  mcpConnectionStatus: '/api/mcp/connection/status',
+  mcpServerConnectionStatus: (serverName: string): string =>
+    `/api/mcp/connection/status/${encodeURIComponent(serverName)}`,
+  mcpAuthValues: (serverName: string): string =>
+    `/api/mcp/${encodeURIComponent(serverName)}/auth-values`,
+  mcpReinitialize: (serverName: string): string =>
+    `/api/mcp/${encodeURIComponent(serverName)}/reinitialize`,
+  mcpOAuthStatus: (flowId: string): string => `/api/mcp/oauth/status/${encodeURIComponent(flowId)}`,
+  mcpOAuthCancel: (serverName: string): string =>
+    `/api/mcp/oauth/cancel/${encodeURIComponent(serverName)}`,
 } as const;
