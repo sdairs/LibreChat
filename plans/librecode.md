@@ -48,7 +48,7 @@ Reused from `packages/data-provider` (all plain-Node safe): endpoint URL builder
 Built in `packages/librecode`:
 
 - **HTTP layer**: configured base URL + PAT bearer header around the data-provider request helpers.
-- **SSE client**: fetch-based streaming POST, incremental `text/event-stream` parser, typed dispatch on the event taxonomy (`created` / `event` / `type` / `sync` / `final` / `title` / `attachment` / `error`), plus reattach via `GET /api/agents/chat/stream/:streamId?resume=true`.
+- **SSE client**: two-phase per the verified contract (`plans/research/contract.md`) — `POST /api/agents/chat/:endpoint` returns `{ streamId, conversationId, status: 'started' }` immediately (`streamId === conversationId`), then a fetch-based `GET /api/agents/chat/stream/:streamId` delivers the stream; incremental `text/event-stream` parser, typed dispatch on the event taxonomy (`created` / `event` / `type` / `sync` / `final` / `title` / `attachment` / `error`), reattach via the same GET with `?resume=true`.
 - **Multipart upload helper** (the data-provider one is browser-shaped) and stream-based file downloads.
 - **Threading**: active-leaf resolution by the last-sibling walk over `buildTree` output; the resolved leaf's `messageId` is the next `parentMessageId`.
 - **New-conversation defaults**, replicating the SPA's order: default/soft-default modelSpec → profile's last-used setup → first available endpoint → first model in its list.
@@ -94,4 +94,4 @@ Each milestone ends with something runnable against a real backend (local and a 
 
 ## 8. Verification discipline
 
-Same as the desktop track: every backend claim in this plan traces to `plans/cli.md` citations against branch `desktop` — re-verify file:line references at implementation time per milestone. Backend PAT work gets Jest coverage in its workspace (real in-memory MongoDB, per repo testing philosophy); the client gets tested primarily by running M0 and each milestone against a live backend with a second client (web UI) open to confirm cross-client behavior.
+Same as the desktop track: every backend claim in this plan traces to `plans/cli.md` citations against branch `desktop` — re-verify file:line references at implementation time per milestone. Backend PAT work gets Jest coverage in its workspace (the embedded-postgres harness from `@librechat/data-schemas/testing` — the datastack migration replaced the old in-memory-MongoDB setup); the client gets tested primarily by running M0 and each milestone against a live backend with a second client (web UI) open to confirm cross-client behavior.
