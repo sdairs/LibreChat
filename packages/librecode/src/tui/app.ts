@@ -1,5 +1,6 @@
-import { resolve } from 'node:path';
-import { writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { resolve, basename, join } from 'node:path';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import {
   TUI,
   Text,
@@ -11,6 +12,7 @@ import {
   CombinedAutocompleteProvider,
 } from '@earendil-works/pi-tui';
 import {
+  Tools,
   StepEvents,
   ForkOptions,
   UsageEvents,
@@ -28,8 +30,10 @@ import type { Component } from '@earendil-works/pi-tui';
 import type {
   Agents,
   TRole,
+  TFile,
   TPreset,
   TMessage,
+  FileConfig,
   TAttachment,
   TConversation,
   TPendingSteer,
@@ -150,6 +154,19 @@ import {
   getConnectionStatus,
 } from '../mcp/service.js';
 import { buildFlowId, openInBrowser, pollOAuth } from '../mcp/oauth.js';
+import { getFileConfig, checkUploadLimits, fileCountLimit } from '../files/config.js';
+import { uploadFile, listFiles, deleteFiles } from '../files/service.js';
+import { probeImageDimensions } from '../files/dimensions.js';
+import { downloadDir, downloadToDir } from '../files/download.js';
+import { renderCitations } from '../files/citations.js';
+import {
+  attachIntentOptions,
+  toMessageFile,
+  formatBytes,
+  guessContentType,
+} from '../files/attach.js';
+
+import type { AttachIntent } from '../files/attach.js';
 
 const CTRL_C_WINDOW_MS = 2000;
 const SPINNER_INTERVAL_MS = 90;
@@ -227,6 +244,12 @@ export class App {
   private readonly toolsByConversation = new Map<string, ToolsState>();
   private toolsState: ToolsState = createToolsState();
   private gatingInputs: GatingInputs | null = null;
+
+  private readonly attachBarContainer = new Container();
+  private readonly pendingAttachments: { file: TFile; intent: AttachIntent }[] = [];
+  private fileConfig: FileConfig | null = null;
+  private readonly downloadedAttachments = new Set<string>();
+  private readonly announcedPendingAttachments = new Set<string>();
 
   private pendingAction: Agents.PendingAction | null = null;
   private readonly sessionAutoApprove = new Set<string>();
@@ -313,6 +336,8 @@ export class App {
       share: (args) => void this.share(args),
       search: (args) => void this.search(args),
       export: (args) => void this.exportActive(args),
+      attach: (args) => void this.attach(args),
+      files: () => void this.showFilesManager(),
     };
   }
 
@@ -320,6 +345,7 @@ export class App {
     this.wireEditor();
     this.tui.addChild(this.headerContainer);
     this.tui.addChild(this.chatContainer);
+    this.tui.addChild(this.attachBarContainer);
     this.tui.addChild(this.editorContainer);
     this.tui.addChild(this.footer);
     this.editorContainer.addChild(this.editor);
@@ -773,6 +799,7 @@ export class App {
     this.useToolsState(conversationId);
 
     this.chatContainer.clear();
+    this.clearPendingAttachments();
     this.renderHistory(messages);
     this.captureThreadTail(messages);
     this.setTitle(convo.title ?? null);
@@ -1475,6 +1502,339 @@ export class App {
     return resolve(process.cwd(), `${slug}.json`);
   }
 
+  // --- M5: files, attachments, downloads ---------------------------------
+
+  private async ensureFileConfig(): Promise<FileConfig> {
+    if (this.fileConfig) {
+      return this.fileConfig;
+    }
+    this.fileConfig = await getFileConfig(this.session.client);
+    return this.fileConfig;
+  }
+
+  private renderAttachBar(): void {
+    this.attachBarContainer.clear();
+    if (this.pendingAttachments.length === 0) {
+      return;
+    }
+    const summary = this.pendingAttachments
+      .map((pending) => `${pending.file.filename} [${pending.intent.label}]`)
+      .join(', ');
+    this.attachBarContainer.addChild(
+      new Text(gray(`📎 attached (${this.pendingAttachments.length}): ${summary}`), 1, 0),
+    );
+    this.attachBarContainer.addChild(
+      new Text(gray('   sent with your next message · /attach to remove'), 1, 0),
+    );
+  }
+
+  private clearPendingAttachments(): void {
+    this.pendingAttachments.length = 0;
+    this.renderAttachBar();
+  }
+
+  private async attach(args: string): Promise<void> {
+    const trimmed = args.trim();
+    if (trimmed === '') {
+      this.managePendingAttachments();
+      return;
+    }
+    const path = this.resolveLocalPath(trimmed);
+    if (!existsSync(path)) {
+      this.notice(`No file at ${path}.`);
+      this.tui.requestRender();
+      return;
+    }
+    let content: Buffer;
+    try {
+      content = readFileSync(path);
+    } catch (error) {
+      this.notice(`Could not read ${path}: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    const filename = basename(path);
+    const contentType = guessContentType(filename);
+    const dimensions = contentType.startsWith('image/') ? probeImageDimensions(content) : null;
+    const isImage = dimensions !== null;
+
+    const intent = await this.selectFromList<AttachIntent>(
+      `Attach "${filename}" (${formatBytes(content.length)}) as…`,
+      attachIntentOptions(isImage),
+    );
+    if (!intent) {
+      this.notice('Attachment cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    await this.uploadAttachment({ content, filename, contentType, dimensions, intent });
+  }
+
+  private resolveLocalPath(input: string): string {
+    const expanded = input.startsWith('~') ? join(homedir(), input.slice(1)) : input;
+    return resolve(expanded);
+  }
+
+  private async uploadAttachment(params: {
+    content: Buffer;
+    filename: string;
+    contentType: string;
+    dimensions: { width: number; height: number } | null;
+    intent: AttachIntent;
+  }): Promise<void> {
+    const { content, filename, contentType, dimensions, intent } = params;
+    const endpoint = this.selection.endpoint;
+    try {
+      const config = await this.ensureFileConfig();
+      const limit = checkUploadLimits(config, endpoint, {
+        type: contentType,
+        bytes: content.length,
+      });
+      if (!limit.ok) {
+        this.notice(limit.reason ?? 'Upload rejected by the file limits.');
+        this.tui.requestRender();
+        return;
+      }
+      if (this.pendingAttachments.length >= fileCountLimit(config, endpoint)) {
+        this.notice(
+          `Too many attachments — ${endpoint} allows ${fileCountLimit(config, endpoint)}.`,
+        );
+        this.tui.requestRender();
+        return;
+      }
+    } catch (error) {
+      this.notice(`Could not load file limits: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+
+    this.notice(`Uploading ${filename}…`);
+    this.tui.requestRender();
+    try {
+      const { file } = await uploadFile(this.session.baseURL, this.session.token, {
+        content,
+        filename,
+        contentType,
+        endpoint,
+        endpointType: this.selection.endpointType,
+        width: intent.image ? (dimensions?.width ?? undefined) : undefined,
+        height: intent.image ? (dimensions?.height ?? undefined) : undefined,
+        toolResource: intent.toolResource,
+        conversationId: this.conversationId,
+        agentId: this.selection.agentId,
+        isTemporary: this.conversationId ? this.activeConversationTemporary : this.pendingTemporary,
+      });
+      this.pendingAttachments.push({ file, intent });
+      this.renderAttachBar();
+      const embedded = file.embedded ? ' (embedded for retrieval)' : '';
+      this.notice(`Attached ${file.filename} as ${intent.label}${embedded}.`);
+    } catch (error) {
+      this.notice(`Upload failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private managePendingAttachments(): void {
+    if (this.pendingAttachments.length === 0) {
+      this.notice('No pending attachments. Use /attach <path> to add one.');
+      this.tui.requestRender();
+      return;
+    }
+    const items: PickerItem<number>[] = this.pendingAttachments.map((pending, index) => ({
+      value: String(index),
+      label: `Remove ${pending.file.filename}`,
+      description: `${pending.intent.label} · ${formatBytes(pending.file.bytes)}`,
+      data: index,
+    }));
+    items.push({
+      value: 'clear',
+      label: 'Remove ALL pending attachments',
+      description: '',
+      data: -1,
+    });
+    void this.selectFromList<number>('Pending attachments', items).then((index) => {
+      if (index === null) {
+        return;
+      }
+      if (index < 0) {
+        this.clearPendingAttachments();
+        this.notice('Cleared pending attachments.');
+      } else {
+        const [removed] = this.pendingAttachments.splice(index, 1);
+        this.renderAttachBar();
+        this.notice(removed ? `Removed ${removed.file.filename}.` : 'Nothing removed.');
+      }
+      this.tui.requestRender();
+    });
+  }
+
+  private async showFilesManager(): Promise<void> {
+    let files: TFile[];
+    try {
+      files = await listFiles(this.session.client);
+    } catch (error) {
+      this.notice(`Failed to list files: ${this.errorText(error)}`);
+      this.tui.requestRender();
+      return;
+    }
+    if (files.length === 0) {
+      this.notice('You have no uploaded files.');
+      this.tui.requestRender();
+      return;
+    }
+    const sorted = [...files].sort((a, b) => this.fileTime(b) - this.fileTime(a));
+    const chosen = await this.pagedFilePicker(sorted);
+    if (!chosen) {
+      return;
+    }
+    await this.fileActions(chosen);
+  }
+
+  private fileTime(file: TFile): number {
+    const value = file.createdAt ?? file.updatedAt;
+    return value ? new Date(value).getTime() : 0;
+  }
+
+  private pagedFilePicker(files: TFile[]): Promise<TFile | null> {
+    const pageSize = 25;
+    return new Promise((resolve) => {
+      let shown = 0;
+      const collected: PickerItem<TFile>[] = [];
+      const picker = new Picker<TFile>(`Your files (${files.length})`, [], selectListTheme);
+      picker.onCancel = () => {
+        this.restoreEditor();
+        resolve(null);
+      };
+      picker.onSubmit = (item) => {
+        this.restoreEditor();
+        resolve(item.data);
+      };
+      const loadMore = (): void => {
+        for (const file of files.slice(shown, shown + pageSize)) {
+          const date = file.createdAt ? new Date(file.createdAt).toISOString().slice(0, 10) : '';
+          collected.push({
+            value: file.file_id,
+            label: file.filename,
+            description: `${file.type} · ${formatBytes(file.bytes)}${date ? ` · ${date}` : ''}`,
+            data: file,
+          });
+        }
+        shown = Math.min(shown + pageSize, files.length);
+        picker.setItems(collected, shown < files.length ? 'Load more…' : null);
+        this.tui.requestRender();
+      };
+      picker.onLoadMore = () => loadMore();
+      loadMore();
+      this.swapEditor(picker, picker);
+    });
+  }
+
+  private async fileActions(file: TFile): Promise<void> {
+    const action = await this.selectFromList<string>(`"${file.filename}"`, [
+      { value: 'download', label: 'Download to ~/Downloads/librecode', data: 'download' },
+      { value: 'delete', label: 'Delete (removes from storage + vector DB)', data: 'delete' },
+    ]);
+    if (action === 'download') {
+      await this.downloadFileRecord(file);
+      return;
+    }
+    if (action === 'delete') {
+      await this.deleteFileRecord(file);
+    }
+  }
+
+  private async downloadFileRecord(file: TFile): Promise<void> {
+    try {
+      const path = await downloadToDir(
+        this.session.baseURL,
+        this.session.token,
+        this.session.user?.id ?? 'me',
+        file,
+        downloadDir(),
+      );
+      this.notice(`Downloaded to ${path}.`);
+    } catch (error) {
+      this.notice(`Download failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async deleteFileRecord(file: TFile): Promise<void> {
+    const ok = await this.confirm(`Delete "${file.filename}"? This cannot be undone.`, {
+      danger: true,
+    });
+    if (!ok) {
+      this.notice('Delete cancelled.');
+      this.tui.requestRender();
+      return;
+    }
+    try {
+      await deleteFiles(this.session.client, [file]);
+      this.notice(`Deleted ${file.filename}.`);
+    } catch (error) {
+      this.notice(`Delete failed: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
+  private async handleAttachment(attachment: TAttachment): Promise<void> {
+    if (attachment.type === Tools.memory) {
+      const memory = attachment[Tools.memory];
+      this.notice(`🧠 memory ${memory?.type ?? 'update'}: ${memory?.key ?? '(key)'}`);
+      this.tui.requestRender();
+      return;
+    }
+    if (attachment.type === Tools.web_search || attachment.type === Tools.file_search) {
+      const block = renderCitations(attachment);
+      if (block) {
+        this.notice(block);
+        this.tui.requestRender();
+      }
+      return;
+    }
+    await this.saveGeneratedAttachment(attachment);
+  }
+
+  private async saveGeneratedAttachment(attachment: TAttachment): Promise<void> {
+    const file = attachment as Partial<TFile>;
+    if (!file.file_id || !file.filepath) {
+      this.notice(`attachment: ${file.filename ?? 'file'}`);
+      this.tui.requestRender();
+      return;
+    }
+    if (file.status === 'pending') {
+      if (!this.announcedPendingAttachments.has(file.file_id)) {
+        this.announcedPendingAttachments.add(file.file_id);
+        this.notice(`Generating ${file.filename ?? 'file'}…`);
+        this.tui.requestRender();
+      }
+      return;
+    }
+    if (file.status === 'failed') {
+      this.notice(`Generation failed for ${file.filename ?? file.file_id}.`);
+      this.tui.requestRender();
+      return;
+    }
+    if (this.downloadedAttachments.has(file.file_id)) {
+      return;
+    }
+    this.downloadedAttachments.add(file.file_id);
+    try {
+      const path = await downloadToDir(
+        this.session.baseURL,
+        this.session.token,
+        this.session.user?.id ?? 'me',
+        file,
+        downloadDir(),
+      );
+      this.notice(`Saved ${file.filename ?? 'attachment'} → ${path}`);
+    } catch (error) {
+      this.downloadedAttachments.delete(file.file_id);
+      this.notice(`Could not save attachment: ${this.errorText(error)}`);
+    }
+    this.tui.requestRender();
+  }
+
   // --- resubmits ---------------------------------------------------------
 
   private async retry(): Promise<void> {
@@ -1563,6 +1923,10 @@ export class App {
         assistant.setError('A user-provided API key is required for this endpoint.');
         return;
       }
+      const files =
+        this.pendingAttachments.length > 0
+          ? this.pendingAttachments.map((pending) => toMessageFile(pending.file))
+          : undefined;
       const started = await startGeneration(this.session.client, {
         endpoint: this.selection.endpoint,
         endpointType: this.selection.endpointType,
@@ -1580,8 +1944,10 @@ export class App {
         isEdited: options.isEdited,
         isTemporary,
         ephemeralAgent: toEphemeralAgent(this.toolsState),
+        files,
       });
       this.conversationId = started.conversationId;
+      this.clearPendingAttachments();
       if (isNew) {
         this.migrateToolsState(started.conversationId);
         this.activeConversationTemporary = isTemporary;
@@ -1674,12 +2040,7 @@ export class App {
         this.setTitle(data.title);
         this.tui.requestRender();
       },
-      onAttachment: (attachment: TAttachment) => {
-        this.notice(
-          `attachment: ${attachment.filename ?? attachment.type ?? 'file'} (saved in M5)`,
-        );
-        this.tui.requestRender();
-      },
+      onAttachment: (attachment: TAttachment) => void this.handleAttachment(attachment),
       onFinal: (frame: FinalFrame) => {
         this.captureFinal(frame);
         if (frame.aborted === true) {
@@ -1850,6 +2211,7 @@ export class App {
     this.status.totals = emptyTotals();
     this.status.gauge = null;
     this.chatContainer.clear();
+    this.clearPendingAttachments();
     this.setTitle(null);
     this.refreshTemporary();
     this.useToolsState(NEW_CONVERSATION_KEY);

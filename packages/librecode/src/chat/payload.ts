@@ -8,6 +8,7 @@ import {
 } from 'librechat-data-provider';
 
 import type {
+  TFile,
   TPayload,
   TMessage,
   TSubmission,
@@ -48,6 +49,12 @@ export interface ChatRequest {
    * persisted-agent runs. Sent on every turn — server state is per-request.
    */
   ephemeralAgent?: TEphemeralAgent;
+  /**
+   * Uploaded-file partials attached to this user message. The server re-derives
+   * each file's tool_resource from its DB record via `primeResources`, so only
+   * the identity fields are sent (§1.7 of the files surface).
+   */
+  files?: Partial<TFile>[];
 }
 
 export interface BuiltPayload {
@@ -94,6 +101,7 @@ export const buildChatPayload = (request: ChatRequest): BuiltPayload => {
     messageId,
     overrideParentMessageId: request.overrideParentMessageId,
     responseMessageId: request.responseMessageId,
+    files: request.files,
   };
 
   const submission: TSubmission = {

@@ -10,13 +10,22 @@ export const postMultipart = async <TResponse>(
   baseURL: string,
   token: string,
   path: string,
-  file: { content: Buffer | string; filename: string; contentType: string; field?: string },
+  file: {
+    content: Buffer | string;
+    filename: string;
+    contentType: string;
+    field?: string;
+    fields?: Record<string, string>;
+  },
 ): Promise<TResponse> => {
   const form = new FormData();
   const bytes =
     typeof file.content === 'string'
       ? new TextEncoder().encode(file.content)
       : Uint8Array.from(file.content);
+  for (const [key, value] of Object.entries(file.fields ?? {})) {
+    form.append(key, value);
+  }
   form.append(file.field ?? 'file', new Blob([bytes], { type: file.contentType }), file.filename);
 
   const response = await fetch(`${baseURL}${path}`, {

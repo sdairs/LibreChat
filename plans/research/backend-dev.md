@@ -88,9 +88,65 @@ rag_api (skipped) would need a `rag_api` database on the same PG (`postgres-init
 - ClickHouse: under `.clickhouse/servers/librechat/`
 - Postgres: `docker logs <container>` (container name via `docker ps`, label `clickhousectl.name=librechat`)
 
+## rag_api (RUNNING as of 2026-07-22, M5)
+
+file_search/RAG uploads now work. **pgvector resolution:** the clickhousectl
+Postgres is the stock `postgres:17` image and has **no pgvector** — verified:
+
+```sh
+docker exec clickhousectl-pg-librechat-17 \
+  psql -U librechat -d librechat \
+  -c "SELECT name FROM pg_available_extensions WHERE name='vector';"   # -> 0 rows
+```
+
+So the spec's "create `rag_api` DB on the clickhousectl PG" path is impossible
+(rag_api runs `CREATE EXTENSION vector` on boot and would fail). Resolution:
+run a **dedicated pgvector Postgres for RAG only** on a separate port +
+container, leaving the main `librechat` DB untouched. Both containers sit on a
+private docker network (OrbStack-backed).
+
+Exact bring-up (run once; containers persist/restart across reboots):
+
+```sh
+# 1. private network + dedicated pgvector Postgres (RAG only, port 5433 — does
+#    NOT touch the librechat DB on 5432)
+docker network create librecode-rag
+docker run -d --name librecode-rag-pg --network librecode-rag \
+  -e POSTGRES_DB=rag_api -e POSTGRES_USER=librechat -e POSTGRES_PASSWORD=librechat \
+  -p 5433:5432 pgvector/pgvector:pg17
+
+# 2. rag_api (lite) against that pgvector PG, sharing the backend's JWT_SECRET
+#    (rag_api authenticates each request with a 5-min HS256 JWT) + embeddings key
+docker run -d --name librecode-rag-api --network librecode-rag -p 8000:8000 \
+  -e DB_HOST=librecode-rag-pg -e DB_PORT=5432 \
+  -e POSTGRES_DB=rag_api -e POSTGRES_USER=librechat -e POSTGRES_PASSWORD=librechat \
+  -e RAG_PORT=8000 \
+  -e JWT_SECRET="$(grep '^JWT_SECRET=' .env | cut -d= -f2-)" \
+  -e RAG_OPENAI_API_KEY="$(grep '^OPENAI_API_KEY=' .env | cut -d= -f2-)" \
+  registry.librechat.ai/danny-avila/librechat-rag-api-dev-lite:latest
+
+# 3. point the backend at it and restart
+echo 'RAG_API_URL=http://localhost:8000' >> .env
+kill $(lsof -tnP -iTCP:3080 -sTCP:LISTEN); nohup npm run backend > /tmp/librechat-backend.log 2>&1 & disown
+```
+
+Verify: `curl -s http://localhost:8000/health` -> `{"status":"UP"}`; the backend
+boot log prints `RAG API is running and reachable at http://localhost:8000.`
+(replaces the prior "not defined" warning). rag_api auto-creates its tables +
+`vector` extension on the dedicated PG at boot ("Vector database indexes
+ensured" in `docker logs librecode-rag-api`). End-to-end proof: `npm run verify
+-w librecode` step 27 (`files.fileSearch`) uploads a doc with
+`tool_resource=file_search` (`embedded=true`), then an agents-endpoint run
+retrieves it (HITL-approved) and answers from its content.
+
+Stop/restart: `docker stop librecode-rag-api librecode-rag-pg` /
+`docker start librecode-rag-pg librecode-rag-api` (start PG first). The RAG
+Postgres is disposable — it holds only embeddings, never LibreChat data.
+
 ## Gotchas
 
 - **Backend caches `client/dist/index.html` at boot** — restart the backend after any client rebuild or hashed JS assets 404 (known from desktop track).
+- `RAG_API_URL` is read from `process.env` at call time but the backend loads `.env` once at boot — restart after adding it. The rag_api containers are separate from the clickhousectl-managed services and are NOT started by the `clickhousectl local` commands.
 - Build artifacts (`packages/*/dist`, `client/dist`) were already present and current; `npm run smart-reinstall` was NOT needed. Run it only if node_modules/dist go missing or deps change.
 - `clickhousectl local server list` shows CH + PG entries together; instances are project-scoped to this cwd.
 - `GET /api/search/enable` requires auth (returns `{"message":"No auth token"}` unauthenticated); search is CH-backed and on.

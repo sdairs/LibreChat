@@ -1,13 +1,21 @@
+import { tmpdir } from 'node:os';
+import { deflateSync, crc32 } from 'node:zlib';
+import { readFileSync } from 'node:fs';
+
 import {
+  Tools,
   Constants,
   ForkOptions,
   Permissions,
   SteerEvents,
   EModelEndpoint,
+  EToolResources,
   ApprovalEvents,
   PermissionTypes,
   StepEvents,
 } from 'librechat-data-provider';
+
+import type { TAttachment } from 'librechat-data-provider';
 
 import type {
   Agents,
@@ -74,6 +82,11 @@ import { buildFlowId, pollOAuth } from './mcp/oauth.js';
 import { getRole } from './roles/service.js';
 import { getCurrentUser } from './user/service.js';
 import { AssistantModel } from './tui/model.js';
+import { uploadFile, listFiles, deleteFiles } from './files/service.js';
+import { probeImageDimensions } from './files/dimensions.js';
+import { downloadToDir } from './files/download.js';
+import { toMessageFile, attachIntentOptions } from './files/attach.js';
+import { renderCitations } from './files/citations.js';
 
 import type { ToolPart, ToolCompletedData } from './tui/model.js';
 import type { StepEventData, RunStepData } from './stream/events.js';
@@ -1808,6 +1821,297 @@ const verifyManageUi = (): void => {
   );
 };
 
+// --- M5: files (upload / attach / download / delete + rag_api) --------------
+
+const pngChunk = (type: string, data: Buffer): Buffer => {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])) >>> 0, 0);
+  return Buffer.concat([length, typeBuf, data, crc]);
+};
+
+/** Builds a valid solid-color RGB PNG so vision uploads have real, describable pixels. */
+const makeSolidPng = (size: number, rgb: [number, number, number]): Buffer => {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const row = Buffer.alloc(1 + size * 3);
+  for (let x = 0; x < size; x += 1) {
+    row[1 + x * 3] = rgb[0];
+    row[1 + x * 3 + 1] = rgb[1];
+    row[1 + x * 3 + 2] = rgb[2];
+  }
+  const raw = Buffer.concat(Array.from({ length: size }, () => row));
+  const idat = deflateSync(raw);
+  return Buffer.concat([
+    signature,
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+};
+
+const verifyFileContext = async (session: Session): Promise<void> => {
+  heading('25 — file upload as context → model reads the extracted text');
+  const codeword = `plum-${Date.now().toString(36)}`;
+  let fileId = '';
+  try {
+    const content = Buffer.from(
+      `Internal memo.\nThe project codeword is ${codeword}.\nKeep it confidential.\n`,
+      'utf8',
+    );
+    const { file } = await uploadFile(session.baseURL, session.token, {
+      content,
+      filename: 'memo.txt',
+      contentType: 'text/plain',
+      endpoint: ENDPOINT,
+      toolResource: EToolResources.context,
+    });
+    fileId = file.file_id;
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: MODEL,
+      text: 'What is the project codeword in the attached document? Reply with only the codeword.',
+      conversationId: null,
+      files: [toMessageFile(file)],
+    });
+    const { text } = await streamRun(session, start.streamId);
+    record(
+      'files.context',
+      text.toLowerCase().includes(codeword),
+      `source=${file.source} textStored=${Boolean(file.text)} codeword=${codeword} reply="${text.trim().slice(0, 40)}"`,
+    );
+  } catch (error) {
+    record('files.context', false, msg(error));
+  } finally {
+    await deleteFilesQuiet(session, fileId);
+  }
+};
+
+const verifyFileVision = async (session: Session): Promise<void> => {
+  heading('26 — image upload (/api/files/images, dims) → vision describes it');
+  let fileId = '';
+  try {
+    const png = makeSolidPng(64, [220, 20, 20]);
+    const dims = probeImageDimensions(png);
+    if (!dims) {
+      record('files.vision', false, 'dimension probe failed on generated PNG');
+      return;
+    }
+    const { file } = await uploadFile(session.baseURL, session.token, {
+      content: png,
+      filename: 'red.png',
+      contentType: 'image/png',
+      endpoint: ENDPOINT,
+      width: dims.width,
+      height: dims.height,
+    });
+    fileId = file.file_id;
+    const routedToImages = (file.type ?? '').startsWith('image/');
+    const start = await startGeneration(session.client, {
+      endpoint: ENDPOINT,
+      model: 'gpt-4o-mini',
+      text: 'What color is the attached image? Reply with just the color name.',
+      conversationId: null,
+      files: [toMessageFile(file)],
+    });
+    const { text } = await streamRun(session, start.streamId);
+    record(
+      'files.vision',
+      routedToImages && /red/i.test(text),
+      `probedDims=${dims.width}x${dims.height} storedDims=${file.width}x${file.height} type=${file.type} reply="${text.trim().slice(0, 40)}"`,
+    );
+  } catch (error) {
+    record('files.vision', false, msg(error));
+  } finally {
+    await deleteFilesQuiet(session, fileId);
+  }
+};
+
+const verifyFileSearch = async (session: Session): Promise<void> => {
+  heading('27 — file_search: rag_api embed → agent retrieval (HITL-approved)');
+  let fileId = '';
+  let agentId = '';
+  const token = `zephyr-${Date.now().toString(36)}`;
+  try {
+    const content = Buffer.from(
+      `Reference document.\nThe ${token} protocol was ratified in the year 1987 by the Blenheim Council.\n`,
+      'utf8',
+    );
+    const upload = await uploadFile(session.baseURL, session.token, {
+      content,
+      filename: 'reference.txt',
+      contentType: 'text/plain',
+      endpoint: EModelEndpoint.agents,
+      toolResource: EToolResources.file_search,
+    });
+    fileId = upload.file.file_id;
+    if (upload.file.embedded !== true) {
+      record(
+        'files.fileSearch',
+        false,
+        `upload not embedded (rag_api issue): embedded=${upload.file.embedded}`,
+      );
+      return;
+    }
+
+    const created = await session.client.post<{ id: string }, unknown>(routes.agents, {
+      name: 'LibreCode File Search Fixture',
+      provider: 'openAI',
+      model: MODEL,
+      instructions:
+        'Answer using the file_search tool over the attached documents. Cite the exact year.',
+      tools: ['file_search'],
+      model_parameters: {},
+    });
+    agentId = created.id;
+
+    const echo: ResumeContextEcho = { endpoint: EModelEndpoint.agents, agentId };
+    const start = await startGeneration(session.client, {
+      endpoint: EModelEndpoint.agents,
+      agentId,
+      key: chatKeyValue(EModelEndpoint.agents, { state: 'never' }),
+      text: `In what year was the ${token} protocol ratified, according to the attached document? Reply with the year.`,
+      conversationId: null,
+      files: [toMessageFile(upload.file)],
+    });
+    const result = await streamRunHitl(session, start.streamId, {
+      conversationId: start.conversationId,
+      echo,
+      decide: approveAll,
+    });
+    const answered =
+      /1987/.test(result.text) ||
+      /1987/.test(contentPartsText(result.final?.responseMessage?.content));
+    const searched = result.tools.some((tool) => /file_search|search/i.test(tool.name));
+    record(
+      'files.fileSearch',
+      answered,
+      `embedded=${upload.file.embedded} fileSearchTool=${searched} pauses=${result.pendingActions.length} answered1987=${answered} reply="${result.text.trim().slice(0, 50)}"`,
+    );
+  } catch (error) {
+    record('files.fileSearch', false, msg(error));
+  } finally {
+    await deleteFilesQuiet(session, fileId);
+    if (agentId) {
+      await session.client.del<unknown>(routes.agentById(agentId)).catch(() => undefined);
+    }
+  }
+};
+
+const verifyFilesManager = async (session: Session): Promise<void> => {
+  heading('28 — /files: list → download round-trip (byte-compare) → delete (readback)');
+  let file: Awaited<ReturnType<typeof uploadFile>>['file'] | null = null;
+  try {
+    const content = Buffer.from(`librecode files manager fixture ${Date.now()}\n`, 'utf8');
+    const uploaded = await uploadFile(session.baseURL, session.token, {
+      content,
+      filename: 'manager-fixture.txt',
+      contentType: 'text/plain',
+      endpoint: ENDPOINT,
+    });
+    file = uploaded.file;
+
+    const listed = await listFiles(session.client);
+    const inList = listed.some((entry) => entry.file_id === file?.file_id);
+
+    const path = await downloadToDir(
+      session.baseURL,
+      session.token,
+      session.user?.id ?? 'me',
+      file,
+      tmpdir(),
+    );
+    const roundTrip = readFileSync(path);
+    const bytesMatch = roundTrip.equals(content);
+
+    await deleteFiles(session.client, [file]);
+    const afterDelete = await listFiles(session.client);
+    const gone = !afterDelete.some((entry) => entry.file_id === file?.file_id);
+    file = null;
+
+    record(
+      'files.manager',
+      inList && bytesMatch && gone,
+      `listed=${inList} downloadBytes=${roundTrip.length}/${content.length} byteEqual=${bytesMatch} deletedReadback=${gone}`,
+    );
+  } catch (error) {
+    record('files.manager', false, msg(error));
+  } finally {
+    if (file) {
+      await deleteFiles(session.client, [file]).catch(() => undefined);
+    }
+  }
+};
+
+const verifyFilesUi = (): void => {
+  heading('29 — files UI (intent picker + citations render, headless)');
+
+  const imageIntents = attachIntentOptions(true);
+  const docIntents = attachIntentOptions(false);
+  const imagePicker = new Picker('Attach image as…', imageIntents, selectListTheme);
+  const imageRender = imagePicker.render(80).join('\n');
+  const docKeys = new Set(docIntents.map((item) => item.data.key));
+  record(
+    'files.intentPicker',
+    imageIntents[0]?.data.key === 'vision' &&
+      imageIntents[0]?.data.image === true &&
+      docKeys.has('file_search') &&
+      docKeys.has('context') &&
+      docKeys.has('execute_code') &&
+      docKeys.has('attach') &&
+      /Attach image as/.test(imageRender),
+    `imageDefault=${imageIntents[0]?.data.key} docIntents=[${[...docKeys].join(',')}] rendered=${imageRender.length > 0}`,
+  );
+
+  const webAttachment = {
+    type: Tools.web_search,
+    messageId: 'm1',
+    toolCallId: 't1',
+    conversationId: 'c1',
+    [Tools.web_search]: {
+      references: [
+        { link: 'https://example.com/doc', type: 'link' as const, title: 'Example Doc' },
+      ],
+    },
+  } as TAttachment;
+  const webBlock = renderCitations(webAttachment) ?? '';
+  const fileAttachment = {
+    type: Tools.file_search,
+    messageId: 'm1',
+    toolCallId: 't2',
+    conversationId: 'c1',
+    [Tools.file_search]: {
+      sources: [{ fileId: 'f1', fileName: 'reference.txt', relevance: 0.9, pages: [2] }],
+    },
+  } as unknown as TAttachment;
+  const fileBlock = renderCitations(fileAttachment) ?? '';
+  record(
+    'files.citations',
+    /web sources/.test(webBlock) &&
+      /example\.com\/doc/.test(webBlock) &&
+      /file sources/.test(fileBlock) &&
+      /reference\.txt/.test(fileBlock),
+    `web="${webBlock.replace(/\n/g, ' ⏎ ').slice(0, 50)}" file="${fileBlock.replace(/\n/g, ' ⏎ ').slice(0, 50)}"`,
+  );
+};
+
+const deleteFilesQuiet = async (session: Session, fileId: string): Promise<void> => {
+  if (!fileId) {
+    return;
+  }
+  const files = await listFiles(session.client).catch(() => []);
+  const match = files.find((file) => file.file_id === fileId);
+  if (match) {
+    await deleteFiles(session.client, [match]).catch(() => undefined);
+  }
+};
+
 const run = async (): Promise<void> => {
   const session = await resolveSession();
   write(`session: ${session.user?.email ?? '(unknown)'} @ ${session.baseURL}\n`);
@@ -1836,6 +2140,11 @@ const run = async (): Promise<void> => {
   await verifyImportExport(session);
   await verifySearch(session);
   verifyManageUi();
+  await verifyFileContext(session);
+  await verifyFileVision(session);
+  await verifyFileSearch(session);
+  await verifyFilesManager(session);
+  verifyFilesUi();
 };
 
 run()

@@ -1,4 +1,43 @@
+import { homedir } from 'node:os';
+import { readdirSync, statSync } from 'node:fs';
+import { join, dirname, basename, isAbsolute } from 'node:path';
+
 import type { SlashCommand, AutocompleteItem } from '@earendil-works/pi-tui';
+
+const PATH_COMPLETION_LIMIT = 20;
+
+/** Filesystem path completions for `/attach`, resolving `~` and relative dirs. */
+const completePath = (prefix: string): AutocompleteItem[] | null => {
+  const expanded = prefix.startsWith('~') ? join(homedir(), prefix.slice(1)) : prefix;
+  const endsWithSep = expanded.endsWith('/');
+  const dir = endsWithSep ? expanded : dirname(expanded) || '.';
+  const partial = endsWithSep ? '' : basename(expanded);
+  const searchDir = isAbsolute(dir) ? dir : join(process.cwd(), dir);
+  try {
+    const entries = readdirSync(searchDir);
+    const items: AutocompleteItem[] = [];
+    for (const entry of entries) {
+      if (partial && !entry.toLowerCase().startsWith(partial.toLowerCase())) {
+        continue;
+      }
+      let isDir = false;
+      try {
+        isDir = statSync(join(searchDir, entry)).isDirectory();
+      } catch {
+        continue;
+      }
+      const base = endsWithSep ? expanded : `${dir}/`.replace(/\/+$/, '/');
+      const value = `${base}${entry}${isDir ? '/' : ''}`;
+      items.push({ value, label: `${entry}${isDir ? '/' : ''}` });
+      if (items.length >= PATH_COMPLETION_LIMIT) {
+        break;
+      }
+    }
+    return items;
+  } catch {
+    return null;
+  }
+};
 
 /** The surface a slash command drives. */
 export interface CommandContext {
@@ -31,6 +70,8 @@ export interface CommandContext {
   share(args: string): void;
   search(args: string): void;
   export(args: string): void;
+  attach(args: string): void;
+  files(): void;
 }
 
 export interface Command {
@@ -183,6 +224,18 @@ export const buildRegistry = (): Map<string, Command> => {
       description: 'Export the active conversation to LibreChat JSON',
       argumentHint: '[path]',
       run: (ctx, args) => ctx.export(args),
+    },
+    {
+      name: 'attach',
+      description: 'Attach a file to the next message (/attach <path>; bare = manage pending)',
+      argumentHint: '[path]',
+      run: (ctx, args) => ctx.attach(args),
+      getArgumentCompletions: (prefix) => completePath(prefix),
+    },
+    {
+      name: 'files',
+      description: 'Browse your uploaded files (download / delete)',
+      run: (ctx) => ctx.files(),
     },
     {
       name: 'temp',

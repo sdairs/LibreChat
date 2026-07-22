@@ -33,6 +33,15 @@ export const routes = {
   shareLinkForConvo: (conversationId: string): string =>
     `/api/share/link/${encodeURIComponent(conversationId)}`,
   shareById: (shareId: string): string => `/api/share/${encodeURIComponent(shareId)}`,
+  files: '/api/files',
+  filesImages: '/api/files/images',
+  filesConfig: '/api/files/config',
+  filesUsage: '/api/files/usage',
+  filesAgent: (agentId: string): string => `/api/files/agent/${encodeURIComponent(agentId)}`,
+  fileDownload: (userId: string, fileId: string): string =>
+    `/api/files/download/${encodeURIComponent(userId)}/${encodeURIComponent(fileId)}`,
+  fileCodeDownload: (sessionId: string, fileId: string): string =>
+    `/api/files/code/download/${encodeURIComponent(sessionId)}/${encodeURIComponent(fileId)}`,
   keys: '/api/keys',
   keyByName: (name: string): string => `/api/keys/${encodeURIComponent(name)}`,
   keyQuery: (name: string): string => `/api/keys?name=${encodeURIComponent(name)}`,
