@@ -168,6 +168,7 @@ import { editorTheme, roles, selectListTheme, settingsListTheme } from './theme.
 import { subscribeStream } from '../stream/client.js';
 import { AssistantModel } from './model.js';
 import { cyan, gray } from './ansi.js';
+import { splashLines } from './splash.js';
 import { Footer } from './footer.js';
 import { createToolsState, toEphemeralAgent, summarizeToolsState } from '../tools/state.js';
 import {
@@ -466,6 +467,7 @@ export class App {
     this.tui.start();
 
     this.setTitle(null);
+    this.showSplash();
     this.notice(
       `Connected as ${this.status.profileName}. Type a message, or /help. Ctrl+C stops/exits.`,
     );
@@ -3594,6 +3596,14 @@ export class App {
 
   private notice(message: string): void {
     this.chatContainer.addChild(new Text(roles.notice(message), 1, 0));
+  }
+
+  private showSplash(): void {
+    const columns = process.stdout.columns ?? 80;
+    for (const line of splashLines(columns)) {
+      this.chatContainer.addChild(new Text(line, 1, 0));
+    }
+    this.chatContainer.addChild(new Text('', 1, 0));
   }
 
   private errorText(error: unknown): string {
