@@ -185,3 +185,10 @@ Data-provider remains plain-Node safe otherwise: deps are only `axios, dayjs, js
 6. `GET /api/agents/chat/stream/<streamId>` (Bearer header) → dispatch frames per §4.3 until `final`.
 7. Reattach test: kill the client mid-stream, then `GET /api/agents/chat/status/:conversationId` → if active, `GET .../stream/:streamId?resume=true`, apply `sync`, continue.
 8. Abort test: `POST /api/agents/chat/abort` `{ streamId }` while a second run streams.
+
+## Addendum — discovered during M0 implementation (verified live)
+
+- **`/api/agents/*` requires a browser-shaped `User-Agent`.** `api/server/routes/agents/index.js:57` mounts `uaParser` (`api/server/middleware/uaParser.js`), which rejects non-browser UAs with SSE `event: error` / `{"message":"Illegal request"}` on the chat POST, stream GET, abort, and status routes. Any Node client must send a browser UA on both axios and the SSE fetch. Auth/config/convos routes are unaffected.
+- Frame order observed live: `created` → `on_context_usage` → `on_run_step` → `on_message_delta`×N → `on_token_usage` → `final`. `on_message_delta.data` = `{id, delta:{content:[{type:'text',text}]}}`.
+- Abort returns `{success:true, aborted:<streamId>}`; the subscribed stream then receives `final` with `aborted:true`.
+- Resume (`?resume=true`) yields a leading `sync` frame carrying `resumeState.aggregatedContent` (+ `pendingEvents` replayable through the same dispatcher).
