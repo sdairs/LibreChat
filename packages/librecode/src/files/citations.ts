@@ -16,6 +16,20 @@ interface FileSource {
   pages?: number[];
 }
 
+/**
+ * A `file_search` attachment carrying the runtime `{ sources }` payload the
+ * server actually emits (which the typed `SearchResultData` field omits).
+ * Accepting this alongside `TAttachment` lets callers pass real attachments and
+ * synthesized file-search rows without an `unknown` cast.
+ */
+export interface FileCitationAttachment {
+  type: Tools.file_search;
+  messageId: string;
+  toolCallId: string;
+  conversationId?: string;
+  [Tools.file_search]?: { sources?: FileSource[] };
+}
+
 const webSources = (data?: SearchResultData): string[] => {
   if (!data) {
     return [];
@@ -37,9 +51,9 @@ const webSources = (data?: SearchResultData): string[] => {
   return lines;
 };
 
-const fileSources = (raw: { sources?: FileSource[] }): string[] => {
+const fileSources = (sources: FileSource[]): string[] => {
   const deduped = new Map<string, FileSource>();
-  for (const source of raw.sources ?? []) {
+  for (const source of sources) {
     const existing = deduped.get(source.fileId);
     if (!existing || (source.relevance ?? 0) > (existing.relevance ?? 0)) {
       deduped.set(source.fileId, source);
@@ -59,15 +73,17 @@ const fileSources = (raw: { sources?: FileSource[] }): string[] => {
  * block for the transcript. Returns `null` when the attachment carries no
  * citations. Pure — the caller prints the lines.
  */
-export const renderCitations = (attachment: TAttachment): string | null => {
+export const renderCitations = (
+  attachment: TAttachment | FileCitationAttachment,
+): string | null => {
   if (attachment.type === Tools.web_search) {
     const lines = webSources(attachment[Tools.web_search]);
     return formatBlock('web sources', lines);
   }
   if (attachment.type === Tools.file_search) {
-    const raw = attachment[Tools.file_search] as { sources?: FileSource[] } | undefined;
-    const lines = raw ? fileSources(raw) : [];
-    return formatBlock('file sources', lines);
+    const raw = attachment[Tools.file_search];
+    const sources = raw && 'sources' in raw ? (raw.sources ?? []) : [];
+    return formatBlock('file sources', fileSources(sources));
   }
   return null;
 };

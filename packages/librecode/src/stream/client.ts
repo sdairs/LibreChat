@@ -9,7 +9,18 @@ import type { RawFrame, StreamListener, StreamErrorPayload } from './events.js';
 export interface SubscribeOptions {
   resume?: boolean;
   signal?: AbortSignal;
+  /**
+   * Idle watchdog: abort the read if no bytes arrive for this many ms. Guards
+   * against a server that accepts the SSE GET then stalls, which would
+   * otherwise hang the TUI forever. A timeout is recoverable — the caller can
+   * re-subscribe with `resume` — so it surfaces as `StreamTimeoutError`, not a
+   * generic failure. Defaults to `DEFAULT_STREAM_IDLE_MS`.
+   */
+  idleTimeoutMs?: number;
 }
+
+/** Idle-read watchdog default: no SSE bytes for this long aborts the read. */
+export const DEFAULT_STREAM_IDLE_MS = 120_000;
 
 /** Thrown when the stream GET returns 404 — the job finished and was cleaned up. */
 export class StreamNotFoundError extends Error {
@@ -17,6 +28,16 @@ export class StreamNotFoundError extends Error {
   constructor(streamId: string) {
     super(`Stream not found: ${streamId}`);
     this.name = 'StreamNotFoundError';
+    this.streamId = streamId;
+  }
+}
+
+/** Thrown when the idle watchdog fires. Recoverable: re-subscribe with `resume`. */
+export class StreamTimeoutError extends Error {
+  readonly streamId: string;
+  constructor(streamId: string) {
+    super(`Stream idle timeout: ${streamId}`);
+    this.name = 'StreamTimeoutError';
     this.streamId = streamId;
   }
 }
@@ -62,20 +83,59 @@ export const subscribeStream = async (
   options: SubscribeOptions = {},
 ): Promise<void> => {
   const url = `${baseURL}${routes.agentsStream(streamId, options.resume ?? false)}`;
-  const response = await fetch(url, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'text/event-stream',
-      'User-Agent': userAgent,
-    },
-    signal: options.signal,
-  });
+  const controller = new AbortController();
+  const abortForCaller = (): void => controller.abort();
+  options.signal?.addEventListener('abort', abortForCaller);
+
+  const idleMs = options.idleTimeoutMs ?? DEFAULT_STREAM_IDLE_MS;
+  let timedOut = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const armIdle = (): void => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+    }
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, idleMs);
+  };
+  const disarm = (): void => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    options.signal?.removeEventListener('abort', abortForCaller);
+  };
+
+  let response: Response;
+  try {
+    armIdle();
+    response = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'text/event-stream',
+        'User-Agent': userAgent,
+      },
+      signal: controller.signal,
+    });
+  } catch (error) {
+    disarm();
+    if (timedOut) {
+      throw new StreamTimeoutError(streamId);
+    }
+    if (options.signal?.aborted) {
+      return;
+    }
+    throw error;
+  }
 
   if (response.status === 404) {
+    disarm();
     throw new StreamNotFoundError(streamId);
   }
   if (!response.ok || !response.body) {
+    disarm();
     throw new Error(`Stream subscribe failed: HTTP ${response.status}`);
   }
 
@@ -91,6 +151,7 @@ export const subscribeStream = async (
       if (done) {
         break;
       }
+      armIdle();
       const chunk = decoder.decode(value, { stream: true });
       for (const event of parser.feed(chunk)) {
         routeEvent(event, listener);
@@ -100,11 +161,15 @@ export const subscribeStream = async (
       routeEvent(event, listener);
     }
   } catch (error) {
+    if (timedOut) {
+      throw new StreamTimeoutError(streamId);
+    }
     if (options.signal?.aborted) {
       return;
     }
     throw error;
   } finally {
+    disarm();
     reader.releaseLock();
   }
 };

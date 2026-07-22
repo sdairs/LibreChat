@@ -53,11 +53,14 @@ const nonInteractiveCredentials = (defaultBaseURL: string): Credentials | null =
   };
 };
 
-const interactiveCredentials = async (defaultBaseURL: string): Promise<Credentials> => {
+const interactiveCredentials = async (
+  defaultBaseURL: string,
+  defaultEmail?: string,
+): Promise<Credentials> => {
   const prompter = createPrompter();
   try {
     const baseURL = await prompter.text('Base URL', defaultBaseURL);
-    const email = await prompter.text('Email');
+    const email = await prompter.text('Email', defaultEmail);
     const password = await prompter.hidden('Password');
     return { baseURL, email, password };
   } finally {
@@ -124,6 +127,8 @@ export const authLogin = async (options: AuthLoginOptions): Promise<void> => {
   client.setToken(token);
   const pat = await mintPat(client, { name: `librecode @ ${hostname()}` });
 
+  await revokeSupersededPat(existing);
+
   const profile: Profile = {
     name: profileName,
     baseURL: credentials.baseURL,
@@ -136,6 +141,26 @@ export const authLogin = async (options: AuthLoginOptions): Promise<void> => {
   out(`Logged in as ${user.email} (${user.id})`);
   out(`Profile "${profileName}" -> ${credentials.baseURL}`);
   out(`Minted PAT "${pat.name}" (keyPrefix ${pat.keyPrefix})`);
+};
+
+/**
+ * Best-effort revoke of the PAT the profile held before this login, so a
+ * re-login never orphans a live token server-side. Uses the old PAT itself
+ * against `DELETE /pat/current` (still PAT-usable); failures are swallowed
+ * because the fresh token is already minted and must not be lost.
+ */
+const revokeSupersededPat = async (previous?: Profile): Promise<void> => {
+  if (!previous?.pat) {
+    return;
+  }
+  try {
+    const oldClient = createHttpClient(previous.baseURL);
+    oldClient.setToken(previous.pat);
+    await revokeCurrentPat(oldClient);
+    out(`Revoked previous PAT (keyPrefix ${keyPrefixOf(previous.pat)}).`);
+  } catch {
+    /* the previous token may already be expired/invalid — nothing to clean up */
+  }
 };
 
 export interface AuthCommandOptions {
@@ -214,11 +239,29 @@ export const authLogout = async (options: AuthCommandOptions): Promise<void> => 
 
 const formatDate = (value?: string): string => (value ? value : '-');
 
+/**
+ * Token management (list, revoke-by-id) is session-only server-side, so a PAT
+ * bearer is rejected. Mint a short-lived JWT with a fresh password login
+ * (scripted via env, else interactive with the profile's email pre-filled) and
+ * run the management call under it. The JWT is never persisted.
+ */
+const managementClient = async (
+  profile: AuthenticatedProfile,
+): Promise<ReturnType<typeof createHttpClient>> => {
+  const scripted = nonInteractiveCredentials(profile.baseURL);
+  const credentials =
+    scripted ?? (await interactiveCredentials(profile.baseURL, profile.user?.email));
+  out('Token management requires re-authentication (session-only endpoint).');
+  const { token } = await authenticate(credentials, scripted === null);
+  const client = createHttpClient(profile.baseURL);
+  client.setToken(token);
+  return client;
+};
+
 export const authTokensList = async (options: AuthCommandOptions): Promise<void> => {
   const config = loadConfig();
   const profile = resolveProfileFor(config, options.profileName);
-  const client = createHttpClient(profile.baseURL);
-  client.setToken(profile.pat);
+  const client = await managementClient(profile);
 
   const tokens = await listPats(client);
   out(`${tokens.length} token(s) for profile "${profile.name}":`);
@@ -237,8 +280,7 @@ export const authTokensRevoke = async (id: string, options: AuthCommandOptions):
   }
   const config = loadConfig();
   const profile = resolveProfileFor(config, options.profileName);
-  const client = createHttpClient(profile.baseURL);
-  client.setToken(profile.pat);
+  const client = await managementClient(profile);
 
   await revokePat(client, id);
   out(`Revoked token ${id}.`);

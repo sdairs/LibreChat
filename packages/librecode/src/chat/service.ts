@@ -39,13 +39,18 @@ export interface ActiveJobs {
   activeJobIds: string[];
 }
 
-/** Phase 1 of the two-phase chat flow: POST returns `{ streamId, conversationId }`. */
+/**
+ * Phase 1 of the two-phase chat flow: POST returns `{ streamId, conversationId }`.
+ * The optional `signal` lets a caller cancel a hung start (the turn's
+ * `AbortController`); the client's default request timeout bounds it regardless.
+ */
 export const startGeneration = async (
   client: HttpClient,
   request: ChatRequest,
+  signal?: AbortSignal,
 ): Promise<StartGenerationResult> => {
   const { server, payload } = buildChatPayload(request);
-  const result = await client.post<StartGenerationResult, TPayload>(server, payload);
+  const result = await client.post<StartGenerationResult, TPayload>(server, payload, { signal });
 
   if (!result || typeof result.streamId !== 'string') {
     throw new Error('Chat POST did not return a streamId; response was not the expected JSON.');
@@ -100,12 +105,31 @@ export interface AskUserQuestionResumeRequest extends ResumeContextEcho {
   answer: string;
 }
 
-interface ResumeWireBody extends Record<string, unknown> {
-  conversationId: string;
-  actionId: string;
+/** Graph-identity echo mapped onto the server's wire keys (`agent_id`, etc.). */
+interface ResumeWireEcho {
+  endpoint?: string;
+  endpointType?: string;
+  agent_id?: string;
+  model?: string;
+  spec?: string;
+  promptPrefix?: string;
+  ephemeralAgent?: TEphemeralAgent;
+  isTemporary?: boolean;
 }
 
-const toResumeWire = (echo: ResumeContextEcho): Record<string, unknown> => ({
+interface ToolApprovalResumeWire extends ResumeWireEcho {
+  conversationId: string;
+  actionId: string;
+  decisions: Agents.ToolApprovalResolution[];
+}
+
+interface AskUserQuestionResumeWire extends ResumeWireEcho {
+  conversationId: string;
+  actionId: string;
+  answer: string;
+}
+
+const toResumeWire = (echo: ResumeContextEcho): ResumeWireEcho => ({
   endpoint: echo.endpoint,
   endpointType: echo.endpointType,
   agent_id: echo.agentId,
@@ -125,13 +149,13 @@ export const resumeToolApproval = (
   client: HttpClient,
   request: ToolApprovalResumeRequest,
 ): Promise<ResumeAck> => {
-  const body: ResumeWireBody = {
+  const body: ToolApprovalResumeWire = {
     ...toResumeWire(request),
     conversationId: request.conversationId,
     actionId: request.actionId,
     decisions: request.decisions,
   };
-  return client.post<ResumeAck, ResumeWireBody>(routes.agentsResume, body);
+  return client.post<ResumeAck, ToolApprovalResumeWire>(routes.agentsResume, body);
 };
 
 /** Resumes a run paused on an ask_user_question with the user's free-text answer. */
@@ -139,13 +163,13 @@ export const resumeAskUserQuestion = (
   client: HttpClient,
   request: AskUserQuestionResumeRequest,
 ): Promise<ResumeAck> => {
-  const body: ResumeWireBody = {
+  const body: AskUserQuestionResumeWire = {
     ...toResumeWire(request),
     conversationId: request.conversationId,
     actionId: request.actionId,
     answer: request.answer,
   };
-  return client.post<ResumeAck, ResumeWireBody>(routes.agentsResume, body);
+  return client.post<ResumeAck, AskUserQuestionResumeWire>(routes.agentsResume, body);
 };
 
 /** Degradation codes returned by /steer on non-2xx responses (§5.1). */
@@ -187,6 +211,17 @@ interface SteerWireResponse {
   maxLength?: number;
 }
 
+interface SteerWireBody {
+  conversationId: string;
+  text: string;
+  files?: Partial<TFile>[];
+}
+
+interface SteerCancelWireBody {
+  conversationId: string;
+  steerId: string;
+}
+
 /** Queues a steer message onto a live run. Returns a discriminated result so the
  *  caller can render the queued chip or a friendly degradation message. */
 export const steerGeneration = async (
@@ -196,7 +231,7 @@ export const steerGeneration = async (
   files?: Partial<TFile>[],
 ): Promise<SteerResult> => {
   try {
-    const body = await client.post<SteerWireResponse, Record<string, unknown>>(routes.agentsSteer, {
+    const body = await client.post<SteerWireResponse, SteerWireBody>(routes.agentsSteer, {
       conversationId,
       text,
       files,
@@ -237,7 +272,7 @@ export const cancelSteer = async (
   steerId: string,
 ): Promise<SteerCancelResult> => {
   try {
-    const result = await client.post<{ removed?: boolean }, Record<string, unknown>>(
+    const result = await client.post<{ removed?: boolean }, SteerCancelWireBody>(
       routes.agentsSteerCancel,
       { conversationId, steerId },
     );

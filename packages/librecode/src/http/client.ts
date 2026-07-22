@@ -13,6 +13,14 @@ export const userAgent =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
+/**
+ * Default per-request timeout. A hung POST must not wedge the TUI forever;
+ * 30s clears the slowest documented request (the `gen_title` call blocks with
+ * backoff for ~20s per contract.md) while still bounding a dead connection.
+ * Callers with different needs pass a per-call `timeout` in the axios config.
+ */
+export const DEFAULT_TIMEOUT_MS = 30_000;
+
 export interface HttpClient {
   readonly baseURL: string;
   setToken(token: string): void;
@@ -33,7 +41,11 @@ export const httpStatus = (error: unknown): number | undefined =>
   isAxiosError(error) ? error.response?.status : undefined;
 
 export const createHttpClient = (baseURL: string): HttpClient => {
-  const instance: AxiosInstance = axios.create({ baseURL, withCredentials: true });
+  const instance: AxiosInstance = axios.create({
+    baseURL,
+    withCredentials: true,
+    timeout: DEFAULT_TIMEOUT_MS,
+  });
   instance.defaults.headers.common['User-Agent'] = userAgent;
 
   const setToken = (token: string): void => {

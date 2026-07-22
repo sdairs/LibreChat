@@ -1,21 +1,18 @@
 import type {
   TMessage,
   TConversation,
+  TGenTitleResponse,
   TForkConvoRequest,
   TForkConvoResponse,
-  TDuplicateConvoResponse,
-  TDeleteConversationResponse,
   ConversationListParams,
   ConversationListResponse,
+  TDuplicateConvoResponse,
+  TDeleteConversationResponse,
 } from 'librechat-data-provider';
 import type { HttpClient } from '../http/client.js';
 
 import { postMultipart } from '../http/multipart.js';
 import { routes } from '../http/routes.js';
-
-export interface GenTitleResponse {
-  title: string;
-}
 
 /** A message-search hit: a full message row enriched with its conversation's title/model. */
 export type MessageSearchHit = TMessage & { title?: string; model?: string };
@@ -92,7 +89,7 @@ export const getConversation = (
 export const getGenTitle = (
   client: HttpClient,
   conversationId: string,
-): Promise<GenTitleResponse> => client.get<GenTitleResponse>(routes.genTitle(conversationId));
+): Promise<TGenTitleResponse> => client.get<TGenTitleResponse>(routes.genTitle(conversationId));
 
 // --- mutations (the {arg:{...}} wrapper matrix) -----------------------------
 

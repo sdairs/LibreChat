@@ -1,14 +1,18 @@
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { deflateSync, crc32 } from 'node:zlib';
-import { readFileSync } from 'node:fs';
+import { rmSync, statSync, existsSync, readFileSync, writeFileSync, mkdtempSync } from 'node:fs';
 
 import {
   Tools,
   Constants,
+  SystemRoles,
   ForkOptions,
   Permissions,
   SteerEvents,
+  roleDefaults,
   AuthTypeEnum,
+  RetentionMode,
   EModelEndpoint,
   EToolResources,
   ApprovalEvents,
@@ -27,9 +31,12 @@ import type { MemoriesResult } from './memories/service.js';
 import type {
   Agents,
   TRole,
-  TStartupConfig,
-  TEndpointsConfig,
+  TModelSpec,
+  TSpecsConfig,
   TModelsConfig,
+  TStartupConfig,
+  TInterfaceConfig,
+  TEndpointsConfig,
   TSteerAppliedEvent,
 } from 'librechat-data-provider';
 import type { FinalFrame, MessageDeltaData, StreamListener } from './stream/events.js';
@@ -101,6 +108,8 @@ import {
 import { agentCapabilityRows } from './agents/capabilities.js';
 import { subscribeStream } from './stream/client.js';
 import { resolveSession } from './session.js';
+import { createSseParser } from './stream/parser.js';
+import { loadConfig, saveConfig, configPath } from './config/store.js';
 import { routes } from './http/routes.js';
 import { gateToggles, gateMcpServers, mcpToolsAllowed } from './tools/gating.js';
 import { createToolsState, toEphemeralAgent, summarizeToolsState } from './tools/state.js';
@@ -133,6 +142,7 @@ import {
 } from './memories/service.js';
 import { applyMemoryArtifact } from './memories/artifact.js';
 
+import type { FileCitationAttachment } from './files/citations.js';
 import type { ToolPart, ToolCompletedData } from './tui/model.js';
 import type { StepEventData, RunStepData } from './stream/events.js';
 import type { ToggleRow, FocusableEditor } from './tui/picker.js';
@@ -334,18 +344,56 @@ const approveAll = (action: Agents.PendingAction): HitlDecision => {
 
 // --- selection policy (pure) ------------------------------------------------
 
-const stubEndpoints = (): TEndpointsConfig =>
-  ({ openAI: { order: 0 }, agents: { order: 1 } }) as unknown as TEndpointsConfig;
-const stubModels = (): TModelsConfig =>
-  ({ openAI: ['gpt-4o-mini', 'gpt-4o'], agents: [] }) as unknown as TModelsConfig;
+const stubEndpoints = (): TEndpointsConfig => ({ openAI: { order: 0 }, agents: { order: 1 } });
+const stubModels = (): TModelsConfig => ({ openAI: ['gpt-4o-mini', 'gpt-4o'], agents: [] });
 
-const startupWith = (modelSpecs?: unknown, iface?: unknown): TStartupConfig =>
-  ({ interface: iface ?? {}, modelSpecs }) as unknown as TStartupConfig;
+/**
+ * A complete `TStartupConfig` with every required flag defaulted off, so the
+ * selection tests can override only the fields under test without an
+ * `as unknown as` cast.
+ */
+const BASE_STARTUP: TStartupConfig = {
+  appTitle: 'librecode-verify',
+  discordLoginEnabled: false,
+  facebookLoginEnabled: false,
+  githubLoginEnabled: false,
+  googleLoginEnabled: false,
+  openidLoginEnabled: false,
+  appleLoginEnabled: false,
+  samlLoginEnabled: false,
+  openidLabel: '',
+  openidImageUrl: '',
+  openidAutoRedirect: false,
+  samlLabel: '',
+  samlImageUrl: '',
+  serverDomain: 'http://localhost:3080',
+  emailLoginEnabled: true,
+  registrationEnabled: false,
+  socialLoginEnabled: false,
+  passwordResetEnabled: false,
+  emailEnabled: false,
+  showBirthdayIcon: false,
+  helpAndFaqURL: '',
+  sharedLinksEnabled: true,
+  publicSharedLinksEnabled: true,
+  allowAccountDeletion: false,
+};
 
-const spec = (name: string, extra: Record<string, unknown>): unknown => ({
+const startupWith = (
+  modelSpecs?: Partial<TSpecsConfig>,
+  iface?: Partial<TInterfaceConfig>,
+): TStartupConfig => ({
+  ...BASE_STARTUP,
+  interface: { retentionMode: RetentionMode.TEMPORARY, ...iface },
+  modelSpecs: modelSpecs
+    ? { enforce: false, prioritize: true, list: [], ...modelSpecs }
+    : undefined,
+});
+
+const spec = (name: string, extra: Partial<TModelSpec> = {}): TModelSpec => ({
   name,
   label: name,
-  preset: { endpoint: 'openAI', model: `model-${name}` },
+  preset: { endpoint: EModelEndpoint.openAI, model: `model-${name}` },
   ...extra,
 });
 
@@ -734,9 +782,9 @@ const verifyAgents = async (session: Session): Promise<void> => {
 
     const selection = selectionForAgent(
       {
-        startupConfig: {} as TStartupConfig,
-        endpointsConfig: { agents: { order: 1 } } as unknown as TEndpointsConfig,
-        modelsConfig: {} as unknown as TModelsConfig,
+        startupConfig: startupWith(),
+        endpointsConfig: { agents: { order: 1 } },
+        modelsConfig: {},
       },
       agentId,
     );
@@ -802,9 +850,29 @@ const verifyResume = async (session: Session): Promise<void> => {
 
 // --- M3: ephemeral-tools pre-gating (pure) ----------------------------------
 
+/**
+ * A full, type-valid `TRole` whose every permission flag starts false, with the
+ * supplied flags flipped true. Cloning the real USER role keeps the exact
+ * permission shape (so no `as unknown as` is needed) while preserving the
+ * gating tests' "unset permission means denied" semantics.
+ */
 const stubRole = (
   perms: Partial<Record<PermissionTypes, Partial<Record<Permissions, boolean>>>>,
-): TRole => ({ name: 'USER', permissions: perms }) as unknown as TRole;
+): TRole => {
+  const base = roleDefaults[SystemRoles.USER];
+  const permissions = structuredClone(base.permissions);
+  for (const type of Object.keys(permissions) as PermissionTypes[]) {
+    const group = permissions[type] as Partial<Record<Permissions, boolean>>;
+    for (const key of Object.keys(group) as Permissions[]) {
+      group[key] = false;
+    }
+    const overrides = perms[type];
+    if (overrides) {
+      Object.assign(group, overrides);
+    }
+  }
+  return { name: base.name, permissions };
+};
 
 const verifyToolGating = (): void => {
   heading('10 — ephemeral-tools pre-gating (pure)');
@@ -2179,7 +2247,7 @@ const verifyFilesUi = (): void => {
     `imageDefault=${imageIntents[0]?.data.key} docIntents=[${[...docKeys].join(',')}] rendered=${imageRender.length > 0}`,
   );
 
-  const webAttachment = {
+  const webAttachment: TAttachment = {
     type: Tools.web_search,
     messageId: 'm1',
     toolCallId: 't1',
@@ -2189,9 +2257,9 @@ const verifyFilesUi = (): void => {
         { link: 'https://example.com/doc', type: 'link' as const, title: 'Example Doc' },
       ],
     },
-  } as TAttachment;
+  };
   const webBlock = renderCitations(webAttachment) ?? '';
-  const fileAttachment = {
+  const fileAttachment: FileCitationAttachment = {
     type: Tools.file_search,
     messageId: 'm1',
     toolCallId: 't2',
@@ -2199,7 +2267,7 @@ const verifyFilesUi = (): void => {
     [Tools.file_search]: {
       sources: [{ fileId: 'f1', fileName: 'reference.txt', relevance: 0.9, pages: [2] }],
     },
-  } as unknown as TAttachment;
+  };
   const fileBlock = renderCitations(fileAttachment) ?? '';
   record(
     'files.citations',
@@ -2921,7 +2989,83 @@ const verifyBuilderUi = (): void => {
   );
 };
 
+const verifyConfigStore = (): void => {
+  heading('0 — config store (atomic write + corruption guard)');
+  const previousXdg = process.env.XDG_CONFIG_HOME;
+  const dir = mkdtempSync(join(tmpdir(), 'librecode-cfg-'));
+  process.env.XDG_CONFIG_HOME = dir;
+  try {
+    saveConfig({
+      version: 1,
+      defaultProfile: 'p',
+      profiles: [{ name: 'p', baseURL: 'http://localhost:3080', pat: 'lcp_test' }],
+    });
+    const path = configPath();
+    const roundTrip = loadConfig();
+    const mode = statSync(path).mode & 0o777;
+    const tempCleaned = !existsSync(`${path}.${process.pid}.tmp`);
+    record(
+      'config.atomicWrite',
+      roundTrip.defaultProfile === 'p' &&
+        roundTrip.profiles[0]?.pat === 'lcp_test' &&
+        mode === 0o600 &&
+        tempCleaned,
+      `roundTrip=${roundTrip.defaultProfile} mode=${mode.toString(8)} tempCleaned=${tempCleaned}`,
+    );
+
+    writeFileSync(path, '{ this is not valid json', { mode: 0o600 });
+    let friendly = false;
+    let backedUp = false;
+    try {
+      loadConfig();
+    } catch (error) {
+      friendly =
+        error instanceof Error &&
+        /corrupted/i.test(error.message) &&
+        /auth login/.test(error.message);
+      backedUp = existsSync(`${path}.bak`);
+    }
+    record(
+      'config.corruptGuard',
+      friendly && backedUp,
+      `friendlyError=${friendly} backupCreated=${backedUp}`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    if (previousXdg === undefined) {
+      delete process.env.XDG_CONFIG_HOME;
+    } else {
+      process.env.XDG_CONFIG_HOME = previousXdg;
+    }
+  }
+};
+
+const verifySseParser = (): void => {
+  heading('0b — SSE parser (truncation guard)');
+  const truncated = createSseParser();
+  const midFrame = [
+    ...truncated.feed('event: message\ndata: {"a":1}\n\ndata: {"b":'),
+    ...truncated.flush(),
+  ];
+  record(
+    'sse.truncatedFrameDropped',
+    midFrame.length === 1 && midFrame[0]?.data === '{"a":1}',
+    `events=${midFrame.length} first=${midFrame[0]?.data ?? '(none)'}`,
+  );
+
+  const clean = createSseParser();
+  const events = [...clean.feed('data: one\n\ndata: two\n\n'), ...clean.flush()];
+  record(
+    'sse.completeFramesIntact',
+    events.length === 2 && events[0]?.data === 'one' && events[1]?.data === 'two',
+    `events=${events.length}`,
+  );
+};
+
 const run = async (): Promise<void> => {
+  verifyConfigStore();
+  verifySseParser();
+
   const session = await resolveSession();
   write(`session: ${session.user?.email ?? '(unknown)'} @ ${session.baseURL}\n`);
 

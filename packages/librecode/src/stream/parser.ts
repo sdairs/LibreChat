@@ -81,8 +81,13 @@ export const createSseParser = (): SseParser => {
   const flush = (): SseEvent[] => {
     const out: SseEvent[] = [];
     if (buffer !== '') {
-      consumeLine(buffer, out);
+      // A leftover partial line (no terminating newline) means the stream was
+      // cut mid-frame. A truncated frame is not a complete event, so discard
+      // the partial line and any half-accumulated event rather than dispatching
+      // a malformed frame as if it were complete.
       buffer = '';
+      reset();
+      return out;
     }
     consumeLine('', out);
     return out;

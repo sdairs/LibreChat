@@ -1,39 +1,21 @@
+import type {
+  TCreatePatRequest,
+  TCreatePatResponse,
+  TListPatsResponse,
+  TPersonalAccessToken,
+} from 'librechat-data-provider';
 import type { HttpClient } from '../http/client.js';
 
 import { routes } from '../http/routes.js';
 
-export interface PatMintRequest {
-  name: string;
-  expiresAt?: string;
-}
+export const mintPat = (
+  client: HttpClient,
+  request: TCreatePatRequest,
+): Promise<TCreatePatResponse> =>
+  client.post<TCreatePatResponse, TCreatePatRequest>(routes.pat, request);
 
-export interface PatMintResult {
-  id: string;
-  name: string;
-  token: string;
-  keyPrefix: string;
-  createdAt: string;
-  expiresAt?: string;
-}
-
-export interface PatListItem {
-  id: string;
-  name: string;
-  keyPrefix: string;
-  lastUsedAt?: string;
-  expiresAt?: string;
-  createdAt: string;
-}
-
-interface PatListResponse {
-  tokens: PatListItem[];
-}
-
-export const mintPat = (client: HttpClient, request: PatMintRequest): Promise<PatMintResult> =>
-  client.post<PatMintResult, PatMintRequest>(routes.pat, request);
-
-export const listPats = async (client: HttpClient): Promise<PatListItem[]> => {
-  const response = await client.get<PatListResponse>(routes.pat);
+export const listPats = async (client: HttpClient): Promise<TPersonalAccessToken[]> => {
+  const response = await client.get<TListPatsResponse>(routes.pat);
   return response.tokens;
 };
 

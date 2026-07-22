@@ -1,4 +1,4 @@
-import type { TUser, TUserFavorite } from 'librechat-data-provider';
+import type { TUser, TUserFavorite, TBalanceResponse } from 'librechat-data-provider';
 import type { HttpClient } from '../http/client.js';
 
 import { routes } from '../http/routes.js';
@@ -16,17 +16,15 @@ export type AccountUser = TUser & {
 export const getCurrentUser = (client: HttpClient): Promise<AccountUser> =>
   client.get<AccountUser>(routes.user);
 
-/** `IBalance` minus `_id` — refill fields are absent when `autoRefillEnabled` is false. */
-export interface BalanceInfo {
-  user: string;
-  tokenCredits: number;
-  autoRefillEnabled: boolean;
-  refillIntervalValue?: number;
-  refillIntervalUnit?: string;
-  lastRefill?: string;
-  refillAmount?: number;
+/**
+ * `GET /api/balance` — the shared `TBalanceResponse` (token credits + refill
+ * settings) plus the persisted `user`/`tenantId` fields the API row carries.
+ * Refill fields are absent when `autoRefillEnabled` is false.
+ */
+export type BalanceInfo = TBalanceResponse & {
+  user?: string;
   tenantId?: string;
-}
+};
 
 /** `GET /api/balance`: 204 → disabled, 404 → no record, else the balance. */
 export type BalanceResult =

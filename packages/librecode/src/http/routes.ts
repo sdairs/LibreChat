@@ -1,3 +1,14 @@
+/**
+ * Node-safe API path registry for the CLI. Deliberately distinct from
+ * data-provider's `api-endpoints.ts`: that module resolves a `BASE_URL` from a
+ * browser `<base>` element and exposes builders with SPA-shaped, object-based
+ * signatures. Here we need plain, relative `/api/...` strings with CLI-shaped
+ * arguments and endpoints the SPA never calls (PAT, agents chat steer/resume,
+ * tags-by-convo). Consolidating onto the browser builders would pull a
+ * document/BASE_URL dependency into the Node client for no behavioral gain, so
+ * the two registries intentionally stay separate. Keep this in sync with
+ * `packages/data-provider/src/api-endpoints.ts` when server routes change.
+ */
 export const routes = {
   login: '/api/auth/login',
   twoFactorVerifyTemp: '/api/auth/2fa/verify-temp',

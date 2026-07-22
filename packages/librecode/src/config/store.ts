@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 
 export interface ProfileUser {
   id: string;
@@ -53,7 +53,16 @@ export const loadConfig = (): Config => {
     return emptyConfig();
   }
   const raw = readFileSync(path, 'utf8');
-  const parsed = JSON.parse(raw) as Config;
+  let parsed: Config;
+  try {
+    parsed = JSON.parse(raw) as Config;
+  } catch {
+    backupCorruptConfig(path);
+    throw new Error(
+      `Config file is corrupted (${path}); a backup was saved to ${path}.bak. ` +
+        'Re-run `librecode auth login` to recreate it.',
+    );
+  }
   return {
     version: parsed.version ?? CONFIG_VERSION,
     defaultProfile: parsed.defaultProfile,
@@ -61,13 +70,30 @@ export const loadConfig = (): Config => {
   };
 };
 
+const backupCorruptConfig = (path: string): void => {
+  try {
+    renameSync(path, `${path}.bak`);
+  } catch {
+    /* best-effort — a friendly error is surfaced regardless of backup success */
+  }
+};
+
+/**
+ * Persists the config atomically: the serialized JSON is written to a temp file
+ * in the same directory (so `rename` stays on one filesystem) and then renamed
+ * over the target, which is atomic on POSIX. A crash mid-write can therefore
+ * never leave a half-written `config.json` that bricks every command.
+ */
 export const saveConfig = (config: Config): void => {
   const dir = configDir();
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true, mode: DIR_MODE });
   }
+  const path = configPath();
+  const tmpPath = `${path}.${process.pid}.tmp`;
   const serialized = `${JSON.stringify(config, null, 2)}\n`;
-  writeFileSync(configPath(), serialized, { mode: FILE_MODE });
+  writeFileSync(tmpPath, serialized, { mode: FILE_MODE });
+  renameSync(tmpPath, path);
 };
 
 export const getProfile = (config: Config, name: string): Profile | undefined =>
